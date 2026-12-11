@@ -6,6 +6,7 @@ under `⎿`, edits as coloured diffs, and the model's context edits. Interactive
 (tui.InputArea) shows what the model is doing right now; Esc or Ctrl-C stops the turn and Ctrl-D quits.
 """
 from __future__ import annotations
+from collections import deque
 
 import contextlib
 import difflib
@@ -40,7 +41,7 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
-from freehand import (__version__, brand, cli, connections, export, hooks, inputs, meter, session, style, tui,
+from freehand import (wake, __version__, brand, cli, connections, export, hooks, inputs, meter, session, style, tui,
                       usercommands)
 from freehand.runtime import auth, providers
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
@@ -1310,6 +1311,8 @@ class Interactive:
         self.turn_t0 = 0.0
         self.queued: list[str] = []
         self.queue_lock = threading.RLock()
+        self._wake_pending: deque[tuple[str, str]] = deque()
+        self._wake_server: wake.WakeServer | None = None
         self.sent_as: dict[str, str] = {}       # a queued message as typed -> as the model gets it (@ expanded)
         self.images: dict[int, tuple[str, bytes]] = {}
         self.image_paths: dict[int, str] = {}          # an image pasted as a file: its path, for the history
@@ -1665,6 +1668,8 @@ class Interactive:
         self.pt_input, self.pt_output = self.prompt.app.input, self.prompt.app.output
         self.terminal_theme = TerminalTheme(self.pt_input, self.pt_output, self.terminal_appearance)
         threading.Thread(target=self.follow_output, name="freehand-follow", daemon=True).start()
+        self._wake_server = wake.WakeServer(self.dir, self._on_wake)
+        self._wake_server.start()
         try:
             # Replies can arrive between prompts too; cooked mode would echo them into the conversation.
             with self.pt_input.raw_mode():
@@ -1673,6 +1678,8 @@ class Interactive:
                     return self.loop(patch_stdout)
                 finally:
                     self.terminal_theme.close()
+                    if self._wake_server is not None:
+                        self._wake_server.close()
         finally:
             if self.log is not None:
                 # prompt_toolkit turns line wrapping off while it draws and back on only in a "done" frame, which
@@ -1717,6 +1724,12 @@ class Interactive:
                     self.prompt.commands = self.menu_commands()
                 except Exception:  # noqa: BLE001  (a command file that cannot be read: the built-ins stay)
                     self.prompt.commands = COMMANDS
+                with self.queue_lock:
+                    pending_wake = self._wake_pending.popleft() if self._wake_pending else None
+                if pending_wake is not None:
+                    self.prefill = prefill
+                    self._dispatch_wake(*pending_wake)
+                    continue
                 try:
                     text, self.first = (self.first, None) if self.first else (self.prompt.read(prefill), None)
                 except KeyboardInterrupt:
@@ -1732,6 +1745,13 @@ class Interactive:
                 if text == tui.MODEL:                   # Alt-P
                     self.prefill = self.prompt.left
                     self.handle("/model")
+                    continue
+                if text == tui.WAKE:
+                    self.prefill = self.prompt.left
+                    with self.queue_lock:
+                        ev = self._wake_pending.popleft() if self._wake_pending else None
+                    if ev is not None:
+                        self._dispatch_wake(*ev)
                     continue
                 if not text.strip():
                     continue
@@ -1767,6 +1787,35 @@ class Interactive:
             images.append((path.name, data))
             labels.append(f"{short_path(path)} · {size_text(len(data))}")
         return text, images, labels, problems
+
+    def _on_wake(self, payload: dict[str, Any]) -> str:
+        source = str(payload.get("source") or "external")
+        text = str(payload.get("text") or "").strip()
+        model_text = wake.format_wake_message(text, source=source)
+        display = f"[wake · {source}] {text}"
+        with self.queue_lock:
+            if self.busy:
+                self.queued.append(display)
+                self.sent_as[display] = model_text
+                self.agent.queue_message(model_text)
+                return "queued"
+            self._wake_pending.append((source, text))
+        if self.prompt is not None:
+            self.prompt.interrupt_for_wake()
+        return "started"
+
+    def _dispatch_wake(self, source: str, text: str) -> None:
+        model_text = wake.format_wake_message(text, source=source)
+        display = f"[wake · {source}] {text}"
+        with self.queue_lock:
+            if self.busy:
+                self.queued.append(display)
+                self.sent_as[display] = model_text
+                self.agent.queue_message(model_text)
+                return
+        self.renderer.notice(f"Wake · {source}", "info")
+        self.renderer.user(display, [])
+        self.start_turn(model_text, [])
 
     def handle(self, text: str) -> str | None:
         stripped = text.strip()

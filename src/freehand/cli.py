@@ -606,6 +606,7 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
             # Nobody is asked here, so without this line the project's instructions would just quietly be missing.
             print(UNTRUSTED_HEADLESS, file=sys.stderr)
         d = session.create(cwd, interactive=False, overrides=overrides)
+        os.environ["FREEHAND_SESSION_ID"] = d.name
         agent = runtime.Agent(d)
         agent.load_config()
         problem = session.credentials_problem(agent.cfg)
@@ -700,6 +701,7 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
         if session.trust(cwd) is None and ask_trust(cwd) is None:
             return 0
         d = session.create(cwd, interactive=True, overrides=overrides)
+    os.environ["FREEHAND_SESSION_ID"] = d.name
     app = ui.Interactive(d, cwd, first=getattr(args, "first", None), overrides=overrides)
     if resumed:
         bound = [k for k in ("provider", "api_base", "api_key_env") if k in overrides]
@@ -709,6 +711,50 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
             if key not in bound:
                 app.agent.cfg[key] = value
     return app.run()
+
+
+def cmd_wake(args: argparse.Namespace) -> int:
+    """Deliver a side-chain wake message into a live Freehand session via its wake.sock."""
+    import json
+    from freehand import session, wake
+    from freehand.runtime import auth
+
+    sessions_root = auth.home() / "sessions"
+    if args.list:
+        live = wake.list_live_sessions(sessions_root)
+        if args.json:
+            print(json.dumps(live, indent=2))
+            return 0
+        if not live:
+            print("No live Freehand sessions listening for wake events.")
+            return 0
+        for row in live:
+            print(f"{row['id']}  {row['cwd']}  {row['title'][:60]}")
+        return 0
+
+    if not args.id:
+        print("Provide a session ID (or prefix), or pass --list.", file=sys.stderr)
+        return 2
+    d = session.find(args.id)
+    if d is None:
+        print(f"No single session matches {args.id!r} (see `freehand wake --list`).", file=sys.stderr)
+        return 1
+    msg = " ".join(args.message).strip()
+    if msg == "-" or (not msg and not sys.stdin.isatty()):
+        msg = sys.stdin.read().strip()
+    if not msg:
+        print("Provide a wake message argument or pipe text on stdin.", file=sys.stderr)
+        return 2
+    try:
+        res = wake.send_wake(d, msg, source=args.source, timeout=args.timeout)
+    except wake.WakeUnavailable as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(res))
+    else:
+        print(f"{res.get('status', 'ok')} ({res.get('session_id', d.name)})")
+    return 0
 
 
 def cmd_sessions(args: argparse.Namespace) -> int:
@@ -1325,6 +1371,14 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=cmd_gc)
     sub.add_parser("update", help="upgrade Freehand with the tool that installed it (uv, pipx or pip)").set_defaults(
         func=cmd_update)
+    p = sub.add_parser("wake", help="deliver a side-chain wake message into a live interactive Freehand session")
+    p.add_argument("id", nargs="?", help="live session ID or prefix (see --list)")
+    p.add_argument("message", nargs="*", help="message text, or `-` to read from stdin")
+    p.add_argument("--source", default="external", help="provenance tag shown in the session (e.g. when:job-1644)")
+    p.add_argument("--list", action="store_true", help="list currently live sessions with an active wake.sock")
+    p.add_argument("--json", action="store_true", help="output JSON")
+    p.add_argument("--timeout", type=float, default=5.0, help="socket timeout in seconds")
+    p.set_defaults(func=cmd_wake)
     p = sub.add_parser("check", help="live check of a provider or sign-in with a tiny agent run")
     p.add_argument("service", nargs="?", choices=[*KEY_SERVICES], help="service preset (e.g. gemini, deepseek)")
     p.add_argument("--provider", default=argparse.SUPPRESS, choices=list(providers.PROVIDERS))

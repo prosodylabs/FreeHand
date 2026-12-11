@@ -19,7 +19,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
-from freehand import export, hooks, inputs, session, ui
+from freehand import wake, export, hooks, inputs, session, ui
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
@@ -235,6 +235,8 @@ class Controller:
         self.closed = False
         self.mcp_names: list[str] | None = None
         self.mcp_refresh: str | None = None
+        self._wake_server = wake.WakeServer(self.dir, self._on_wake)
+        self._wake_server.start()
         self.suggestions = Suggestions(self.dir / ".state" / "suggestion.json", self.publish_suggestion)
         try:
             marker = json.loads((self.dir / ".state" / "workbench.json").read_text(encoding="utf-8"))
@@ -513,6 +515,10 @@ class Controller:
         threading.Thread(target=read, name="freehand-tail", daemon=True).start()
 
     # ---- turns ---------------------------------------------------------------------------------------------------- #
+    def _on_wake(self, payload: dict[str, Any]) -> str:
+        msg = wake.format_wake_message(str(payload.get("text") or ""), source=str(payload.get("source") or "external"))
+        return self.send(msg, mode="steer")
+
     def send(self, text: str, images: list[tuple[str, bytes]] | None = None, mode: str = "steer") -> str:
         """Start a turn, steer the running one, or defer a separate turn until it finishes.
         Returns "started" or "queued". Raises ControlError when there is nothing to sign a request with."""
