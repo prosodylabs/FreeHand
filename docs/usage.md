@@ -89,7 +89,9 @@ sharing.
 
 | Command | What it does |
 |---|---|
-| `/model`, `/effort`, `/thinking`, `/theme`, `/resume` | arrow-key pickers; `/model` also takes a name it does not list |
+| `/model` | switch models or filter the [short menu](config.md#a-short-model-menu-across-connections) |
+| `/credits` | check [paid fallback](subscriptions.md) in this session. Use `/credits on` or `/credits off` |
+| `/effort`, `/thinking`, `/theme`, `/resume` | arrow-key pickers |
 | `/theme auto` | follow terminal appearance where supported; run again to recheck the background |
 | `/resume` keys | Ctrl-A every folder's sessions, Ctrl-R rename, Ctrl-D delete (to `~/.freehand/trash`) |
 | `/init`, `/review` | ask the model to write an AGENTS.md for this repository, or to review the uncommitted changes |

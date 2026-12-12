@@ -215,13 +215,31 @@ def context_share(agent: Agent) -> float | None:
     return min(1.0, used / window) if window and used else None
 
 
-def footer_parts(agent: Agent) -> tuple[str, str]:
+def on_menu_route(cfg: dict, item: dict) -> bool:
+    return (item["connection"] == cfg.get("connection_id")
+            and item["subscription"] == bool(subscriptions.route(cfg)))
+
+
+def menu_label(cfg: dict, menu: dict, model: str | None = None) -> str:
+    name = model or str(cfg.get("model"))
+    item = menu.get(name)
+    if not model and menu and not subscriptions.route(cfg):
+        if str(cfg.get("api_base") or "").rstrip("/") == subscriptions.OPENROUTER:
+            return f"[openrouter] {name}"
+    if not item or (not model and not on_menu_route(cfg, item)):
+        return name
+    paid = item["subscription"] and cfg.get("openrouter_credits") is True
+    route = item["route"] + ("->openrouter" if paid else "")
+    return f"[{route}] {item['label']}"
+
+
+def footer_parts(agent: Agent, menu: dict | None = None) -> tuple[str, str]:
     """The footer around its context bar: model and effort before it, cost after."""
     m, cfg = agent.meta, agent.cfg
     after = []
     if cost_text(agent, long=False) and m.get("cost_usd", 0) >= 0.01:
         after.append(cost_text(agent, long=False))
-    return f"{cfg.get('model')} · {cfg.get('reasoning_effort')}", " · ".join(after)
+    return f"{menu_label(cfg, menu or {})} · {cfg.get('reasoning_effort')}", " · ".join(after)
 
 
 def key_text(env: str) -> str:
@@ -237,6 +255,9 @@ PLAN_SERVICES = ("ChatGPT plan", "GitHub Copilot")      # subscriptions: paid by
 def service_text(cfg: dict[str, Any], kind: str = "") -> str:
     """The service a session's requests go to, in a few words for the sidebar: whose plan or key is being used.
     *kind* is the credential its last call was signed with, when it has made one."""
+    plan = subscriptions.route(cfg)
+    if plan:
+        return "Antigravity" if plan == "neon" else "ChatGPT plan"
     provider = str(cfg.get("provider") or "openai-responses")
     base = str(cfg.get("api_base") or "").rstrip("/")
     try:
@@ -1363,6 +1384,7 @@ class Interactive:
         self.agent.steerable = True                # someone types here: a message can steer a running response
         hooks.attach(self.agent, session_dir, self.cwd)
         self.resumed = bool(self.agent.start())
+        self.model_menu = connections.model_menu()
         self.fresh = not self.resumed or not self.agent.items
         self.renderer.workdir = Path(self.agent.cfg.get("workdir") or self.cwd)
         self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
@@ -1500,7 +1522,7 @@ class Interactive:
         return context_share(self.agent)
 
     def footer_parts(self) -> tuple[str, float | None, str]:
-        head, tail = footer_parts(self.agent)
+        head, tail = footer_parts(self.agent, self.model_menu)
         return head, self.context_level(), tail
 
     def interrupt(self) -> None:
@@ -1616,7 +1638,7 @@ class Interactive:
         provider = str(cfg.get("provider") or "openai-responses")
         drawn = not c.options.ascii_only and c.width >= brand.WIDTH + 24      # the f needs braille, and some room
         room = c.width - (brand.WIDTH + 5 if drawn else 2) - 1
-        parts = [str(cfg.get("model")), str(cfg.get("reasoning_effort"))]
+        parts = [menu_label(cfg, self.model_menu), str(cfg.get("reasoning_effort"))]
         extra = ([provider] if provider != "openai-responses" else []) + [plan]
         while extra and tui.get_cwidth(" · ".join(parts + extra)) > room:
             extra.pop()
@@ -1658,7 +1680,7 @@ class Interactive:
         close()
         if not resumed:
             return
-        head, tail = footer_parts(self.agent)
+        head, tail = footer_parts(self.agent, self.model_menu)
         share = context_share(self.agent)
         self.renderer.notice(f"Resumed · {self.agent.meta['turn']} model calls so far · {head}"
                              + (f" · {share:.0%} context" if share else "") + (f" · {tail}" if tail else ""))
@@ -1681,9 +1703,10 @@ class Interactive:
             sys.stdout.write("\x1b[?1049h")    # the alternate screen, left once at the end
             sys.stdout.flush()
         self.banner()
-        self.refresh_models_later()
-        if connections.saved_models(self.agent.cfg) is None:
-            warm_models(self.agent.cfg)              # /model and Alt-P then open at once
+        if not self.model_menu:
+            self.refresh_models_later()
+            if connections.saved_models(self.agent.cfg) is None:
+                warm_models(self.agent.cfg)          # /model and Alt-P then open at once
         self.prompt = self.make_prompt()
         self.pt_input, self.pt_output = self.prompt.app.input, self.prompt.app.output
         self.terminal_theme = TerminalTheme(self.pt_input, self.pt_output, self.terminal_appearance)
@@ -2417,8 +2440,10 @@ class Interactive:
         store = auth.Store()
         acct = store.active()
         found = []
-        chatgpt = self.agent.meta.get("auth") == "chatgpt" or plan_signs(self.agent.cfg)
+        chatgpt = plan_signs(self.agent.cfg) and not self.agent._openrouter
         env = str(self.agent.cfg.get("api_key_env") or "")
+        if subscriptions.route(self.agent.cfg):
+            env = subscriptions.KEY if self.agent._openrouter else ""
         if acct and acct.get("refresh_token"):
             found.append(f"ChatGPT sign-in ({acct.get('email') or acct.get('subject')})"
                          + ("" if acct.get("plan_usage") else ", plan usage not enabled") + (" (in use)" * chatgpt))
@@ -2443,7 +2468,8 @@ class Interactive:
         window = cfg.get("context_window")
         used = m["last_context_tokens"]
         cached = f" ({100 * m['cached_tokens'] / m['input_tokens']:.0f}% cached)" if m["input_tokens"] else ""
-        grid.add_row("Model", f"{cfg['model']} · {cfg.get('reasoning_effort')} · {cfg.get('provider') or 'openai-responses'}")
+        grid.add_row("Model", Text(f"{menu_label(cfg, self.model_menu)} · {cfg.get('reasoning_effort')} · "
+                                   f"{cfg.get('provider') or 'openai-responses'}"))
         grid.add_row("Account", plan_text(self.agent))
         grid.add_row("Credentials", " · ".join(self.credentials()) or Text("none: /login", style="warn"))
         grid.add_row("Context", f"{used:,} tokens" + (f" of {window:,} ({100 * used / window:.0f}%)" if window else ""))
@@ -2478,6 +2504,10 @@ class Interactive:
                 session.set_credits(self.agent, arg == "on")
             self.say(plan_text(self.agent))
         elif cmd == "/model":
+            self.model_menu = connections.model_menu()
+            if self.model_menu:
+                self.pick_saved_model(arg)
+                return None
             if not arg:
                 models = self.models()
                 current = str(self.agent.cfg["model"])
@@ -3099,10 +3129,46 @@ class Interactive:
                          "dim")
             return
 
+    def pick_saved_model(self, arg: str) -> None:
+        cfg, menu = self.agent.cfg, self.model_menu
+        query = arg.casefold()
+        names = list(menu)
+        if query:
+            matches = [m for m in names if query in (m.casefold(), menu[m]["label"].casefold())]
+            names = matches or [m for m in names if query in f"{menu_label(cfg, menu, m)} {m}".casefold()]
+            if not names:
+                self.say("No matching model. Use /model to see the choices.", "warn")
+                return
+        current = next((i for i, m in enumerate(names) if m == cfg.get("model")
+                        and on_menu_route(cfg, menu[m])), -1)
+        if query and len(names) == 1:
+            pick = 0
+        else:
+            rows = [(menu_label(cfg, menu, m), "current" if i == current else "") for i, m in enumerate(names)]
+            pick = self.select("Model", rows, initial=max(current, 0),
+                               subtitle="For this session and new ones · /credits controls paid fallback")
+        if pick is None:
+            return
+        before = self.agent.provider.name
+        try:
+            connections.choose_model(self.agent, names[pick])
+        except (ValueError, SessionBusy) as exc:
+            self.say(str(exc), "err")
+            return
+        if before != self.agent.provider.name and self.agent.items:
+            self.say("Converted the conversation for the new API. Earlier reasoning was left out.", "dim")
+        self.renderer.server = urlparse_host(cfg.get("api_base"))
+        for key in session.CONNECTION_SETTINGS:
+            self.overrides.pop(key, None)
+        self.say(f"Model: {menu_label(cfg, menu)}")
+
     def models(self) -> list[str]:
         """The models to pick from. A saved list is served as it is (Settings edits show at once, before the
         per-process cache); otherwise a gateway's list can take seconds: the screen says it is being fetched (and
         what is typed meanwhile does not end up in the picker's filter); it is fetched once per API."""
+        menu = connections.model_menu()
+        if menu:
+            return list(menu)
         saved = connections.saved_models(self.agent.cfg)
         if saved is not None:
             return list(saved)

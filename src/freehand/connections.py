@@ -11,7 +11,7 @@ import uuid
 import urllib.error
 
 from freehand import session
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, providers, subscriptions
 from freehand.workbench import WorkbenchError, endpoint, require, validate_advanced
 
 
@@ -206,6 +206,63 @@ def clean_models(models: Any) -> list[str]:
     return clean
 
 
+def model_menu(settings: dict | None = None) -> dict[str, dict]:
+    """An optional ordered menu across saved connections. Never send connection settings to the picker."""
+    data = session.load_settings() if settings is None else settings
+    menu, profiles = data.get("model_menu"), data.get("connections")
+    if not isinstance(menu, dict) or not isinstance(profiles, dict):
+        return {}
+    result = {}
+    for model, item in menu.items():
+        if not model or not isinstance(item, dict):
+            continue
+        if not all(isinstance(item.get(k), str) and item[k] for k in ("connection", "label", "route")):
+            continue
+        cid = item["connection"]
+        profile = profiles.get(cid)
+        if not isinstance(profile, dict) or not isinstance(profile.get("config"), dict):
+            continue
+        cfg = dict(profile["config"], model=model)
+        route = item["route"]
+        plan = subscriptions.route(cfg)
+        if route in ("google", "openai"):
+            if plan != {"google": "neon", "openai": "astra"}[route]:
+                continue
+        elif plan or not isinstance(profile.get("models"), list) or model not in profile["models"]:
+            continue
+        elif route in ("local", "kaya") and str(cfg.get("api_base") or "").rstrip("/") == subscriptions.OPENROUTER:
+            continue
+        result[model] = {"connection": cid, "label": item["label"], "route": route, "subscription": bool(plan)}
+    return result
+
+
+def choose_model(agent: Any, model: str) -> None:
+    """Use the saved route in this session and as the default. Keep session-only settings such as credits."""
+    with agent._session_lock(), session._settings_lock():
+        agent.sync()
+        data = materialize(session.read_settings())
+        choice = model_menu(data).get(model)
+        require(choice, "That model is no longer in the menu. Open the picker again.")
+        activate(data, choice["connection"])
+        data["model"] = model
+        session.sync_connection(data)
+        fresh = session.new_config(Path(agent.cfg["workdir"]), interactive=True, settings=data)
+        if choice["subscription"]:
+            require(subscriptions.route(fresh), "The subscription connection has changed. Check its settings.")
+        path = agent.h / "config.json"
+        disk = json.loads(path.read_text(encoding="utf-8"))
+        keys = (*session.CONNECTION_SETTINGS, "accounts", "model_defaults", "connection_id")
+        if agent.provider.name != fresh["provider"]:
+            agent.switch_api(model, fresh["provider"])
+        for target in (disk, agent.cfg):
+            for key in keys:
+                target.pop(key, None)
+                if key in fresh:
+                    target[key] = fresh[key]
+        session._atomic_write_json(path, disk)
+        session.write_settings(data)
+
+
 def saved_models(cfg: dict) -> list[str] | None:
     """The model list saved for the connection a config names, when the profile still describes the same
     service: an old session whose profile's endpoint was edited keeps discovering, as does a config without
@@ -290,6 +347,9 @@ def mutate(request: dict) -> dict:
                 # set on the stored profile, never a config snapshot from the client (edits made elsewhere survive).
                 require(isinstance(request["model"], str) and 0 < len(request["model"].strip()) <= 200,
                         "Choose a model (1–200 characters).")
+                if request.get("from_menu"):
+                    choice = model_menu(data).get(request["model"])
+                    require(choice and choice["connection"] == cid, "Model menu changed. Open the picker again.")
                 config = deepcopy(config)
                 config["model"] = request["model"].strip()
                 profiles[cid]["config"] = config

@@ -46,6 +46,37 @@ replaced by defaults and never written over.
 `model`, `api_base`, `api_key_env`, `auth`, `request_extra` and `service_tier` belong to the `provider` in the same
 file; a session started with another `--provider` does not take them.
 
+### A short model menu across connections
+
+Set `model_menu` in `~/.freehand/config.json` to choose which models appear in the terminal and browser.
+Each model ID maps to a saved connection ID, a route and a display name. FreeHand keeps the order in the file.
+For example, these entries assume two [subscription connections](subscriptions.md) and a gateway with a saved
+model list.
+
+```json
+{
+  "model_menu": {
+    "google/gemini-4-neon": {"connection": "neon", "route": "google", "label": "Neon"},
+    "gpt-6.3-astra": {"connection": "astra", "route": "openai", "label": "Astra 6.3"},
+    "inkling-2-mini": {"connection": "athena-gateway", "route": "local", "label": "Inkling 2 Mini"},
+    "inkling-2-mini-kaya": {"connection": "athena-gateway", "route": "kaya", "label": "Inkling 2 Mini"}
+  }
+}
+```
+
+The `google` and `openai` entries require the matching subscription settings. Other entries must appear in
+the connection's saved `models` list. Use the exact IDs and routes advertised by your gateway. Remove
+`model_menu` to restore the standard picker.
+
+Use `/model` to see the list or `/model kaya` to filter it. In the terminal a unique match switches immediately.
+Picking a model switches the current conversation and the default for new ones. Switching API formats keeps
+visible conversation text and drops provider-specific reasoning. A busy browser session applies its pick after
+the turn ends.
+
+With `/credits on`, `[google->openrouter]` and `[openai->openrouter]` mean paid fallback is allowed for this
+session. FreeHand announces an actual fallback separately. A direct `[openrouter]` session bills independently
+of the switch. Select Neon or Astra from the menu to move an older direct session to its subscription.
+
 ### Models settings (web and desktop)
 
 **Settings → Models** manages named connections, each with its own protocol, endpoint, authentication,

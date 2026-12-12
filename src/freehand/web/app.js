@@ -2755,13 +2755,29 @@ async function drawService(name, fresh = false) {
   } catch { /* the name stays; a ring that cannot be read is not drawn */ } finally { serviceLimits.asking = false; }
 }
 
+function menuLabel(item) {
+  const paid = item.subscription && view.state?.openrouter_credits;
+  return `[${item.route}${paid ? "->openrouter" : ""}] ${item.label}`;
+}
+
+function onMenuRoute(item) {
+  const from = view.state || view.overview;
+  return item.connection === from?.connection
+    && (!view.state || item.subscription === Boolean(view.state.subscription_route));
+}
+
 function drawModel() {
   const from = view.state || (view.overview && view.overview.ready ? view.overview : {});
   const chip = $("model");
   // what was chosen while the model works shows as what the next message gets
   const next = (view.state ? view.state.pending : view.next) || {};
   const model = next.model || from.model || "", effort = next.reasoning_effort || from.reasoning_effort;
-  chip.replaceChildren(modelName(model, modelLabel(model)));
+  const item = view.overview?.model_menu?.[model];
+  const routed = item && (next.model || onMenuRoute(item));
+  const direct = !next.model && from.service === "OpenRouter API"
+    && Object.keys(view.overview?.model_menu || {}).length;
+  const label = routed ? menuLabel(item) : modelLabel(model);
+  chip.replaceChildren(modelName(model, direct ? `[openrouter] ${label}` : label));
   const offered = effortsFor(model);
   if (effort && offered.length) chip.append(el("span", "effort", effortName(effort, offered)));
   chip.title = [model, !(next.model || next.reasoning_effort) ? "Model and reasoning effort"
@@ -4218,7 +4234,7 @@ async function sessionCredits(arg = "") {
 // What typing "/" offers. Each does its thing here, in the page; nothing of it goes to the model.
 const COMMANDS = [
   ["/new", "start a new session in this folder", () => clearSession()],
-  ["/model", "switch the model", () => pickModelAndEffort()],
+  ["/model", "switch the model", (query) => pickModelAndEffort(query)],
   ["/credits", "paid OpenRouter fallback for this session (on or off)", sessionCredits],
   ["/effort", "reasoning effort", () => pickEffort($("model"))],
   ["/diff", "what the files changed since your last message", () => showChanges()],
@@ -4401,6 +4417,7 @@ function syncModels() {
 
 function prefetchModels() {
   syncModels();
+  if (Object.keys(view.overview?.model_menu || {}).length) return Promise.resolve();
   if (view.modelsLoading) return view.modelsLoading;
   const context = view.modelsContext, scope = modelsScope();
   // A response can arrive after switching away and back; only this context's latest request may fill its list.
@@ -4452,17 +4469,28 @@ const chooseModel = guard(async (picked) => {
   closeMenus();
   input.focus();                                      // back to writing the message the model was picked for
   const before = effortNow();
+  const item = view.overview?.model_menu?.[picked];
+  if (item && !view.session) {
+    await api("/api/workbench/connection", { operation: "activate", id: item.connection,
+      model: picked, from_menu: true });
+    view.next = null;
+    keep("next", null);
+    await loadOverview();
+    toast(`New conversations will use ${menuLabel(item)}`);
+    return;
+  }
   if (!view.session) {
     chooseNext("model", picked);
     const fitted = fitEffort(before, effortsFor(picked));
     if (fitted !== before) chooseNext("reasoning_effort", fitted);
     toast(`model: ${picked}, for this new session${effortChange(before, picked)}`);
-  } else if (picked !== modelNow() || view.state.pending?.model) {
+  } else if (picked !== modelNow() || view.state.pending?.model || (item && !onMenuRoute(item))) {
     setState((await api(at("config"), { key: "model", value: picked })).state);
-    toast((view.state.busy ? `model: ${picked}, from your next message` : `model: ${picked}`)
+    const label = item ? menuLabel(item) : picked;
+    toast((view.state.busy ? `model: ${label}, from your next message` : `model: ${label}`)
       + (view.state.busy ? "" : effortChange(before, picked)));
   }
-  rememberModel(picked);
+  if (!item) rememberModel(picked);
 });
 
 // Picking another connection's model on the new-session page makes that connection the default, as Settings'
@@ -4505,8 +4533,10 @@ function effortChange(before, model) {
     + `${offered.map((e) => effortName(e, offered)).join(", ")})`;
 }
 
-function pickModelAndEffort() {
+function pickModelAndEffort(query = "") {
   syncModels();
+  const menu = view.overview?.model_menu || {};
+  const custom = Object.keys(menu).length > 0;
   const anchor = $("model");
   if (toggleMenuClosed(anchor)) return;
   closeMenus();
@@ -4518,6 +4548,7 @@ function pickModelAndEffort() {
   const search = el("input");
   search.type = "search";
   search.placeholder = "Search models";
+  if (custom && typeof query === "string") search.value = query;
   search.setAttribute("aria-label", "Search models");
   search.autocomplete = "off";
   // a combobox whose options are the rows below: arrowing through them is announced and Enter on a group row
@@ -4570,7 +4601,8 @@ function pickModelAndEffort() {
   // across them. A group row carries its connection and is never marked current: exactly one row is.
   const modelRow = (name, listed, connection, index) => {
     const now = modelNow();
-    const current = !connection && name === now;
+    const current = !connection && name === now && (!custom || Boolean(view.state?.pending?.model)
+      || onMenuRoute(menu[name]));
     const button = el("button", current ? "current" : "");
     button.id = `model-option-${index}`;
     button.type = "button";
@@ -4578,12 +4610,13 @@ function pickModelAndEffort() {
     button.setAttribute("role", "option");
     button.setAttribute("aria-selected", String(current));
     if (connection) button.dataset.connection = connection.id;
-    button.append(listed ? modelName(name, modelLabel(name)) : el("span", "name", `Use “${name}”`));
+    const label = custom ? menuLabel(menu[name]) : modelLabel(name);
+    button.append(listed ? modelName(name, label) : el("span", "name", `Use “${name}”`));
     if (current) button.append(icon("check"));        // by the name, so the sources stay in one column
-    const source = listed ? modelSource(name) : "";
+    const source = listed && !custom ? modelSource(name) : "";
     if (source) button.append(el("span", "source", source));
     button.title = name;
-    if (listed) {                                     // a name only typed is not one to keep
+    if (listed && !custom) {                          // the curated menu keeps its own order
       const starred = starredOn(connection).has(name);
       const star = el("span", starred ? "star on" : "star");
       star.title = `${starred ? "Remove from favorites" : "Add to favorites"} (${MOD}D)`;
@@ -4603,6 +4636,15 @@ function pickModelAndEffort() {
   };
   const draw = () => {
     const typed = search.value.trim(), q = typed.toLowerCase(), now = modelNow();
+    if (custom) {
+      const names = Object.keys(menu).filter((id) => `${id} ${menuLabel(menu[id])}`.toLowerCase().includes(q));
+      shown = names.map((name) => ({ name, connection: null }));
+      list.replaceChildren(...names.map((name, i) => modelRow(name, true, null, i)));
+      if (!names.length) list.append(el("p", "empty", "No matching model"));
+      at = names.length ? Math.max(0, names.findIndex((id) => q ? id.toLowerCase() === q : id === now)) : -1;
+      mark();
+      return;
+    }
     // The highlighted row's identity (name and connection) survives a redraw with the same query, so a late
     // group answer cannot move it. On the first draw and whenever the query changed the initial rule runs: an
     // exact id a group lists first (over the default list's first match), otherwise the first match of the
@@ -4757,6 +4799,7 @@ function pickModelAndEffort() {
   place();
   search.focus({ preventScroll: true });
   watchMenu(pop, anchor);
+  if (custom) return;
   prefetchModels().then(() => { if (pop.isConnected) { draw(); place(); } });
   if (!view.session) {
     // The other saved connections' models, one request per connection so a slow one does not hold the others

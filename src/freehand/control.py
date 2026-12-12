@@ -19,7 +19,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
-from freehand import wake, export, hooks, inputs, session, ui
+from freehand import connections, wake, export, hooks, inputs, session, ui
 from freehand.runtime import subscriptions
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
@@ -1141,6 +1141,13 @@ class Controller:
         self.suggestions.cancel()
         changes: dict[str, Any] = {key: value}
         if key == "model":
+            if connections.model_menu():
+                try:
+                    connections.choose_model(self.agent, value)
+                except (ValueError, SessionBusy) as exc:
+                    raise ControlError(str(exc)) from None
+                self.mine()
+                return
             gw = self.agent.cfg.get("gateway")
             route = session.gateway_route(value, gw) if gw else None
             if route and route["provider"] != self.agent.provider.name:
