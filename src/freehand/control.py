@@ -1155,6 +1155,7 @@ class Controller:
             prev = meta["antigravity"]
             meta["antigravity"] = {
                 "home": prev.get("home"),
+                **({"account": prev["account"]} if "account" in prev else {}),
                 "fork_from": prev["id"],
                 "fork_prefix": prev.get("prefix"),
                 "fork_dir": str(self.dir),

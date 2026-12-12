@@ -83,20 +83,25 @@ FreeHand never auto-grants tool permissions on your behalf; in interactive termi
 to approve, deny, or cancel each `session/request_permission` request directly inside FreeHand.
 
 A matching follow-up reuses the worker — including across `/effort` changes (via `session/set_model`), `!command`
-outputs, and `/undo` notes. When a Neon session crosses into OpenRouter fallback, FreeHand restores your user
-`AGENTS.md`, skills, and `freehand mcp` notes into OpenRouter's system prompt, summarizes recent Antigravity file/command
-actions, resets context-size estimates to prevent false compaction, and retries once with `high` if OpenRouter rejects
-`xhigh` effort. Returning to the same Antigravity profile after an intervening OpenRouter turn resumes the warm ACP
-session with a compact delta of the OpenRouter work; switching profiles or starting fresh uses a bounded readable
-handoff. If a profile hits quota mid-turn *before* running any mutating tool (`edit`, `delete`, `move`, `execute`),
-FreeHand records its cooldown and safely rolls over to remaining profiles (or waits/falls back); if mutating tools
-already ran, FreeHand stops without replaying. Forking or branching at the tip uses `session/fork` when supported, and
-stale saved IDs fall back cleanly to a fresh session with visible history. Attached images travel natively over ACP
-(`promptCapabilities.image`), and global MCP servers configured in FreeHand are forwarded on `session/new`. Optional
-connection settings: `"agy_sandbox": false` (default `true`), `"agy_mode": "auto" | "accept-edits" | "plan" | "default"`,
-`"max_fallback_usd"` (per-session paid fallback spend cap), and top-level `"title_connection"` (e.g. a local gateway ID)
-for zero-cost automatic titles on subscription chats. `/status refresh` (or **Recheck quotas** in the web UI) clears
-cached cooldowns and immediately wakes a paused turn to recheck profiles.
+outputs, and `/undo` notes. When switching between Antigravity profiles on ACP (quota exhaustion or pre-mutation
+rollover), FreeHand safely snapshots only that conversation's local SQLite trajectory (`conversations/<id>.db`, via
+SQLite's online backup API) and non-symlink `brain/<id>/` artifacts into the next profile — never touching credentials
+or settings — and calls native `session/resume` (or `session/fork`) with zero text handoff, cycling state cleanly
+across profiles (`A → B → A`). If the conversation DB is missing or a cross-profile resume is rejected before any
+workspace mutation, FreeHand falls back cleanly to a fresh session with a bounded readable handoff. When a Neon session
+crosses into OpenRouter fallback, FreeHand restores your user `AGENTS.md`, skills, and `freehand mcp` notes into
+OpenRouter's system prompt, summarizes recent Antigravity file/command actions, resets context-size estimates to
+prevent false compaction, and retries once with `high` if OpenRouter rejects `xhigh` effort. Returning from OpenRouter
+to Antigravity (on the same profile or a cycled profile) resumes the warm ACP session with a compact delta of the
+intervening OpenRouter work. If a profile hits quota mid-turn *before* running any mutating tool (`edit`, `delete`,
+`move`, `execute`), FreeHand records its cooldown and safely rolls over to remaining profiles (or waits/falls back);
+if mutating tools already ran, FreeHand stops without replaying. Forking or branching at the tip uses `session/fork`
+when supported, and stale saved IDs fall back cleanly to a fresh session with visible history. Attached images travel
+natively over ACP (`promptCapabilities.image`), and global MCP servers configured in FreeHand are forwarded on
+`session/new`. Optional connection settings: `"agy_sandbox": false` (default `true`), `"agy_mode": "auto" |
+"accept-edits" | "plan" | "default"`, `"max_fallback_usd"` (per-session paid fallback spend cap), and top-level
+`"title_connection"` (e.g. a local gateway ID) for zero-cost automatic titles on subscription chats. `/status refresh`
+(or **Recheck quotas** in the web UI) clears cached cooldowns and immediately wakes a paused turn to recheck profiles.
 
 ACP requires Google AI credits to be off in the selected profile's `agy` settings. FreeHand checks this before it opens
 a worker. For a CLI without ACP support, set `"agy_transport": "print"` on the Neon connection. Print mode accepts text
@@ -139,9 +144,10 @@ a check sooner, run `freehand agy-profiles --refresh` before your next turn.
 Google AI credits stay disabled.
 
 FreeHand waits for the earliest eligible account when all are exhausted.
-It resumes by conversation ID only when the profile,
-session path and transcript still match. A switch starts a fresh conversation
-with prior user and assistant text. Native tool state stays in the old profile.
+On ACP transport, switching between Antigravity profiles syncs the active
+conversation's local `.db` + `brain/<id>/` and resumes natively via
+`session/resume` without needing a text handoff; only OpenRouter fallback (or
+print mode / unavailable DB fallback) hands off via visible conversation text.
 
 Paid fallback requires a reported zero weekly or five-hour Gemini balance for
 every profile. An unknown balance blocks payment. If an Antigravity task fails,

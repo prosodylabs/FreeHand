@@ -75,7 +75,9 @@ for line in sys.stdin:
         if sid == "stale-session":
             send(id=req["id"], error=dict(code=-32002, message="Session not found"))
             continue
-        assert sid == "conversation-" + home.name
+        synced_db = home / ".gemini" / "antigravity-cli" / "conversations" / f"{sid}.db"
+        assert sid == "conversation-" + home.name or synced_db.is_file()
+        result = dict(sessionId=sid)
         update("agent_message_chunk", content=text("old message"))
     elif method == "session/fork":
         assert params["sessionId"] == "conversation-" + home.name
@@ -109,6 +111,9 @@ for line in sys.stdin:
         ])
         update("tool_call", toolCallId="one", kind="read", title="Read a file", status="in_progress",
                rawInput={"hidden": "secret_internal", "Path": "notes.txt"})
+        if prompt.strip().endswith("reject_cross_resume") and home.name == "second" and sid != "conversation-second":
+            send(id=req["id"], error=dict(code=-32000, message="Incompatible trajectory signature"))
+            continue
         if prompt == "hang":
             continue
         if prompt == "disconnect":
@@ -710,3 +715,131 @@ def test_refresh_quotas_wakes_paused_subscription_wait(neon, tmp_path, monkeypat
     finally:
         c.closed = True
         c.agent.close_neon()
+
+
+def test_cross_profile_agy_cycles_state_and_resumes_without_handoff(neon, monkeypatch):
+    import sqlite3
+    import stat
+
+    a, homes, remaining = neon
+    monkeypatch.setattr(subs, "login_status", lambda h: (True, subs.cooldowns.account_key("neon", h)))
+
+    def write_conv_db(profile: Path, cid: str, step_label: str) -> None:
+        conv_dir = profile / ".gemini/antigravity-cli/conversations"
+        conv_dir.mkdir(parents=True, exist_ok=True)
+        db = conv_dir / f"{cid}.db"
+        with sqlite3.connect(str(db)) as con:
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, label TEXT)")
+            con.execute("INSERT OR REPLACE INTO steps VALUES ((SELECT COALESCE(MAX(idx), 0) + 1 FROM steps), ?)",
+                        (step_label,))
+        brain = profile / ".gemini/antigravity-cli/brain" / cid
+        brain.mkdir(parents=True, exist_ok=True)
+        (brain / "plan.md").write_text(f"# {step_label}\n", encoding="utf-8")
+        # Plant a credential file and a symlink inside brain/ to verify neither is ever copied across profiles.
+        cred = profile / ".gemini/antigravity-cli/antigravity-oauth-token"
+        cred.write_text(f"token-for-{profile.name}", encoding="utf-8")
+        link = brain / "evil-link"
+        if not link.exists() and not link.is_symlink():
+            link.symlink_to(cred)
+
+    # Turn 1 on Profile 1 creates conversation-first + its SQLite trajectory DB.
+    assert a.submit("hello") == ("replied", "answer")
+    cid = a.meta["antigravity"]["id"]
+    assert cid == "conversation-first"
+    write_conv_db(homes[0], cid, "turn1-on-p1")
+
+    # Profile 1 runs out of quota -> cycles to Profile 2 natively via synced DB + session/resume (NO text handoff!).
+    remaining[homes[0]] = 0
+    assert a.submit("continue on p2") == ("replied", "answer")
+    assert a.meta["antigravity"]["id"] == cid
+    assert a.meta["antigravity"]["home"] == str(homes[1])
+
+    p2_db = homes[1] / ".gemini/antigravity-cli/conversations" / f"{cid}.db"
+    assert p2_db.is_file() and stat.S_IMODE(p2_db.stat().st_mode) == 0o600
+    with sqlite3.connect(str(p2_db)) as con:
+        labels = [r[0] for r in con.execute("SELECT label FROM steps ORDER BY idx").fetchall()]
+    assert labels == ["turn1-on-p1"]
+    assert (homes[1] / ".gemini/antigravity-cli/brain" / cid / "plan.md").read_text() == "# turn1-on-p1\n"
+    assert not (homes[1] / ".gemini/antigravity-cli/brain" / cid / "evil-link").exists()
+    assert not (homes[1] / ".gemini/antigravity-cli/antigravity-oauth-token").exists()
+
+    p2_records = [json.loads(ln) for ln in (homes[1] / "meta.jsonl").read_text().splitlines()]
+    assert any(r["method"] == "session/resume" and r["params"]["sessionId"] == cid for r in p2_records)
+    assert not any(r["method"] == "session/new" for r in p2_records)
+    p2_prompt = [r for r in p2_records if r["method"] == "session/prompt"][-1]["params"]["prompt"][0]["text"]
+    assert p2_prompt == "continue on p2"  # zero text handoff on agy -> agy!
+
+    # Profile 2 updates the trajectory DB, then runs out while Profile 1 resets -> cycles back P2 -> P1 natively!
+    write_conv_db(homes[1], cid, "turn2-on-p2")
+    remaining[homes[1]] = 0
+    remaining[homes[0]] = 50
+    for h in homes:
+        key = a._profile_keys.get(str(h))
+        if key:
+            subs.cooldowns.clear(key)
+    a.agy_balances.clear()
+    assert a.submit("back on p1") == ("replied", "answer")
+    assert a.meta["antigravity"]["id"] == cid and a.meta["antigravity"]["home"] == str(homes[0])
+    with sqlite3.connect(str(homes[0] / ".gemini/antigravity-cli/conversations" / f"{cid}.db")) as con:
+        labels = [r[0] for r in con.execute("SELECT label FROM steps ORDER BY idx").fetchall()]
+    assert labels == ["turn1-on-p1", "turn2-on-p2"]
+    assert (homes[0] / ".gemini/antigravity-cli/brain" / cid / "plan.md").read_text() == "# turn2-on-p2\n"
+    p1_records = [json.loads(ln) for ln in (homes[0] / "meta.jsonl").read_text().splitlines()]
+    last_p1_prompt = [r for r in p1_records if r["method"] == "session/prompt"][-1]["params"]["prompt"][0]["text"]
+    assert last_p1_prompt == "back on p1"
+
+    # If a cross-profile resumed prompt is rejected pre-mutation, FreeHand falls back cleanly to session/new + handoff.
+    remaining[homes[0]] = 0
+    remaining[homes[1]] = 50
+    for h in homes:
+        key = a._profile_keys.get(str(h))
+        if key:
+            subs.cooldowns.clear(key)
+    a.agy_balances.clear()
+    assert a.submit("reject_cross_resume") == ("replied", "answer")
+    assert a.meta["antigravity"]["id"] == "conversation-second"
+    p2_records2 = [json.loads(ln) for ln in (homes[1] / "meta.jsonl").read_text().splitlines()]
+    assert any(r["method"] == "session/new" for r in p2_records2)
+    fallback_prompt = [r for r in p2_records2 if r["method"] == "session/prompt"][-1]["params"]["prompt"][0]["text"]
+    assert "Previous conversation (for context):" in fallback_prompt and "back on p1" in fallback_prompt
+
+
+def test_openrouter_detour_resumes_natively_on_cycled_agy_profile(neon, monkeypatch):
+    import sqlite3
+    from freehand.runtime import providers
+
+    a, homes, remaining = neon
+    monkeypatch.setattr(agent.Agent, "call_model", _ORIG_CALL_MODEL)
+    monkeypatch.setattr(subs, "login_status", lambda h: (True, subs.cooldowns.account_key("neon", h)))
+    assert a.submit("hello") == ("replied", "answer")
+    cid = a.meta["antigravity"]["id"]
+    conv_dir = homes[0] / ".gemini/antigravity-cli/conversations"
+    conv_dir.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(str(conv_dir / f"{cid}.db")) as con:
+        con.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY)")
+
+    # Turn 2: both profiles exhausted -> OpenRouter handles one turn.
+    for h in homes:
+        remaining[h] = 0
+    session.set_credits(a, "once")
+    monkeypatch.setattr(providers, "api_key", lambda env: "fake-key")
+    monkeypatch.setattr(providers, "_post", lambda *args: {
+        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "handled by openrouter"}}],
+        "usage": {"prompt_tokens": 300, "completion_tokens": 12, "cost": 0.01},
+    })
+    assert a.submit("via openrouter") == ("replied", "handled by openrouter")
+
+    # Turn 3: ONLY Profile 2 regains quota -> syncs Profile 1's DB into Profile 2 and resumes with OpenRouter delta!
+    remaining[homes[1]] = 50
+    for h in homes:
+        key = a._profile_keys.get(str(h))
+        if key:
+            subs.cooldowns.clear(key)
+    a.agy_balances.clear()
+    assert a.submit("continue on p2") == ("replied", "answer")
+    assert a.meta["antigravity"]["id"] == cid and a.meta["antigravity"]["home"] == str(homes[1])
+    p2_records = [json.loads(ln) for ln in (homes[1] / "meta.jsonl").read_text().splitlines()]
+    assert any(r["method"] == "session/resume" and r["params"]["sessionId"] == cid for r in p2_records)
+    last_prompt = [r for r in p2_records if r["method"] == "session/prompt"][-1]["params"]["prompt"][0]["text"]
+    assert "Intervening turn(s) ran via OpenRouter" in last_prompt and "handled by openrouter" in last_prompt

@@ -771,6 +771,7 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
         prev = meta["antigravity"]
         meta["antigravity"] = {
             "home": prev.get("home"),
+            **({"account": prev["account"]} if "account" in prev else {}),
             "fork_from": prev["id"],
             "fork_prefix": prev.get("prefix"),
             "fork_dir": str(d),

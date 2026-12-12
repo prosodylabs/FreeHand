@@ -5,8 +5,11 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
+import sqlite3
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Iterator
@@ -30,6 +33,8 @@ VALID_AGY_MODES = ("auto", "accept-edits", "plan", "default")
 # Cache verified useG1Credits=false checks keyed by (home, settings.json mtime_ns) when settings.json exists.
 _credits_cache: dict[tuple[str, int], bool] = {}
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_SAFE_CID = re.compile(r"[A-Za-z0-9._-]{1,128}")
+_UNSET = object()
 
 
 def credits_enabled(cfg: dict) -> bool:
@@ -226,12 +231,103 @@ def _run(agent: Any, args: list[str], message: str | None = None, *, home: str =
                            "the task was not replayed on OpenRouter.")
 
 
-def _fingerprint(agent: Any, home: str, items: list, *, session_dir: str | None = None) -> str:
+def _fingerprint(agent: Any, home: str, items: list, *, session_dir: str | None = None,
+                 account_name: Any = _UNSET) -> str:
     # A fork, rewind, transcript edit or intervening paid turn must not resume a stale external conversation.
-    key = agent._profile_keys.get(home)
-    raw = json.dumps([session_dir if session_dir is not None else str(agent.h), key.name if key else None, items],
+    if account_name is _UNSET:
+        key = agent._profile_keys.get(home)
+        acct = key.name if key else None
+    else:
+        acct = account_name
+    raw = json.dumps([session_dir if session_dir is not None else str(agent.h), acct, items],
                      sort_keys=True).encode()
     return hashlib.sha256(raw).hexdigest()
+
+
+def _agy_data_dir(home: str) -> Path:
+    return (Path(home) if home else Path.home()) / ".gemini" / "antigravity-cli"
+
+
+def _copy_tree_safe(src: Path, dst: Path) -> None:
+    """Copy regular files/dirs from *src* to *dst* via a sibling temp dir, skipping symlinks and special files."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=f".{dst.name}.", dir=str(dst.parent)))
+    try:
+        for root, dirs, files in os.walk(src, followlinks=False):
+            rel = Path(root).relative_to(src)
+            # Never traverse symlinks so brain sync cannot escape the conversation directory.
+            dirs[:] = [d for d in dirs if not (Path(root) / d).is_symlink()]
+            target_dir = tmp / rel
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for fname in files:
+                src_file = Path(root) / fname
+                if src_file.is_symlink() or not src_file.is_file():
+                    continue
+                shutil.copy2(src_file, target_dir / fname)
+        if dst.exists():
+            shutil.rmtree(dst)
+        os.replace(tmp, dst)
+    except Exception:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+
+
+def _sync_agy_conversation(src_home: str, dst_home: str, cid: str) -> bool:
+    """Sync a single agy conversation (.db + brain/<cid>) between profile dirs for native cross-profile resume.
+
+    Never reads, copies, or touches credentials, settings, or any other conversation.
+    Uses SQLite's online backup API so WAL journals are cleanly checkpointed into an atomic 0600 copy.
+    """
+    if not isinstance(cid, str) or cid in (".", "..") or not _SAFE_CID.fullmatch(cid):
+        return False
+    src_root = _agy_data_dir(src_home)
+    dst_root = _agy_data_dir(dst_home)
+    try:
+        if src_root.resolve() == dst_root.resolve():
+            return True
+    except OSError:
+        if src_root == dst_root:
+            return True
+    src_db = src_root / "conversations" / f"{cid}.db"
+    if src_db.is_symlink() or not src_db.is_file():
+        return False
+    dst_conv = dst_root / "conversations"
+    dst_db = dst_conv / f"{cid}.db"
+    tmp_db = dst_conv / f".{cid}.{os.getpid()}.tmp"
+    try:
+        dst_conv.mkdir(parents=True, exist_ok=True)
+        src_con = sqlite3.connect(str(src_db), timeout=5)
+        dst_con = None
+        try:
+            dst_con = sqlite3.connect(str(tmp_db), timeout=5)
+            src_con.backup(dst_con)
+        finally:
+            if dst_con is not None:
+                dst_con.close()
+            src_con.close()
+        os.chmod(tmp_db, 0o600)
+        for suf in ("-wal", "-shm"):
+            stale = dst_conv / f"{cid}.db{suf}"
+            if stale.exists():
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
+        os.replace(tmp_db, dst_db)
+    except (OSError, sqlite3.Error):
+        try:
+            if tmp_db.exists():
+                tmp_db.unlink()
+        except OSError:
+            pass
+        return False
+    src_brain = src_root / "brain" / cid
+    if src_brain.is_dir() and not src_brain.is_symlink():
+        try:
+            _copy_tree_safe(src_brain, dst_root / "brain" / cid)
+        except OSError:
+            pass  # Brain artifacts are best-effort; the SQLite trajectory DB is authoritative for session/resume.
+    return True
 
 
 def _token_stamp(home: str) -> tuple[int, int] | None:
@@ -820,28 +916,59 @@ def neon(agent: Any) -> str | None:
         resume: str | None = None
         fork_from: str | None = None
         extra_prefix = ""
-        if previous.get("home") == home and previous.get("id"):
+        cross_profile = False
+
+        def _matches_record(rec: dict, slice_items: list, *, session_dir: str | None = None) -> bool:
+            rec_home = rec.get("home")
+            if rec_home == home:
+                return rec.get("prefix") == _fingerprint(agent, home, slice_items, session_dir=session_dir)
+            acct = rec["account"] if "account" in rec else _UNSET
+            return rec.get("prefix") == _fingerprint(agent, str(rec_home or ""), slice_items,
+                                                     session_dir=session_dir, account_name=acct)
+
+        def _adopt_state(rec: dict, cid: str) -> bool:
+            nonlocal cross_profile
+            rec_home = rec.get("home")
+            if rec_home == home:
+                return True
+            if transport != "acp" or rec_home is None:
+                return False
+            # Flush the source profile's worker before snapshotting its conversation SQLite DB.
+            neon_acp.close(agent)
+            if _sync_agy_conversation(str(rec_home), home, cid):
+                cross_profile = True
+                return True
+            return False
+
+        if previous.get("id") and (previous.get("home") == home or transport == "acp"):
             saved_len = previous.get("len")
-            if previous.get("prefix") == _fingerprint(agent, home, history):
+            if _matches_record(previous, history) and _adopt_state(previous, previous["id"]):
                 resume = previous["id"]
             elif (isinstance(saved_len, int) and 0 <= saved_len < len(history)
-                  and previous.get("prefix") == _fingerprint(agent, home, history[:saved_len])
+                  and _matches_record(previous, history[:saved_len])
                   and all(isinstance(it, dict) and it.get("role") == "user" and isinstance(it.get("content"), str)
-                          for it in history[saved_len:])):
+                          for it in history[saved_len:])
+                  and _adopt_state(previous, previous["id"])):
                 # Preserve the live ACP session across !command shared outputs and /undo [harness] notes.
                 resume = previous["id"]
                 extra_prefix = "\n\n".join(it["content"] for it in history[saved_len:])
-        elif (transport == "acp" and prev_saved.get("home") == home and prev_saved.get("id")
+        elif (transport == "acp" and prev_saved.get("id")
               and isinstance(prev_saved.get("len"), int) and 0 <= prev_saved["len"] < len(history)
-              and prev_saved.get("prefix") == _fingerprint(agent, home, history[:prev_saved["len"]])):
-            # Warm return to the same profile after one or more intervening OpenRouter turns.
+              and _matches_record(prev_saved, history[:prev_saved["len"]])
+              and _adopt_state(prev_saved, prev_saved["id"])):
+            # Warm return after one or more intervening OpenRouter turns (same or cycled agy profile).
             resume = prev_saved["id"]
             extra_prefix = _openrouter_delta_prefix(history[prev_saved["len"]:])
-        if (resume is None and transport == "acp" and previous.get("home") == home
+        if (resume is None and transport == "acp"
                 and previous.get("fork_from") and previous.get("fork_prefix")
-                and previous.get("fork_prefix") == _fingerprint(agent, home, history,
-                                                                session_dir=previous.get("fork_dir"))):
+                and _matches_record({"home": previous.get("home"), "prefix": previous.get("fork_prefix"),
+                                     **({"account": previous["account"]} if "account" in previous else {})},
+                                    history, session_dir=previous.get("fork_dir"))
+                and _adopt_state(previous, previous["fork_from"])):
             fork_from = previous["fork_from"]
+
+        if cross_profile:
+            agent.journal("agy_profile_switch", resumed=bool(resume or fork_from))
 
         handoff = _handoff_prefix(history, session_dir=getattr(agent, "h", None),
                                   prev_home=previous.get("home") or prev_saved.get("home"), new_home=home)
@@ -872,7 +999,18 @@ def neon(agent: Any) -> str | None:
                                   message="Antigravity profile hit quota before making workspace changes; "
                                           "checking remaining profiles.")
                     continue
-                raise AntigravityError(_format_protocol_error(exc)) from None
+                if cross_profile and not exc.mutated and fallback_blocks is not None:
+                    # Cross-profile trajectory rejected before any workspace mutation: start fresh with handoff.
+                    neon_acp.close(agent)
+                    agent.observe("transport_fallback",
+                                  message="Cross-profile resume was not accepted; starting a fresh session with "
+                                          "conversation context.")
+                    try:
+                        result = _acp(agent, home, model_id, mode, None, None, fallback_blocks)
+                    except neon_acp.ProtocolError as exc2:
+                        raise AntigravityError(_format_protocol_error(exc2)) from None
+                else:
+                    raise AntigravityError(_format_protocol_error(exc)) from None
         else:
             message = last_item.get("content")
             if resume:
@@ -915,9 +1053,11 @@ def neon(agent: Any) -> str | None:
     agent.meta.pop("antigravity_prev", None)
     cid = result.get("conversation_id")
     if isinstance(cid, str) and cid:
+        key = agent._profile_keys.get(home)
         agent.meta["antigravity"] = {
             "id": cid,
             "home": home,
+            "account": key.name if key else None,
             "prefix": _fingerprint(agent, home, agent.items),
             "len": len(agent.items),
         }
