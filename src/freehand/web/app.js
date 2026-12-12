@@ -1060,6 +1060,28 @@ function drawRetry() {
   box.querySelector(".retry-countdown").textContent = left ? `Retrying in ${left}s` : "Retrying now";
   const reason = r.status ? `HTTP ${r.status}` : r.reason || "";
   box.querySelector(".diagnostic").textContent = reason + (r.detail && r.detail !== reason ? `: ${r.detail}` : "");
+  let actions = box.querySelector(".retry-actions");
+  if (r.layer === "subscription") {
+    if (!actions) {
+      actions = el("div", "retry-actions");
+      const onceBtn = el("button", "btn ink", "Use OpenRouter (this turn)");
+      onceBtn.type = "button";
+      onceBtn.addEventListener("click", () => sessionCredits("once"));
+      const onBtn = el("button", "btn", "Enable for session");
+      onBtn.type = "button";
+      onBtn.addEventListener("click", () => sessionCredits("on"));
+      actions.append(onceBtn, onBtn);
+      if (view.state?.subscription_route === "neon") {
+        const checkBtn = el("button", "btn", "Recheck quotas");
+        checkBtn.type = "button";
+        checkBtn.addEventListener("click", () => refreshQuotas());
+        actions.append(checkBtn);
+      }
+      box.append(actions);
+    }
+  } else {
+    actions?.remove();
+  }
   if (left) view.retryTimer = setTimeout(() => { if (view.retry === r) drawRetry(); }, 1000);
 }
 
@@ -4375,21 +4397,34 @@ const runShell = async (text) => {
 };
 
 async function sessionCredits(arg = "") {
-  if (arg && arg !== "on" && arg !== "off") return notice("Use /credits on or /credits off.");
+  if (arg && arg !== "on" && arg !== "off" && arg !== "once") {
+    return notice("Use /credits on, /credits once, or /credits off.");
+  }
   try {
     if (!view.session && !arg) return toast("OpenRouter fallback is off by default for new subscription sessions.");
     if (!await ensureSession()) return;
     const id = view.session;
     if (!view.state?.subscription_route) return notice("Use /credits on an Astra or Neon subscription connection.");
     if (arg) {
-      const { state } = await api(at("config"), { key: "openrouter_credits", value: arg === "on" });
+      const value = arg === "once" ? "once" : arg === "on";
+      const { state } = await api(at("config"), { key: "openrouter_credits", value });
       if (id !== view.session) return;
       setState(state);
     }
-    toast(view.state.openrouter_credits ? "Paid OpenRouter fallback on for this session."
-      : "OpenRouter credits off. This session waits for subscription quota.");
+    const mode = view.state.openrouter_credits_mode || (view.state.openrouter_credits ? "on" : "off");
+    toast(mode === "once" ? "Paid OpenRouter fallback allowed for this turn only."
+      : mode === "on" ? "Paid OpenRouter fallback on for this session."
+        : "OpenRouter credits off. This session waits for subscription quota.");
   } catch (err) { notice(err.message); }
 }
+
+const refreshQuotas = guard(async () => {
+  if (!view.session) return;
+  const res = await api(at("refresh-quotas"), {});
+  if (res.state) setState(res.state);
+  drawService(serviceLimits.name || "Antigravity", true);
+  toast("Cleared cached Antigravity cooldowns; rechecking quotas.");
+});
 
 // What typing "/" offers. Each does its thing here, in the page; nothing of it goes to the model.
 const COMMANDS = [
@@ -4401,7 +4436,7 @@ const COMMANDS = [
     const lines = [st.model, st.account, ...(st.profiles || []), st.cost].filter(Boolean);
     popMenu($("more"), [...lines, "-", ["Close", () => {}]], "route-status");
   }],
-  ["/credits", "paid OpenRouter fallback for this session (on or off)", sessionCredits],
+  ["/credits", "paid OpenRouter fallback for this session (on, once, or off)", sessionCredits],
   ["/effort", "reasoning effort", () => pickEffort($("model"))],
   ["/diff", "what the files changed since your last message", () => showChanges()],
   ["/undo", "put the files back as they were before your last message", () => undo()],
@@ -6316,15 +6351,15 @@ $("more").addEventListener("click", () => {
     : "";
   const subItems = [];
   if (st.subscription_route) {
-    const on = Boolean(st.openrouter_credits);
-    subItems.push([`Paid fallback: ${on ? "On (turn off)" : "Off (turn on)"}`, () => sessionCredits(on ? "off" : "on")]);
+    const mode = st.openrouter_credits_mode || (st.openrouter_credits ? "on" : "off");
+    if (mode === "off") {
+      subItems.push(["Paid fallback: Use once (this turn)", () => sessionCredits("once")]);
+      subItems.push(["Paid fallback: Turn on for session", () => sessionCredits("on")]);
+    } else {
+      subItems.push([`Paid fallback: ${mode === "once" ? "Once" : "On"} (turn off)`, () => sessionCredits("off")]);
+    }
     if (st.subscription_route === "neon") {
-      subItems.push(["Refresh Antigravity quotas", guard(async () => {
-        const res = await api(at("refresh-quotas"), {});
-        if (res.state) setState(res.state);
-        drawService(serviceLimits.name || "Antigravity", true);
-        toast("Cleared cached Antigravity cooldowns");
-      })]);
+      subItems.push(["Refresh Antigravity quotas", () => refreshQuotas()]);
     }
     subItems.push("-");
   }

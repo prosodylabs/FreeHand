@@ -48,11 +48,11 @@ USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
                  "next_question", "send_reasoning", "context_window",
                  "max_output_tokens", "model_options", "service_tier", "subscription_route", "agy_homes",
-                 "agy_transport", "agy_sandbox", "agy_mode")
+                 "agy_transport", "agy_sandbox", "agy_mode", "max_fallback_usd")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
                      "max_output_tokens", "model_options", "service_tier", "subscription_route", "agy_homes",
-                     "agy_transport", "agy_sandbox", "agy_mode")
+                     "agy_transport", "agy_sandbox", "agy_mode", "max_fallback_usd")
 PROJECT_FILES = ("AGENTS.md", "CLAUDE.md")     # per directory, the first that exists
 # Context windows reported by GET /v1/models on the ChatGPT plan, 2026-10-11; the cache in models.json is preferred.
 # Built-in service presets for `freehand login <service>` (label, provider, api_key_env, api_base, default_model).
@@ -303,14 +303,25 @@ def save_setting(key: str, value: Any) -> None:
         write_settings(data)
 
 
-def set_credits(agent: Any, enabled: bool) -> None:
-    """Persist consent only here, including when a turn is already waiting."""
+def set_credits(agent: Any, enabled: bool | str) -> None:
+    """Persist consent only here, including when a turn is already waiting.
+    Accepts True/'on', False/'off', or 'once' (auto-resets to False after one paid turn)."""
+    if enabled == "on":
+        value: bool | str = True
+    elif enabled == "off":
+        value = False
+    elif enabled == "once":
+        value = "once"
+    elif type(enabled) is bool:
+        value = enabled
+    else:
+        raise ValueError("openrouter_credits must be on, off, or once")
     path = agent.h / "config.json"
     cfg = json.loads(path.read_text(encoding="utf-8"))
-    cfg["openrouter_credits"] = enabled
+    cfg["openrouter_credits"] = value
     _atomic_write_json(path, cfg)
-    agent.cfg["openrouter_credits"] = enabled
-    if enabled:
+    agent.cfg["openrouter_credits"] = value
+    if value in (True, "once"):
         agent.quota_wake.set()
 
 
@@ -1143,6 +1154,29 @@ def context_block(cwd: Path, max_chars: int = 40000, project: bool = True,
     if names:
         parts.append(mcp.note(names, own_command() + " mcp"))
     return "<context>\n" + "\n".join(parts) + "\n</context>\n\n"
+
+
+def fallback_context_addon(cwd: Path, max_chars: int = 40000, project: bool = True,
+                           mcp_names: list[str] | None = None) -> str:
+    """The parts omitted by context_block(..., compact=True) — user AGENTS.md, skills, and MCP bash notes —
+    for injecting into OpenRouter fallback system prompts when a Neon ACP session crosses to Freehand's tool loop."""
+    parts: list[str] = []
+    mine = user_file()
+    if mine:
+        text = mine.read_text(encoding="utf-8", errors="replace")
+        if len(text) > max_chars:
+            text = text[:max_chars] + f"\n…[truncated; full file: {mine}]"
+        parts.append(f'<user_instructions path="{mine}">\n{text.strip()}\n</user_instructions>')
+    listed = [s for s in skills(cwd, project) if s["model_invocation"]]
+    if listed:
+        rows = "\n".join(f"- {s['name']}: {s['description']} ({s['path']})" for s in listed)
+        parts.append("<skills>\nInstructions the person keeps for particular kinds of task, one file each. Read a "
+                     f"file when your task matches its description.\n{rows}\n</skills>")
+    from freehand import mcp
+    names = list(mcp.servers(load_settings())) if mcp_names is None else mcp_names
+    if names:
+        parts.append(mcp.note(names, own_command() + " mcp"))
+    return "\n\n".join(parts)
 
 
 def own_command() -> str:

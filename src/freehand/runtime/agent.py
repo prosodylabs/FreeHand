@@ -216,6 +216,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "status_line": True,
     "max_turns": 1000,
     "max_cost_usd": None,
+    "max_fallback_usd": None,
     "pricing_per_token": None,
     "context_window": None,
     "shell_environment_policy": None,
@@ -253,6 +254,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "status_line": "append a one-line status (turn, context size, tokens, cost, elapsed) after every turn",
         "max_turns": "maximum loop iterations per run or user message; null = unlimited",
         "max_cost_usd": "the loop stops when the accumulated cost exceeds this; null = unlimited",
+        "max_fallback_usd": "optional cap on paid OpenRouter fallback spend for this session; null = unlimited",
         "pricing_per_token": "USD per token used for the cost shown to you: input, cached_input, output and optionally "
                              "cache_write (default: the input rate); null = the built-in price of the model (a gateway "
                              "prefix such as gw- is ignored), or no cost shown when the model is unknown",
@@ -577,6 +579,10 @@ class ModelError(Exception):
                 or bool(UNPAIRED.search(message)))
 
 
+class FallbackCapReached(Exception):
+    """Paid OpenRouter fallback reached max_fallback_usd for this session."""
+
+
 def image_input_error(body: str) -> bool:
     """Some gateways report image validation as an HTTP 200 stream with an unknown error code."""
     return bool(re.search(r"input_image image_url normalization error|\binvalid_image(?:_[a-z]+)?\b|"
@@ -762,6 +768,8 @@ class Agent:
         self.permission_handler: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None
         self.paid_turn_usd: float | None = None
         self._openrouter = False  # paid fallback for the remainder of one user turn
+        self._or_addon: str | None = None
+        self._fallback_effort: str | None = None
         self._compacting = False
         self._summary_request: Any = None
         self.request_ends: list[int] = []               # message counts of the last requests (Claude cache points)
@@ -1122,7 +1130,7 @@ class Agent:
     def credentials(self, force_refresh: bool = False) -> tuple[str | None, str]:
         """The secret for the next call and which credential it is: "chatgpt", "google", "api_key" or "none"."""
         if self._openrouter:
-            if self.cfg.get("openrouter_credits") is not True:
+            if not _subs.credits_enabled(self.cfg):
                 raise _auth.NeedLogin("OpenRouter credits disabled. No further paid request sent.")
             key = _providers.api_key(_subs.KEY)
             if not key:
@@ -1288,13 +1296,39 @@ class Agent:
             return f"{host} sent a reply that could not be read{retried}: {detail}"
         return f"{host} answered HTTP {status}: {detail}"
 
+    def _fallback_cap_reason(self) -> str | None:
+        cap = self.cfg.get("max_fallback_usd")
+        if cap is None:
+            return None
+        try:
+            limit = float(cap)
+        except (TypeError, ValueError):
+            return None
+        spent = float(self.meta.get("fallback_usd") or 0.0)
+        if limit >= 0 and spent >= limit:
+            return f"max_fallback_usd=${limit:.2f} reached (OpenRouter fallback spend: ${spent:.2f})"
+        return None
+
+    def _consume_once_credits(self) -> None:
+        if self.cfg.get("openrouter_credits") != "once":
+            return
+        self.cfg["openrouter_credits"] = False
+        try:
+            path = self.h / "config.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data["openrouter_credits"] = False
+                write_json(path, data)
+        except (OSError, ValueError):
+            pass
+
     def wait_or_fallback(self, plan: str, reset: float | None) -> bool:
         """Keep the current request and tool results in place. Only the user can enable paid routing."""
         self.quota_wake.clear()
         self._check_cancel()
         if reset is not None and reset <= now():
             return False
-        if self.cfg.get("openrouter_credits") is not True:
+        if not _subs.credits_enabled(self.cfg):
             # A provider with no usable timestamp gets a sparse retry, never a tight loop.
             when = reset or now() + 1800
             label = time.strftime("%d %b %H:%M:%S %Z", time.localtime(when))
@@ -1307,7 +1341,7 @@ class Agent:
             self._set_abort(self.quota_wake.set)
             try:
                 self.observe("retry", layer="subscription", reason=reason, retry_at=when, wait_s=max(0, when - now()),
-                             attempt=1, detail="Use /credits on for paid OpenRouter fallback.")
+                             attempt=1, detail="Use /credits once or /credits on for paid OpenRouter fallback.")
                 self.quota_wake.wait(max(0, when - now()))
             finally:
                 self._set_abort(None)
@@ -1315,9 +1349,12 @@ class Agent:
                 self.notify_route()
                 self.save_meta()
             self._check_cancel()
-            if now() >= when or self.cfg.get("openrouter_credits") is not True:
+            if now() >= when or not _subs.credits_enabled(self.cfg):
                 self.observe("model_call", turn=self.meta["turn"])
                 return False
+        cap_reason = self._fallback_cap_reason()
+        if cap_reason:
+            raise FallbackCapReached(cap_reason)
         self._openrouter = True
         self.paid_turn_usd = 0.0
         self.notify_route()
@@ -1816,12 +1853,18 @@ class Agent:
         self.agy_home = None
         self.agy_plan = []
         self.paid_turn_usd = None
+        self._or_addon = None
+        self._fallback_effort = None
         if _subs.route(self.cfg) != "neon":
             self.close_neon()
         try:
             return self._run_turn(interactive)
         finally:
+            if self._openrouter:
+                self._consume_once_credits()
             self._openrouter = False
+            self._or_addon = None
+            self._fallback_effort = None
             self.agy_home = None
             self.agy_checking = False
             if _subs.route(self.cfg):
@@ -1836,6 +1879,8 @@ class Agent:
             self.observe("model_call", turn=self.meta["turn"] + 1)
             try:
                 reply = _subs.neon(self)
+            except FallbackCapReached as exc:
+                return "stopped_max_cost", str(exc)
             except _subs.AntigravityError as exc:
                 return "error", str(exc)
             if reply is not None:
@@ -1843,6 +1888,13 @@ class Agent:
                     self._on_stream("response.output_text.delta", {"delta": reply})
                 self._on_stream("response.completed", {})
                 return ("replied" if interactive else "done"), reply
+            # Crossing agy -> OpenRouter: agy's context_used reflects agy's internal system prompt and tool traces,
+            # not Freehand's transcript. Re-estimate from items so OpenRouter doesn't trigger false compaction.
+            self.meta.pop("compaction_usage", None)
+            self.meta["last_context_tokens"] = (
+                _compaction.estimate(self.prompt) + _compaction.estimate(self.tools) + _compaction.estimate(self.items)
+            )
+            self.context_est = None
         # Keep session-wide turn numbers while giving each run its own loop budget.
         start_turn = self.meta["turn"]
         empty_replies = 0
@@ -1854,6 +1906,10 @@ class Agent:
                 return "stopped_max_turns", f"max_turns={self.cfg.get('max_turns')} reached"
             if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
                 return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
+            if self._openrouter:
+                cap_reason = self._fallback_cap_reason()
+                if cap_reason:
+                    return "stopped_max_cost", cap_reason
             self._check_cancel()
             self.load_transcript_if_edited()
             self.flush_notes()
@@ -1866,6 +1922,10 @@ class Agent:
                 self.compact_context()
             if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
                 return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
+            if self._openrouter:
+                cap_reason = self._fallback_cap_reason()
+                if cap_reason:
+                    return "stopped_max_cost", cap_reason
             if progress is not None:
                 note = progress.note()
                 if note:
@@ -1876,9 +1936,18 @@ class Agent:
             checkpoint = _compaction.usage_checkpoint(self) if _compaction.settings(self.cfg)["enabled"] else None
             try:
                 resp = self.call_model()
+            except FallbackCapReached as exc:
+                return "stopped_max_cost", str(exc)
             except ModelError as exc:
                 # An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
                 if exc.status == 400 and re.search(r"\beffort\b|\breasoning_effort\b", exc.body, re.I):
+                    if (self._openrouter and _subs.route(self.cfg) == "neon"
+                            and self.cfg.get("reasoning_effort") == "xhigh"
+                            and not self._fallback_effort):
+                        self._fallback_effort = "high"
+                        self.observe("transport_fallback",
+                                     message="OpenRouter rejected xhigh effort for Neon; retrying with high effort.")
+                        continue
                     return "error", self.failure_text(exc)
                 if _compaction.overflow(exc):
                     if not overflow_compacted and self.compact_context(force=True):

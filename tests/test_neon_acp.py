@@ -19,6 +19,7 @@ from test_subscriptions import quota, routed
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="executable fixture uses a shebang")
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+_ORIG_CALL_MODEL = agent.Agent.call_model
 
 PEER = '''
 import json, os, sys
@@ -93,7 +94,7 @@ for line in sys.stdin:
         assert params["sessionId"] == sid
         blocks = params["prompt"]
         prompt = blocks[0]["text"]
-        if home.name == "second":
+        if home.name == "second" and prompt.strip().endswith("switch"):
             assert "hello" in prompt and "answer" in prompt and prompt.endswith("switch")
         elif prompt == "hello":
             assert "Previous conversation" not in prompt
@@ -113,7 +114,15 @@ for line in sys.stdin:
         if prompt == "disconnect":
             break
         if prompt == "rpc_error":
-            send(id=req["id"], error=dict(code=-32000, message="Quota exceeded for model"))
+            send(id=req["id"], error=dict(code=-32000, message="Backend internal failure"))
+            continue
+        if prompt.strip().endswith("quota_before_edit") and home.name == "first":
+            send(id=req["id"], error=dict(code=429, message="RESOURCE_EXHAUSTED: quota exceeded"))
+            continue
+        if prompt.strip().endswith("quota_after_edit") and home.name == "first":
+            update("tool_call", toolCallId="mut", kind="edit", title="Edit file", status="completed",
+                   content=[dict(type="diff", path="test.py", oldText="a\\n", newText="b\\n")])
+            send(id=req["id"], error=dict(code=429, message="RESOURCE_EXHAUSTED: quota exceeded"))
             continue
         if prompt.strip().endswith("review"):
             send(id=999, method="session/request_permission", params=dict(
@@ -314,7 +323,7 @@ def test_acp_fast_settings_check_no_project_workspace_and_rpc_error_detail(neon,
 
     # JSON-RPC errors surface sanitized details without double "Antigravity Antigravity" prefix.
     status, err = a.submit("rpc_error")
-    assert status == "error" and "Quota exceeded for model" in err
+    assert status == "error" and "Backend internal failure" in err
     assert not err.startswith("Antigravity Antigravity")
 
     # A "No project" isolated workspace (project: None in session.json) is allowed even with project_instructions=False.
@@ -499,3 +508,205 @@ def test_tui_permission_modal_roundtrip(neon, tmp_path, monkeypatch):
         assert "approved:allow_once" in (homes[0] / "events").read_text()
     finally:
         app.agent.close_neon()
+
+
+def test_openrouter_fallback_injects_compact_context_resets_compaction_and_consumes_once(neon, tmp_path, monkeypatch):
+    from freehand.runtime import compaction, providers
+    a, homes, remaining = neon
+    monkeypatch.setattr(agent.Agent, "call_model", _ORIG_CALL_MODEL)
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / ".fh"))
+    (tmp_path / ".fh").mkdir(exist_ok=True)
+    (tmp_path / ".fh" / "AGENTS.md").write_text("USER_AGENT_RULE_XYZ\n", encoding="utf-8")
+
+    # Turn 1 on agy with compact Turn-1 context (no user_instructions in transcript.json).
+    compact_msg = session.context_block(tmp_path, project=True, compact=True) + "hello"
+    assert "<user_instructions" not in compact_msg
+    assert a.submit(compact_msg) == ("replied", "answer")
+    # Simulate large agy internal context that exceeds OpenRouter's compaction threshold.
+    a.cfg["context_window"] = 100_000
+    a.cfg["compaction"] = {"enabled": True, "threshold_tokens": 50_000, "reserve_tokens": 16_384, "keep_recent_tokens": 20_000}
+    a.meta["last_context_tokens"] = 95_000
+    a.save_meta()
+
+    # Exhaust both profiles and enable one-turn paid fallback (/credits once).
+    for h in homes:
+        remaining[h] = 0
+    session.set_credits(a, "once")
+    monkeypatch.setattr(providers, "api_key", lambda env: "fake-key")
+    monkeypatch.setattr(compaction, "prepare", lambda *args, **kw: pytest.fail("agy context size must not trigger compaction"))
+    sent_bodies = []
+
+    def fake_post(owner, url, headers, body, read):
+        sent_bodies.append(body)
+        return {"choices": [{"finish_reason": "stop", "message": {"content": "paid answer"}}],
+                "usage": {"prompt_tokens": 800, "completion_tokens": 20, "cost": 0.03}}
+
+    monkeypatch.setattr(providers, "_post", fake_post)
+    assert a.submit("continue via openrouter") == ("replied", "paid answer")
+    assert len(sent_bodies) == 1
+    sys_msg = sent_bodies[0]["messages"][0]["content"]
+    assert "USER_AGENT_RULE_XYZ" in sys_msg
+    assert "Handoff from Antigravity" in sys_msg
+    assert "Edit file" in sys_msg and "pytest -q" in sys_msg
+    assert "secret_internal" not in sys_msg and "Inspecting files" not in sys_msg
+    # transcript.json itself stays untouched by the outbound system addon.
+    assert "USER_AGENT_RULE_XYZ" not in json.dumps(a.items)
+    # /credits once automatically resets back to False after the paid turn completes.
+    assert a.cfg["openrouter_credits"] is False
+    assert json.loads((a.h / "config.json").read_text())["openrouter_credits"] is False
+
+
+def test_warm_agy_resume_after_openrouter_turn_and_bounded_handoff(neon, monkeypatch):
+    from freehand.runtime import providers
+    a, homes, remaining = neon
+    monkeypatch.setattr(agent.Agent, "call_model", _ORIG_CALL_MODEL)
+    assert a.submit("hello") == ("replied", "answer")
+    assert a.meta["antigravity"]["id"] == "conversation-first"
+
+    # Turn 2: exhaust profiles, run an OpenRouter turn that executes a tool call and replies.
+    for h in homes:
+        remaining[h] = 0
+    session.set_credits(a, "once")
+    monkeypatch.setattr(providers, "api_key", lambda env: "fake-key")
+    step = [0]
+
+    def fake_post(owner, url, headers, body, read):
+        step[0] += 1
+        if step[0] == 1:
+            return {"choices": [{"finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": "",
+                "tool_calls": [{"id": "c1", "type": "function",
+                                "function": {"name": "bash",
+                                             "arguments": json.dumps({"command": "echo hi", "description": "Say hi"})}}]
+            }}], "usage": {"prompt_tokens": 500, "completion_tokens": 15, "cost": 0.01}}
+        return {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "or done"}}],
+                "usage": {"prompt_tokens": 600, "completion_tokens": 10, "cost": 0.01}}
+
+    monkeypatch.setattr(providers, "_post", fake_post)
+    monkeypatch.setattr(a, "tool_bash", lambda args, k: "hi\n[exit 0, 0.1s]")
+    assert a.submit("run echo on openrouter") == ("replied", "or done")
+    assert a.meta.get("antigravity_prev", {}).get("id") == "conversation-first"
+
+    # Turn 3: quota returns on Profile 1 -> resumes warm conversation-first with OpenRouter delta (including tool summary).
+    remaining[homes[0]] = 50
+    for h in homes:
+        key = a._profile_keys.get(str(h))
+        if key:
+            subs.cooldowns.clear(key)
+    a.agy_balances.clear()
+    assert a.submit("back on agy") == ("replied", "answer")
+    assert "antigravity_prev" not in a.meta
+    assert a.meta["antigravity"]["id"] == "conversation-first"
+    records = [json.loads(ln) for ln in (homes[0] / "meta.jsonl").read_text().splitlines()]
+    assert any(r["method"] == "session/resume" for r in records)
+    last_prompt = [r for r in records if r["method"] == "session/prompt"][-1]["params"]["prompt"][0]["text"]
+    assert "Intervening turn(s) ran via OpenRouter" in last_prompt
+    assert "echo hi" in last_prompt and "[exit 0, 0.1s]" in last_prompt and "or done" in last_prompt
+
+    # Verify cold handoff bounds very long histories without losing first or last turns.
+    long_hist = [{"role": "user" if i % 2 == 0 else "assistant", "content": f"turn-{i} " + ("x" * 2000)} for i in range(40)]
+    bounded = subs._format_history_turns(long_hist, max_chars=8000)
+    assert len(bounded) <= 8200 and "turn-0" in bounded and "turn-39" in bounded and "omitted for length" in bounded
+
+
+def test_max_fallback_usd_caps_openrouter_without_blocking_subscription(neon, monkeypatch):
+    from freehand.runtime import providers
+    a, homes, remaining = neon
+    monkeypatch.setattr(agent.Agent, "call_model", _ORIG_CALL_MODEL)
+    a.cfg["max_fallback_usd"] = 0.05
+    for h in homes:
+        remaining[h] = 0
+    session.set_credits(a, True)
+    monkeypatch.setattr(providers, "api_key", lambda env: "fake-key")
+    monkeypatch.setattr(providers, "_post", lambda *args: {
+        "choices": [{"finish_reason": "stop", "message": {"content": "paid once"}}],
+        "usage": {"prompt_tokens": 500, "completion_tokens": 10, "cost": 0.06},
+    })
+    assert a.submit("first paid") == ("replied", "paid once")
+    assert a.meta["fallback_usd"] == 0.06
+    # Next turn while still exhausted hits max_fallback_usd before making another OpenRouter call.
+    monkeypatch.setattr(providers, "_post", lambda *args: pytest.fail("exceeded max_fallback_usd"))
+    status, summary = a.submit("second paid")
+    assert status == "stopped_max_cost" and "max_fallback_usd=$0.05" in summary
+    # Subscription turns are NOT blocked by max_fallback_usd once quota returns.
+    remaining[homes[0]] = 50
+    for h in homes:
+        key = a._profile_keys.get(str(h))
+        if key:
+            subs.cooldowns.clear(key)
+    a.agy_balances.clear()
+    assert a.submit("hello") == ("replied", "answer")
+
+
+def test_midturn_quota_rollover_only_before_mutation(neon):
+    a, homes, _ = neon
+    # Pre-mutation 429 on Profile 1 safely rolls over to Profile 2.
+    assert a.submit("quota_before_edit") == ("replied", "answer")
+    assert a.meta["antigravity"]["id"] == "conversation-second"
+    assert a.agy_balances[str(homes[0])][0] == "exhausted"
+    assert (homes[1] / "events").exists()
+
+    # Post-mutation 429 stops cleanly without rolling over or replaying.
+    a.close_neon()
+    a.meta.pop("antigravity", None)
+    a.agy_balances.clear()
+    for h in homes:
+        key = a._profile_keys.get(str(h))
+        if key:
+            subs.cooldowns.clear(key)
+    (homes[1] / "events").unlink()
+    status, err = a.submit("quota_after_edit")
+    assert status == "error" and "workspace actions had already started" in err
+    assert not (homes[1] / "events").exists()
+
+
+def test_openrouter_xhigh_effort_falls_back_to_high_on_400(neon, monkeypatch):
+    from freehand.runtime import providers
+    a, homes, remaining = neon
+    monkeypatch.setattr(agent.Agent, "call_model", _ORIG_CALL_MODEL)
+    a.cfg["reasoning_effort"] = "xhigh"
+    for h in homes:
+        remaining[h] = 0
+    session.set_credits(a, "once")
+    monkeypatch.setattr(providers, "api_key", lambda env: "fake-key")
+    efforts = []
+
+    def fake_post(owner, url, headers, body, read):
+        efforts.append((body.get("reasoning") or {}).get("effort"))
+        if efforts[-1] == "xhigh":
+            raise providers.HTTPStatusError(400, json.dumps({"error": {"message": "Unsupported reasoning_effort xhigh"}}))
+        return {"choices": [{"finish_reason": "stop", "message": {"content": "ok at high"}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 10, "cost": 0.01}}
+
+    monkeypatch.setattr(providers, "_post", fake_post)
+    assert a.submit("run xhigh") == ("replied", "ok at high")
+    assert efforts == ["xhigh", "high"]
+    assert a.cfg["reasoning_effort"] == "xhigh"  # saved effort preserved
+
+
+def test_refresh_quotas_wakes_paused_subscription_wait(neon, tmp_path, monkeypatch):
+    a, homes, remaining = neon
+    for h in homes:
+        remaining[h] = 0
+    c = control.Controller(a.h, tmp_path)
+    c.agent.cfg.update(a.cfg)
+    session.set_credits(c.agent, False)
+    paused = threading.Event()
+    orig_observe = c.observe
+
+    def spy_observe(kind, data):
+        orig_observe(kind, data)
+        if kind == "retry" and data.get("layer") == "subscription":
+            paused.set()
+
+    c.agent.observer = spy_observe
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(c.agent.submit, "hello")
+            assert paused.wait(5), "turn did not pause on exhausted quota"
+            remaining[homes[0]] = 50
+            c.refresh_quotas()
+            assert fut.result(timeout=10) == ("replied", "answer")
+    finally:
+        c.closed = True
+        c.agent.close_neon()

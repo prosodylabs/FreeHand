@@ -324,7 +324,9 @@ class Controller:
                 "project": session.project_path(info), "stopping": self.stopping,
                 "retry": self.retry, "transport_notice": self.transport_notice,
                 "subscription_route": subscriptions.route(cfg),
-                "openrouter_credits": cfg.get("openrouter_credits") is True,
+                "openrouter_credits": subscriptions.credits_enabled(cfg),
+                "openrouter_credits_mode": subscriptions.credits_mode(cfg),
+                "max_fallback_usd": cfg.get("max_fallback_usd"),
                 "paid_turn": self.agent._openrouter,
                 "route_detail": ui.route_detail(self.agent) if subscriptions.route(cfg) else "",
                 "profiles": ui.profile_rows(self.agent),
@@ -864,6 +866,7 @@ class Controller:
                 key = self.agent._profile_keys.get(home) or subscriptions.login_status(home)[1]
                 subscriptions.cooldowns.clear(key)
                 self.agent.agy_balances.pop(home, None)
+            self.agent.quota_wake.set()
         with limits._lock:
             limits._cache.pop("antigravity", None)
         self.emit({"type": "route", "state": self.state()})
@@ -1209,8 +1212,9 @@ class Controller:
         works, it is set when the turn is over: a turn does not change model halfway."""
         if key == "openrouter_credits":
             with self.lock:
-                if not subscriptions.route(self.agent.cfg) or type(value) is not bool:
-                    raise ControlError("Use /credits on or off on an Astra or Neon subscription connection.")
+                valid = type(value) is bool or value in ("on", "off", "once")
+                if not subscriptions.route(self.agent.cfg) or not valid:
+                    raise ControlError("Use /credits on, once, or off on an Astra or Neon subscription connection.")
                 if self.locked_elsewhere():
                     raise ControlError("Change credits in the FreeHand window running this session.")
                 session.set_credits(self.agent, value)

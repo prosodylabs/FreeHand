@@ -983,7 +983,7 @@ def cmd_acp(args: argparse.Namespace) -> int:
                                   ("provider", args.provider), ("api_base", args.api_base),
                                   ("api_key_env", args.api_key_env)) if v}
     if args.credits:
-        overrides["openrouter_credits"] = args.credits == "on"
+        overrides["openrouter_credits"] = "once" if args.credits == "once" else (args.credits == "on")
     return acp.run(overrides)
 
 
@@ -1355,8 +1355,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="resume a session by ID (prefix), or pick one from this directory")
     parser.add_argument("--fork", "--fork-session", dest="fork", action="store_true",
                         help="with --resume or -c: go on in a copy of the session, leaving it as it was")
-    parser.add_argument("--credits", choices=["on", "off"],
-                        help="paid OpenRouter fallback for a subscription session (default off waits for quota)")
+    parser.add_argument("--credits", choices=["on", "off", "once"],
+                        help="paid OpenRouter fallback for a subscription session (default off waits for quota; "
+                             "once allows one paid turn)")
     parser.add_argument("--model", dest="session_model", help="model for this session")
     parser.add_argument("--effort", dest="session_effort", choices=["none", "low", "medium", "high", "xhigh", "max"],
                         help="reasoning effort for this session, among those the model takes (none: thinking off)")
@@ -1510,7 +1511,7 @@ def main(argv: list[str] | None = None) -> int:
                                     ("provider", args.provider), ("api_base", args.api_base),
                                     ("api_key_env", args.api_key_env)) if v}
     if args.credits:
-        overrides["openrouter_credits"] = args.credits == "on"
+        overrides["openrouter_credits"] = "once" if args.credits == "once" else (args.credits == "on")
     if args.provider == "openai-chat" and not (args.api_base and args.session_model):
         print("--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 "
               "--model <model id> --api-key-env OPENROUTER_API_KEY).", file=sys.stderr)

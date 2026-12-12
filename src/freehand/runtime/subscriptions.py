@@ -32,6 +32,19 @@ _credits_cache: dict[tuple[str, int], bool] = {}
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
+def credits_enabled(cfg: dict) -> bool:
+    """Whether paid OpenRouter fallback is currently permitted for this session ('once' or True)."""
+    return cfg.get("openrouter_credits") in (True, "once")
+
+
+def credits_mode(cfg: dict) -> str:
+    """'once', 'on', or 'off'."""
+    val = cfg.get("openrouter_credits")
+    if val == "once":
+        return "once"
+    return "on" if val is True else "off"
+
+
 def route(cfg: dict) -> str:
     """Only the exact, explicitly configured pair may cross a billing boundary."""
     if cfg.get("gateway") or cfg.get("accounts"):
@@ -272,16 +285,21 @@ def _profiles(agent: Any, homes: list[str]) -> Iterator[tuple[str, Path | None, 
     yield from cached
 
 
-def select_profile(agent: Any) -> tuple[str | None, float | None]:
+def select_profile(agent: Any, *, skip_homes: set[str] | None = None) -> tuple[str | None, float | None]:
     """Choose an available profile, or the earliest reset across verified exhausted accounts."""
     homes = agent.cfg.get("agy_homes", [""])
     if "agy_homes" in agent.cfg and (
             not isinstance(homes, list) or not homes
             or not all(isinstance(h, str) and os.path.isabs(h) and os.path.isdir(h) for h in homes)):
         raise AntigravityError("agy_homes must list existing absolute profile directories.")
+    skipped = skip_homes or set()
     resets = []
     unknown = None
     for home, key, cached in _profiles(agent, homes):
+        if home in skipped:
+            _, recorded = agent.agy_balances.get(home, ("exhausted", cached))
+            resets.append(recorded or cached)
+            continue
         # A plan can regain quota early. Don't pause or spend credits on the strength of an old zero.
         if cached and cooldowns.recent(key, 1800):
             agent.agy_balances[home] = ("exhausted", cached)
@@ -438,17 +456,234 @@ def _acp_blocks(item: dict, prefix: str = "") -> list[dict[str, Any]]:
     return blocks
 
 
-def _handoff_prefix(history: list[dict]) -> str:
-    visible = []
-    for item in history:
-        if not isinstance(item, dict) or item.get("role") not in ("user", "assistant"):
+MAX_HANDOFF_CHARS = 48_000
+
+
+def _recent_agy_tools(session_dir: Path | None, limit: int = 30) -> list[dict[str, Any]]:
+    """Read lightweight agy_tool step metadata since the last OpenRouter turn (never raw tool output)."""
+    if session_dir is None:
+        return []
+    path = session_dir / "log" / "journal.jsonl"
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    tools: list[dict[str, Any]] = []
+    for raw in lines:
+        if not raw.strip():
             continue
-        text = _item_text(item)
-        if text:
-            visible.append({"role": item["role"], "text": text})
-    if not visible:
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        kind = ev.get("kind")
+        if kind == "model_call" and ev.get("billing") == "openrouter":
+            tools.clear()
+        elif kind == "agy_tool":
+            tools.append(ev)
+    return tools[-limit:]
+
+
+def _format_agy_tools_summary(tools: list[dict[str, Any]], max_chars: int = 3200) -> str:
+    if not tools:
         return ""
-    return "Previous conversation (for context):\n" + json.dumps(visible) + "\n\nCurrent request:"
+    lines: list[str] = []
+    total = 0
+    for ev in tools:
+        tk = str(ev.get("tool_kind") or "other")
+        title = " ".join(str(ev.get("title") or "Tool").split())[:140]
+        paths = [str(p) for p in (ev.get("paths") or []) if p][:4]
+        cmd = " ".join(str(ev.get("command") or "").split())[:160]
+        status = str(ev.get("status") or "completed")
+        parts = [f"- [{tk}] {title}"]
+        if paths:
+            parts.append(" · " + ", ".join(paths))
+        if cmd and cmd not in title:
+            parts.append(f" · `$ {cmd}`")
+        if status not in ("completed", "in_progress", "pending"):
+            parts.append(f" ({status})")
+        line = "".join(parts)
+        if total + len(line) + 1 > max_chars:
+            lines.append(f"- … ({len(tools) - len(lines)} more Antigravity tool step(s) omitted)")
+            break
+        lines.append(line)
+        total += len(line) + 1
+    return "\n".join(lines)
+
+
+def _has_full_context(items: list[dict[str, Any]]) -> bool:
+    for item in items[:3]:
+        if isinstance(item, dict) and item.get("role") == "user":
+            txt = _item_text(item)
+            if "<user_instructions" in txt or "<skills>" in txt:
+                return True
+    return False
+
+
+def openrouter_system_addon(agent: Any) -> str:
+    """System-prompt supplement for OpenRouter fallback turns on Neon: restores user instructions/skills/MCP
+    omitted by compact Turn-1 context and summarizes prior Antigravity work without mutating transcript.json."""
+    if route(agent.cfg) != "neon":
+        return ""
+    cached = getattr(agent, "_or_addon", None)
+    if cached is not None:
+        return cached
+    parts: list[str] = []
+    if not _has_full_context(agent.items):
+        try:
+            from freehand import session as _session
+            addon = _session.fallback_context_addon(
+                Path(agent.cfg["workdir"]),
+                project=agent.cfg.get("project_instructions", True) is not False,
+            )
+            if addon:
+                parts.append(addon)
+        except Exception:  # noqa: BLE001
+            pass
+    tools = _recent_agy_tools(getattr(agent, "h", None))
+    had_agy = bool(tools or agent.meta.get("antigravity_prev") or agent.meta.get("antigravity"))
+    if had_agy:
+        handoff = [
+            "## Handoff from Antigravity",
+            "Earlier turns in this session ran through Antigravity's native agent. This turn runs on OpenRouter "
+            "with Freehand's native tools (`bash`, `apply_patch`, etc.) — use Freehand's tools rather than "
+            "Antigravity-specific tool names (`read_file`, `edit_file`, `run_command`).",
+        ]
+        summary = _format_agy_tools_summary(tools)
+        if summary:
+            handoff.append("Recent Antigravity tool actions:\n" + summary)
+        parts.append("\n\n".join(handoff))
+    result = "\n\n".join(parts)
+    agent._or_addon = result
+    return result
+
+
+def _summarize_tool_call(tc: dict[str, Any], result_text: str) -> str:
+    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+    name = str(fn.get("name") or "tool")
+    raw_args = fn.get("arguments")
+    args: dict[str, Any] = {}
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, dict):
+                args = parsed
+        except ValueError:
+            pass
+    elif isinstance(raw_args, dict):
+        args = raw_args
+    status = ""
+    if result_text:
+        tail = result_text.strip().splitlines()[-1] if result_text.strip() else ""
+        if tail.startswith("[exit ") or tail.startswith("[killed"):
+            status = " " + tail
+        elif "error" in tail.lower() or "failed" in tail.lower():
+            status = " (failed)"
+        else:
+            status = " (ok)"
+    if name == "bash":
+        desc = " ".join(str(args.get("description") or "").split())[:100]
+        cmd = " ".join(str(args.get("command") or "").split())[:140]
+        body = f'{desc}: `{cmd}`' if desc and cmd else (f'`{cmd}`' if cmd else desc or "command")
+        return f"bash {body}{status}"
+    if name == "apply_patch":
+        patch = str(args.get("patch") or args.get("input") or "")
+        files = re.findall(r"^\*\*\* (?:Update|Add|Delete) File: (.+)$", patch, re.M)
+        if files:
+            shown = ", ".join(f.strip() for f in files[:4])
+            extra = f" +{len(files) - 4}" if len(files) > 4 else ""
+            return f"apply_patch ({shown}{extra}){status}"
+        return f"apply_patch{status}"
+    return f"{name}{status}"
+
+
+def _format_history_turns(history: list[dict], *, max_chars: int = MAX_HANDOFF_CHARS) -> str:
+    """Format Chat-format conversation history cleanly as readable Markdown, including OpenRouter tool summaries."""
+    tool_results: dict[str, str] = {}
+    for item in history:
+        if isinstance(item, dict) and item.get("role") == "tool" and item.get("tool_call_id"):
+            tool_results[str(item["tool_call_id"])] = _item_text(item)
+    entries: list[str] = []
+    pending_tools: list[str] = []
+    for item in history:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        if role == "user":
+            if pending_tools:
+                entries.append("### Assistant\n[Tools run: " + "; ".join(pending_tools[:12]) + "]")
+                pending_tools.clear()
+            text = _item_text(item).strip()
+            if text:
+                entries.append(f"### User\n{text}")
+        elif role == "assistant":
+            calls = item.get("tool_calls") or []
+            for tc in calls:
+                if isinstance(tc, dict):
+                    cid = str(tc.get("id") or "")
+                    pending_tools.append(_summarize_tool_call(tc, tool_results.get(cid, "")))
+            text = _item_text(item).strip()
+            if text:
+                block = "### Assistant\n"
+                if pending_tools:
+                    shown = pending_tools[:12]
+                    more = f" (+{len(pending_tools) - 12} more)" if len(pending_tools) > 12 else ""
+                    block += "[Tools run: " + "; ".join(shown) + more + "]\n\n"
+                    pending_tools.clear()
+                block += text
+                entries.append(block)
+    if pending_tools:
+        shown = pending_tools[:12]
+        more = f" (+{len(pending_tools) - 12} more)" if len(pending_tools) > 12 else ""
+        entries.append("### Assistant\n[Tools run: " + "; ".join(shown) + more + "]")
+    if not entries:
+        return ""
+    joined = "\n\n".join(entries)
+    if len(joined) <= max_chars or len(entries) <= 2:
+        return joined[:max_chars]
+    # Keep the original request and as many newest turns as fit within max_chars.
+    head = entries[0][: max_chars // 4]
+    tail: list[str] = []
+    budget = max_chars - len(head) - 120
+    used = 0
+    for entry in reversed(entries[1:]):
+        chunk = entry if len(entry) <= budget else entry[-budget:]
+        if used + len(chunk) + 2 > budget and tail:
+            break
+        tail.append(chunk)
+        used += len(chunk) + 2
+        if used >= budget:
+            break
+    tail.reverse()
+    omitted = len(entries) - 1 - len(tail)
+    marker = f"\n\n[... {omitted} earlier turn(s) omitted for length ...]\n\n" if omitted > 0 else "\n\n"
+    return head + marker + "\n\n".join(tail)
+
+
+def _handoff_prefix(history: list[dict], *, session_dir: Path | None = None,
+                    prev_home: str | None = None, new_home: str | None = None) -> str:
+    body = _format_history_turns(history)
+    if not body:
+        return ""
+    extra = ""
+    if prev_home is not None and new_home is not None and prev_home != new_home:
+        summary = _format_agy_tools_summary(_recent_agy_tools(session_dir), max_chars=2400)
+        if summary:
+            extra = "\n\nRecent workspace actions from the previous Antigravity profile:\n" + summary
+    return f"Previous conversation (for context):\n\n{body}{extra}\n\nCurrent request:"
+
+
+def _openrouter_delta_prefix(delta_items: list[dict]) -> str:
+    body = _format_history_turns(delta_items, max_chars=24_000)
+    if not body:
+        return ""
+    return (
+        "[harness] Intervening turn(s) ran via OpenRouter while Antigravity quota was unavailable:\n\n"
+        f"{body}\n\n"
+        "Now continuing on Antigravity. Current request:"
+    )
 
 
 def _is_no_project_workspace(agent: Any) -> bool:
@@ -464,6 +699,9 @@ def _format_protocol_error(exc: neon_acp.ProtocolError) -> str:
     text = str(exc).strip()
     if not text.lower().startswith("antigravity"):
         text = f"Antigravity: {text}"
+    if exc.quota_exhausted and exc.mutated:
+        return (f"{text} Quota was hit after workspace actions had already started. "
+                "Inspect the workspace before retrying; no task was replayed.")
     return f"{text} Check the workspace before retrying. No task was replayed."
 
 
@@ -500,17 +738,30 @@ def _acp(agent: Any, home: str, model: str, mode: str, resume: str | None, fork_
             raise AntigravityError("Antigravity could not resume the saved session. Check the workspace before retrying. "
                                    "No task was replayed.") from None
         neon_acp.close(agent)
-        try:
-            return neon_acp.run(agent, env, identity, None, fallback_blocks, model=model, mode=mode,
-                                mcp_servers=mcp_servers, system_append=sys_append)
-        except neon_acp.ProtocolError as exc:
-            raise AntigravityError(_format_protocol_error(exc)) from None
-    except neon_acp.ProtocolError as exc:
-        raise AntigravityError(_format_protocol_error(exc)) from None
+        return neon_acp.run(agent, env, identity, None, fallback_blocks, model=model, mode=mode,
+                            mcp_servers=mcp_servers, system_append=sys_append)
+
+
+def _record_midturn_exhaustion(agent: Any, home: str) -> None:
+    """Re-verify a profile after a pre-mutation quota error and record a cooldown so select_profile moves on."""
+    key = agent._profile_keys.get(home)
+    until: float | None = None
+    try:
+        details = gemini_quota_details(_run(agent, ["usage", "--json"], home=home))
+        if hasattr(agent, "agy_windows"):
+            agent.agy_windows[home] = details["windows"]
+        if details["empty"]:
+            until = details["reset"]
+    except AntigravityError:
+        pass
+    if until is None:
+        until = time.time() + 300
+    agent.agy_balances[home] = ("exhausted", until)
+    cooldowns.save(key, until)
 
 
 def neon(agent: Any) -> str | None:
-    """Delegate a complete turn to Antigravity. Only a preflight zero selects OpenRouter."""
+    """Delegate a complete turn to Antigravity. Only a preflight or pre-mutation quota zero selects OpenRouter."""
     if agent.cfg.get("project_instructions") is False and not _is_no_project_workspace(agent):
         raise AntigravityError("Use a trusted project to run Antigravity's own agent and tools.")
     if not agent.items or agent.items[-1].get("role") != "user":
@@ -518,6 +769,12 @@ def neon(agent: Any) -> str | None:
     transport = agent.cfg.get("agy_transport", "acp")
     if transport not in ("acp", "print"):
         raise AntigravityError("Choose acp or print for agy_transport.")
+    effort = agent.cfg.get("reasoning_effort") or "high"
+    if effort not in ("low", "medium", "high", "xhigh"):
+        raise AntigravityError("Choose low, medium, high or xhigh for Antigravity Neon.")
+    mode = str(agent.cfg.get("agy_mode") or "auto")
+    if mode not in VALID_AGY_MODES:
+        raise AntigravityError(f"Choose one of {', '.join(VALID_AGY_MODES)} for agy_mode.")
     if transport == "acp":
         # Only invalidate profiles whose token metadata isn't trackable on disk (e.g. OS keychain).
         for home in list(agent._profile_keys):
@@ -525,80 +782,106 @@ def neon(agent: Any) -> str | None:
                 agent._profile_keys.pop(home, None)
     else:
         neon_acp.close(agent)
-    previous = agent.meta.get("antigravity", {})
-    while True:
-        agent.agy_checking = True
-        agent.notify_route()
-        home, reset = select_profile(agent)
-        agent.agy_checking = False
-        if home is not None:
-            break
-        neon_acp.close(agent)
-        if agent.wait_or_fallback("Antigravity Gemini", reset):
-            agent.meta.pop("antigravity", None)
-            return None
-        agent._profile_keys.clear()  # A sign-in could have changed during a multi-day wait.
-        if hasattr(agent, "_profile_stamps"):
-            agent._profile_stamps.clear()
-    agent.agy_home = home
-    agent.notify_route()
-    effort = agent.cfg.get("reasoning_effort") or "high"
-    if effort not in ("low", "medium", "high", "xhigh"):
-        raise AntigravityError("Choose low, medium, high or xhigh for Antigravity Neon.")
-    mode = str(agent.cfg.get("agy_mode") or "auto")
-    if mode not in VALID_AGY_MODES:
-        raise AntigravityError(f"Choose one of {', '.join(VALID_AGY_MODES)} for agy_mode.")
-    model_id = "gemini-4-neon-" + effort
     last_item = agent.items[-1]
     history = agent.items[:-1]
     if transport == "print":
         message = last_item.get("content")
         if not isinstance(message, str) or any(isinstance(item.get("content"), list) for item in history):
             raise AntigravityError("Antigravity print mode accepts text only. Use ACP transport or OpenRouter for images.")
-    resume: str | None = None
-    fork_from: str | None = None
-    extra_prefix = ""
-    if previous.get("home") == home and previous.get("id"):
-        saved_len = previous.get("len")
-        if previous.get("prefix") == _fingerprint(agent, home, history):
-            resume = previous["id"]
-        elif (isinstance(saved_len, int) and 0 <= saved_len < len(history)
-              and previous.get("prefix") == _fingerprint(agent, home, history[:saved_len])
-              and all(isinstance(it, dict) and it.get("role") == "user" and isinstance(it.get("content"), str)
-                      for it in history[saved_len:])):
-            # Preserve the live ACP session across !command shared outputs and /undo [harness] notes.
-            resume = previous["id"]
-            extra_prefix = "\n\n".join(it["content"] for it in history[saved_len:])
-    if (resume is None and transport == "acp" and previous.get("home") == home
-            and previous.get("fork_from") and previous.get("fork_prefix")
-            and previous.get("fork_prefix") == _fingerprint(agent, home, history,
-                                                            session_dir=previous.get("fork_dir"))):
-        fork_from = previous["fork_from"]
 
-    handoff = _handoff_prefix(history)
-    args = ["--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands",
-            "--model", model_id, "--settings", '{"useG1Credits":false}']
-    if resume:
-        args.extend(["--conversation", resume])
-    agent.meta["turn"] += 1
-    agent.meta.pop("antigravity", None)
-    agent.save_meta()  # an interrupted external turn may already have changed its conversation
-    while agent.tools_gate is not None and not agent.tools_gate.wait(0.2):
-        agent._check_cancel()
-    start = time.monotonic()
-    if transport == "acp":
-        prefix = extra_prefix if (resume or fork_from) else handoff
-        blocks = _acp_blocks(last_item, prefix=prefix)
-        fallback_blocks = _acp_blocks(last_item, prefix=handoff) if (resume or fork_from) else None
-        result = _acp(agent, home, model_id, mode, resume, fork_from, blocks, fallback_blocks=fallback_blocks)
-    else:
-        message = last_item.get("content")
+    previous = agent.meta.get("antigravity", {})
+    prev_saved = agent.meta.get("antigravity_prev", {})
+    rolled_homes: set[str] = set()
+    turn_counted = False
+    model_id = "gemini-4-neon-" + effort
+
+    while True:
+        while True:
+            agent.agy_checking = True
+            agent.notify_route()
+            home, reset = select_profile(agent, skip_homes=rolled_homes)
+            agent.agy_checking = False
+            if home is not None:
+                break
+            neon_acp.close(agent)
+            if agent.wait_or_fallback("Antigravity Gemini", reset):
+                if previous.get("id") and previous.get("home") is not None and not prev_saved:
+                    agent.meta["antigravity_prev"] = dict(previous)
+                agent.meta.pop("antigravity", None)
+                agent.save_meta()
+                return None
+            rolled_homes.clear()
+            agent._profile_keys.clear()  # A sign-in could have changed during a multi-day wait.
+            if hasattr(agent, "_profile_stamps"):
+                agent._profile_stamps.clear()
+
+        agent.agy_home = home
+        agent.notify_route()
+        resume: str | None = None
+        fork_from: str | None = None
+        extra_prefix = ""
+        if previous.get("home") == home and previous.get("id"):
+            saved_len = previous.get("len")
+            if previous.get("prefix") == _fingerprint(agent, home, history):
+                resume = previous["id"]
+            elif (isinstance(saved_len, int) and 0 <= saved_len < len(history)
+                  and previous.get("prefix") == _fingerprint(agent, home, history[:saved_len])
+                  and all(isinstance(it, dict) and it.get("role") == "user" and isinstance(it.get("content"), str)
+                          for it in history[saved_len:])):
+                # Preserve the live ACP session across !command shared outputs and /undo [harness] notes.
+                resume = previous["id"]
+                extra_prefix = "\n\n".join(it["content"] for it in history[saved_len:])
+        elif (transport == "acp" and prev_saved.get("home") == home and prev_saved.get("id")
+              and isinstance(prev_saved.get("len"), int) and 0 <= prev_saved["len"] < len(history)
+              and prev_saved.get("prefix") == _fingerprint(agent, home, history[:prev_saved["len"]])):
+            # Warm return to the same profile after one or more intervening OpenRouter turns.
+            resume = prev_saved["id"]
+            extra_prefix = _openrouter_delta_prefix(history[prev_saved["len"]:])
+        if (resume is None and transport == "acp" and previous.get("home") == home
+                and previous.get("fork_from") and previous.get("fork_prefix")
+                and previous.get("fork_prefix") == _fingerprint(agent, home, history,
+                                                                session_dir=previous.get("fork_dir"))):
+            fork_from = previous["fork_from"]
+
+        handoff = _handoff_prefix(history, session_dir=getattr(agent, "h", None),
+                                  prev_home=previous.get("home") or prev_saved.get("home"), new_home=home)
+        args = ["--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands",
+                "--model", model_id, "--settings", '{"useG1Credits":false}']
         if resume:
-            if extra_prefix:
-                message = extra_prefix + "\n\n" + message
-        elif handoff:
-            message = handoff + "\n" + message
-        result = _run(agent, args, message, home=home)
+            args.extend(["--conversation", resume])
+        if not turn_counted:
+            agent.meta["turn"] += 1
+            turn_counted = True
+        agent.meta.pop("antigravity", None)
+        agent.save_meta()  # an interrupted external turn may already have changed its conversation
+        while agent.tools_gate is not None and not agent.tools_gate.wait(0.2):
+            agent._check_cancel()
+        start = time.monotonic()
+        if transport == "acp":
+            prefix = extra_prefix if (resume or fork_from) else handoff
+            blocks = _acp_blocks(last_item, prefix=prefix)
+            fallback_blocks = _acp_blocks(last_item, prefix=handoff) if (resume or fork_from) else None
+            try:
+                result = _acp(agent, home, model_id, mode, resume, fork_from, blocks, fallback_blocks=fallback_blocks)
+            except neon_acp.ProtocolError as exc:
+                if exc.quota_exhausted and not exc.mutated and home not in rolled_homes:
+                    neon_acp.close(agent)
+                    rolled_homes.add(home)
+                    _record_midturn_exhaustion(agent, home)
+                    agent.observe("transport_fallback",
+                                  message="Antigravity profile hit quota before making workspace changes; "
+                                          "checking remaining profiles.")
+                    continue
+                raise AntigravityError(_format_protocol_error(exc)) from None
+        else:
+            message = last_item.get("content")
+            if resume:
+                if extra_prefix:
+                    message = extra_prefix + "\n\n" + message
+            elif handoff:
+                message = handoff + "\n" + message
+            result = _run(agent, args, message, home=home)
+        break
     # Keep streamed Antigravity thought summaries transient; never persist them into Freehand's transcript/journal.
     agent._summary = ""
     agent._pending_summaries.clear()
@@ -629,6 +912,7 @@ def neon(agent: Any) -> str | None:
     agent.items.append({"role": "assistant", "content": reply})
     agent.journal("assistant", text=reply)
     agent.edited_pending = False
+    agent.meta.pop("antigravity_prev", None)
     cid = result.get("conversation_id")
     if isinstance(cid, str) and cid:
         agent.meta["antigravity"] = {

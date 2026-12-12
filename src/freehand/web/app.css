@@ -665,6 +665,7 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 .perm-card .perm-head { font-weight: 600; font-size: 13.5px; color: var(--ink); }
 .perm-card .perm-paths { font: 12.5px/1.4 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 .perm-card .perm-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.retry-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .agy-plan { margin: 6px 0; padding: 8px 12px; border: 1px solid var(--hair); border-radius: 8px;
   background: var(--fill); font-size: 12.5px; }
 .agy-plan .plan-head { font-weight: 600; color: var(--muted); margin-bottom: 4px; font-size: 11.5px;

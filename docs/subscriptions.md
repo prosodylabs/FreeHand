@@ -13,12 +13,19 @@ composer, run `/credits` to check the current session.
 - `/credits off` waits for a subscription reset. The current task resumes
   automatically while FreeHand stays running. Keep the terminal or web server
   alive. Interrupting the task cancels the wait.
-- `/credits on` permits paid OpenRouter fallback in this session only. It can
-  wake a paused task immediately. Turning credits off cannot undo a request
-  that has already started.
-- For a headless run, use `freehand --credits on -p "your task"` to permit
-  paid fallback. The switch only applies to these subscription routes. A direct
-  OpenRouter connection bills normally.
+- `/credits once` permits paid OpenRouter fallback for a single turn and
+  automatically resets back to off once that paid turn completes. It wakes a
+  paused task immediately.
+- `/credits on` permits paid OpenRouter fallback for the rest of this session.
+  It can wake a paused task immediately. Turning credits off cannot undo a
+  request that has already started.
+- Set `"max_fallback_usd"` in `~/.freehand/config.json` (or session config) to
+  cap cumulative paid OpenRouter fallback spend per session without stopping
+  subscription turns.
+- For a headless run, use `freehand --credits once -p "your task"` or
+  `freehand --credits on -p "your task"` to permit paid fallback. The switch
+  only applies to these subscription routes. A direct OpenRouter connection
+  bills normally.
 
 FreeHand keeps confirmed exhaustion deadlines under `~/.freehand/quota/`, keyed
 by a hash of the signed-in account. FreeHand does not poll while it waits for a known reset.
@@ -76,12 +83,20 @@ FreeHand never auto-grants tool permissions on your behalf; in interactive termi
 to approve, deny, or cancel each `session/request_permission` request directly inside FreeHand.
 
 A matching follow-up reuses the worker — including across `/effort` changes (via `session/set_model`), `!command`
-outputs, and `/undo` notes. Forking or branching at the tip uses `session/fork` when supported, and stale saved IDs
-fall back cleanly to a fresh session with visible history. After a restart FreeHand resumes the saved conversation if
-the account and history still match. Attached images travel natively over ACP (`promptCapabilities.image`), and global
-MCP servers configured in FreeHand are forwarded on `session/new`. Optional connection settings: `"agy_sandbox": false`
-(default `true`), `"agy_mode": "auto" | "accept-edits" | "plan" | "default"`, and top-level `"title_connection"` (e.g.
-a local gateway ID) for zero-cost automatic titles on subscription chats.
+outputs, and `/undo` notes. When a Neon session crosses into OpenRouter fallback, FreeHand restores your user
+`AGENTS.md`, skills, and `freehand mcp` notes into OpenRouter's system prompt, summarizes recent Antigravity file/command
+actions, resets context-size estimates to prevent false compaction, and retries once with `high` if OpenRouter rejects
+`xhigh` effort. Returning to the same Antigravity profile after an intervening OpenRouter turn resumes the warm ACP
+session with a compact delta of the OpenRouter work; switching profiles or starting fresh uses a bounded readable
+handoff. If a profile hits quota mid-turn *before* running any mutating tool (`edit`, `delete`, `move`, `execute`),
+FreeHand records its cooldown and safely rolls over to remaining profiles (or waits/falls back); if mutating tools
+already ran, FreeHand stops without replaying. Forking or branching at the tip uses `session/fork` when supported, and
+stale saved IDs fall back cleanly to a fresh session with visible history. Attached images travel natively over ACP
+(`promptCapabilities.image`), and global MCP servers configured in FreeHand are forwarded on `session/new`. Optional
+connection settings: `"agy_sandbox": false` (default `true`), `"agy_mode": "auto" | "accept-edits" | "plan" | "default"`,
+`"max_fallback_usd"` (per-session paid fallback spend cap), and top-level `"title_connection"` (e.g. a local gateway ID)
+for zero-cost automatic titles on subscription chats. `/status refresh` (or **Recheck quotas** in the web UI) clears
+cached cooldowns and immediately wakes a paused turn to recheck profiles.
 
 ACP requires Google AI credits to be off in the selected profile's `agy` settings. FreeHand checks this before it opens
 a worker. For a CLI without ACP support, set `"agy_transport": "print"` on the Neon connection. Print mode accepts text

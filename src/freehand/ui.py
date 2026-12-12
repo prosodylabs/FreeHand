@@ -69,7 +69,7 @@ COMMAND_GROUPS = [
     }),
     ("Model", {
         "/model": "switch the model",
-        "/credits": "paid OpenRouter fallback for this session (on or off, default off waits for a reset)",
+        "/credits": "paid OpenRouter fallback for this session (on, once, or off; default off waits for a reset)",
         "/effort": "reasoning effort, among those the model takes",
         "/usage": "this session's tokens and cost (and your ChatGPT plan's page)",
     }),
@@ -368,12 +368,17 @@ def plan_text(agent: Agent) -> str:
     (a gateway). Its words match /status's list of credentials, so the two never seem to disagree."""
     route = subscriptions.route(agent.cfg)
     if route:
+        cap = agent.cfg.get("max_fallback_usd")
+        cap_note = f" (cap ${float(cap):.2f})" if isinstance(cap, (int, float)) else ""
         if agent._openrouter:
-            return "Using paid OpenRouter · " + route_detail(agent)
+            return "Using paid OpenRouter · " + route_detail(agent) + cap_note
         plan = "ChatGPT" if route == "astra" else "Antigravity · " + route_detail(agent)
-        if agent.cfg.get("openrouter_credits") is True:
-            return f"{plan} · paid OpenRouter fallback on"
-        return f"{plan} · OpenRouter credits off"
+        mode = subscriptions.credits_mode(agent.cfg)
+        if mode == "once":
+            return f"{plan} · paid OpenRouter fallback once{cap_note}"
+        if mode == "on":
+            return f"{plan} · paid OpenRouter fallback on{cap_note}"
+        return f"{plan} · OpenRouter credits off{cap_note}"
     provider = str(agent.cfg.get("provider") or "openai-responses")
     env = str(agent.cfg.get("api_key_env") or "")
     base = str(agent.cfg.get("api_base") or "").rstrip("/")
@@ -2904,11 +2909,11 @@ class Interactive:
             if not subscriptions.route(self.agent.cfg):
                 self.say("/credits controls fallback on Astra and Neon subscription connections only.", "warn")
                 return None
-            if arg and arg not in ("on", "off"):
-                self.say("Use /credits on or /credits off.", "err")
+            if arg and arg not in ("on", "off", "once"):
+                self.say("Use /credits on, /credits once, or /credits off.", "err")
                 return None
             if arg:
-                session.set_credits(self.agent, arg == "on")
+                session.set_credits(self.agent, arg)
             self.say(plan_text(self.agent))
         elif cmd == "/model":
             self.model_menu = connections.model_menu()
@@ -3049,7 +3054,8 @@ class Interactive:
                     key = self.agent._profile_keys.get(home) or subscriptions.login_status(home)[1]
                     subscriptions.cooldowns.clear(key)
                     self.agent.agy_balances.pop(home, None)
-                self.say("Cleared cached Antigravity cooldowns; profiles will be rechecked on the next turn.", "dim")
+                self.agent.quota_wake.set()
+                self.say("Cleared cached Antigravity cooldowns; rechecking profiles now.", "dim")
             self.status()
         elif cmd == "/context":
             editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"

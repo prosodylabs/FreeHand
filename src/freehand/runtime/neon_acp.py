@@ -17,7 +17,13 @@ from typing import Any, NamedTuple
 
 VALID_TOOL_KINDS = frozenset({"read", "edit", "delete", "move", "search", "execute", "think", "fetch",
                               "switch_mode", "other"})
+MUTATING_TOOL_KINDS = frozenset({"edit", "delete", "move", "execute"})
 VALID_STATUSES = frozenset({"in_progress", "pending", "completed", "failed", "cancelled"})
+_QUOTA_RE = re.compile(
+    r"(?:resource[_\s-]*exhausted|quota(?:\s+exceeded|\s+exhausted|\s+limit)?|rate[_\s-]*limit|usage[_\s-]*limit|"
+    r"too\s+many\s+requests|http\s*429|\b429\b|limit\s+reached)",
+    re.I,
+)
 
 
 class WorkerKey(NamedTuple):
@@ -32,10 +38,20 @@ class WorkerKey(NamedTuple):
 class ProtocolError(Exception):
     """Only local diagnostics, never the server's raw JSON or credentials."""
 
-    def __init__(self, message: str, *, code: int | None = None, detail: str = "") -> None:
+    def __init__(self, message: str, *, code: int | None = None, detail: str = "",
+                 mutated: bool = False, quota_exhausted: bool = False) -> None:
         super().__init__(message)
         self.code = code
         self.detail = detail
+        self.mutated = mutated
+        self.quota_exhausted = quota_exhausted
+
+
+def _is_quota_error(code: int | None, detail: str, message: str, stderr_tail: collections.deque) -> bool:
+    if code in (429, -32029):
+        return True
+    sample = " ".join(part for part in (detail, message, *(list(stderr_tail)[-4:])) if part)
+    return bool(sample and _QUOTA_RE.search(sample))
 
 
 class SessionUnavailable(ProtocolError):
@@ -410,6 +426,7 @@ class Client:
         blocked_title: str | None = None
         boundary = False
         in_thought = False
+        mutated = False
 
         def close_thought() -> None:
             nonlocal in_thought
@@ -418,7 +435,7 @@ class Client:
                 agent._on_stream("response.reasoning_summary_part.done", {})
 
         def update(item: dict) -> None:
-            nonlocal blocked_title, boundary, in_thought
+            nonlocal blocked_title, boundary, in_thought, mutated
             kind = _text(item.get("sessionUpdate"))
             if kind == "agent_thought_chunk":
                 content = item.get("content")
@@ -452,6 +469,8 @@ class Client:
                         tool_order.append(key)
                     if tool["tool_kind"] == "execute" and prior.get("tool_kind") != "execute":
                         agent.meta["bash_calls"] += 1
+                    if tool["tool_kind"] in MUTATING_TOOL_KINDS or tool.get("command") or tool.get("diff"):
+                        mutated = True
                     tools[key] = tool
                     boundary = True
                     agent.observe("agy_tool", id=key, first=not prior, **tool)
@@ -485,6 +504,17 @@ class Client:
 
         try:
             result = self._call(agent, "session/prompt", {"sessionId": self.session, "prompt": blocks}, update)
+        except ProtocolError as exc:
+            close_thought()
+            exc.mutated = mutated
+            exc.quota_exhausted = exc.quota_exhausted or _is_quota_error(
+                exc.code, exc.detail, str(exc), self.stderr_tail
+            )
+            try:
+                self._send(method="session/cancel", params={"sessionId": self.session})
+            except (OSError, ValueError):
+                pass
+            raise
         except BaseException:
             close_thought()
             try:
@@ -494,11 +524,14 @@ class Client:
             raise
         close_thought()
         if blocked_title is not None:
-            raise ProtocolError(f"Tool approval required for {blocked_title}. Freehand did not grant it.")
+            raise ProtocolError(f"Tool approval required for {blocked_title}. Freehand did not grant it.",
+                                mutated=mutated)
         if result.get("stopReason") != "end_turn":
             reason = _text(result.get("stopReason"))
             extra = f" ({reason})" if reason else ""
-            raise ProtocolError(f"Antigravity stopped before completing the turn{extra}.")
+            raise ProtocolError(f"Antigravity stopped before completing the turn{extra}.",
+                                mutated=mutated,
+                                quota_exhausted=_is_quota_error(None, reason, reason, self.stderr_tail))
         usage.update(_usage(result))
         return {
             "response": "".join(parts),

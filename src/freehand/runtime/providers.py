@@ -1011,7 +1011,16 @@ class Chat:
         send_reasoning, fill_empty = _chat_sends_reasoning(cfg.get("send_reasoning", "auto"), host, slug, agent.items)
         mistral = host.endswith("mistral.ai") or slug.startswith(_MISTRAL_MODELS)
         id_map: dict[str, str] = {}
-        messages: list[dict[str, Any]] = [{"role": "system", "content": agent.prompt}]
+        system_prompt = agent.prompt
+        if getattr(agent, "_openrouter", False):
+            try:
+                from . import subscriptions as _subs
+            except ImportError:
+                import subscriptions as _subs
+            addon = _subs.openrouter_system_addon(agent)
+            if addon:
+                system_prompt = (system_prompt + "\n\n" + addon) if system_prompt else addon
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for it in self.normalize_parts(agent.items):
             role = it.get("role")
             if role == "assistant":
@@ -1045,7 +1054,8 @@ class Chat:
         if cfg.get("max_output_tokens"):
             key = "max_completion_tokens" if slug.startswith(("o1", "o3", "o4", "gpt-5", "gpt-6")) else "max_tokens"
             body[key] = int(cfg["max_output_tokens"])
-        body.update(_chat_effort(cfg.get("reasoning_effort"), host, slug))
+        effort = getattr(agent, "_fallback_effort", None) or cfg.get("reasoning_effort")
+        body.update(_chat_effort(effort, host, slug))
         body.update(cfg.get("request_extra") or {})            # explicit user fields always win
         return body
 
