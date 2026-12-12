@@ -21,7 +21,7 @@ composer, run `/credits` to check the current session.
   OpenRouter connection bills normally.
 
 FreeHand keeps confirmed exhaustion deadlines under `~/.freehand/quota/`, keyed
-by a hash of the signed-in account. A known cooldown needs no quota polling.
+by a hash of the signed-in account. FreeHand does not poll while it waits for a known reset.
 FreeHand checks a plan again at its reset if a task is waiting, or on the next
 message if the session is idle. Without a usable reset time a waiting task
 retries every 30 minutes. Paid turns finish on OpenRouter before switching back.
@@ -83,9 +83,12 @@ Each successful sign-in updates the connection's `agy_homes` list immediately.
 Rerun setup after an interruption. Start a new Neon session after setup.
 
 Keep each directory tied to one account. FreeHand checks the last profile first,
-then the others in order. Duplicate sign-ins count once. Run
-`freehand agy-profiles --refresh` to clear saved deadlines before your next
-turn if you know a plan reset early. Google AI credits stay disabled.
+then the others in order. Duplicate sign-ins count once. FreeHand tries profiles
+without a saved deadline first. If none has quota, it rechecks any zero balance
+recorded at least 30 minutes ago before waiting or using paid fallback. To force
+a check sooner, run `freehand agy-profiles --refresh` before your next turn.
+Google AI credits stay disabled.
+
 FreeHand waits for the earliest eligible account when all are exhausted.
 It resumes by conversation ID only when the profile,
 session path and transcript still match. A switch starts a fresh conversation

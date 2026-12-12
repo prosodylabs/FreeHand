@@ -72,6 +72,22 @@ def read(key: Path | None) -> float | None:
     return None
 
 
+def recent(key: Path | None, seconds: float) -> bool:
+    # The file is replaced on each confirmed zero, even when the reset time hasn't changed.
+    try:
+        return key is not None and time.time() - key.stat().st_mtime < seconds
+    except OSError:
+        return False
+
+
+def clear(key: Path | None) -> None:
+    if key:
+        try:
+            key.unlink(missing_ok=True)
+        except OSError:
+            pass  # A read-only cache cannot override a live balance.
+
+
 def save(key: Path | None, when: float | None) -> None:
     if not key or not deadline(when):
         return

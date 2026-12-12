@@ -9,7 +9,7 @@ import signal
 import subprocess
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 try:
     from . import compaction, cooldowns, providers, shellenv
@@ -190,17 +190,11 @@ def login_status(home: str) -> tuple[bool, Path | None]:
     return False, None
 
 
-def select_profile(agent: Any) -> tuple[str | None, float | None]:
-    """Choose an available profile, or the earliest reset across verified exhausted accounts."""
-    homes = agent.cfg.get("agy_homes", [""])
-    if "agy_homes" in agent.cfg and (
-            not isinstance(homes, list) or not homes
-            or not all(isinstance(h, str) and os.path.isabs(h) and os.path.isdir(h) for h in homes)):
-        raise AntigravityError("agy_homes must list existing absolute profile directories.")
+def _profiles(agent: Any, homes: list[str]) -> Iterator[tuple[str, Path | None, float | None]]:
+    """Try profiles without a cooldown first. Avoid extra CLI calls while one is usable."""
     current = agent.meta.get("antigravity", {}).get("home")
-    resets = []
+    cached = []
     checked = set()
-    unknown = None
     # The CLI has shared sign-in state on some installations. Check one profile at a time.
     for home in sorted(dict.fromkeys(homes), key=lambda h: h != current):
         agent._check_cancel()
@@ -209,17 +203,39 @@ def select_profile(agent: Any) -> tuple[str | None, float | None]:
         key = agent._profile_keys[home]
         if key and key in checked:
             continue
-        until = cooldowns.read(key)
-        if not until:
-            try:
-                empty, until = gemini_quota(_run(agent, ["usage", "--json"], home=home))
-            except AntigravityError as exc:
-                unknown = exc
-                continue
-            if not empty:
-                return home, None
-            cooldowns.save(key, until)
         checked.add(key)
+        until = cooldowns.read(key)
+        if until:
+            cached.append((home, key, until))
+        else:
+            yield home, key, None
+    yield from cached
+
+
+def select_profile(agent: Any) -> tuple[str | None, float | None]:
+    """Choose an available profile, or the earliest reset across verified exhausted accounts."""
+    homes = agent.cfg.get("agy_homes", [""])
+    if "agy_homes" in agent.cfg and (
+            not isinstance(homes, list) or not homes
+            or not all(isinstance(h, str) and os.path.isabs(h) and os.path.isdir(h) for h in homes)):
+        raise AntigravityError("agy_homes must list existing absolute profile directories.")
+    resets = []
+    unknown = None
+    for home, key, cached in _profiles(agent, homes):
+        # A plan can regain quota early. Don't pause or spend credits on the strength of an old zero.
+        if cached and cooldowns.recent(key, 1800):
+            resets.append(cached)
+            continue
+        try:
+            empty, until = gemini_quota(_run(agent, ["usage", "--json"], home=home))
+        except AntigravityError as exc:
+            unknown = exc
+            continue
+        if cached and not until:
+            cooldowns.clear(key)
+        if not empty:
+            return home, None
+        cooldowns.save(key, until)
         resets.append(until)
     if unknown:
         raise unknown

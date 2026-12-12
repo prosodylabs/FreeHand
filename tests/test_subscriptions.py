@@ -214,7 +214,7 @@ def test_neon_waits_until_first_reset_and_skips_longer_cooldowns(tmp_path, monke
     for i in range(4):
         (tmp_path / str(i)).mkdir()
     a = routed(tmp_path, monkeypatch, "neon", agy_homes=homes)
-    clock = [1800000000]
+    clock = [int(subs.time.time())]
     monkeypatch.setattr(subs.time, "time", lambda: clock[0])
     monkeypatch.setattr(subs, "login_status", lambda h: (True, subs.cooldowns.account_key("neon", h)))
     probes, tasks, waits = [], [], []
@@ -241,6 +241,37 @@ def test_neon_waits_until_first_reset_and_skips_longer_cooldowns(tmp_path, monke
     assert waits == [86400] and probes == homes + [homes[1]]
     assert tasks == [(homes[1], "once")]
     assert "quota_resume_at" not in a.meta
+
+
+@pytest.mark.parametrize("credits", [False, True])
+def test_neon_rechecks_old_zeroes_before_waiting_or_paying(tmp_path, monkeypatch, credits):
+    import os
+    homes = [str(tmp_path / str(i)) for i in range(4)]
+    for i in range(4):
+        (tmp_path / str(i)).mkdir()
+    a = routed(tmp_path, monkeypatch, "neon", agy_homes=homes, openrouter_credits=credits)
+    keys = {h: subs.cooldowns.account_key("neon", h) for h in homes}
+    monkeypatch.setattr(subs, "login_status", lambda h: (True, keys[h]))
+    now = subs.time.time()
+    for key in keys.values():
+        subs.cooldowns.save(key, now + 86400)
+        os.utime(key, (now - 3600, now - 3600))
+    probes = []
+
+    def run(owner, args, message=None, *, home):
+        if message is None:
+            probes.append(home)
+            return weekly(int(home == homes[2]), now + 7200)
+        assert home == homes[2] and message == "hello"
+        return {"response": "on plan"}
+
+    monkeypatch.setattr(subs, "_run", run)
+    monkeypatch.setattr(a, "wait_or_fallback", lambda *args: pytest.fail("usable profile skipped"))
+    assert a.submit("hello") == ("replied", "on plan")
+    assert probes == homes[:3]
+    assert subs.cooldowns.read(keys[homes[0]]) == now + 7200
+    assert subs.cooldowns.read(keys[homes[2]]) is None
+    assert subs.cooldowns.read(keys[homes[3]]) == now + 86400
 
 
 def test_unknown_balance_blocks_payment_but_another_plan_can_still_run(tmp_path, monkeypatch):
@@ -329,7 +360,7 @@ def test_neon_paid_fallback_expires_at_first_reset(tmp_path, monkeypatch):
     for i in range(4):
         (tmp_path / str(i)).mkdir()
     a = routed(tmp_path, monkeypatch, "neon", agy_homes=homes, openrouter_credits=True)
-    clock = [1800000000]
+    clock = [int(subs.time.time())]
     monkeypatch.setattr(subs.time, "time", lambda: clock[0])
     monkeypatch.setattr(subs, "login_status", lambda h: (True, subs.cooldowns.account_key("neon", h)))
     probes, paid = [], []
