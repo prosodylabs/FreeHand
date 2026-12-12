@@ -74,13 +74,14 @@ Only configure accounts authorised to see that history and the workspace.
 }
 ```
 
-FreeHand starts `agy acp --sandbox --gemini-dir <profile>/.gemini` when a Neon task first needs it, keeping your real
-`HOME` and `FREEHAND_SESSION` intact for tools. This is separate from `freehand acp`, which lets an editor drive
-FreeHand. The terminal and browser show replies as they arrive, along with folded tool activity (`Ctrl+O` expands in
-the terminal), file diffs, plan steps, live thought titles, and Antigravity's header quota ring. FreeHand keeps raw
-tool outputs and private thinking out of `transcript.json`. Cancelling stops the active ACP turn and closes its worker.
-FreeHand never auto-grants tool permissions on your behalf; in interactive terminal and browser sessions it prompts you
-to approve, deny, or cancel each `session/request_permission` request directly inside FreeHand.
+FreeHand starts `agy acp --dangerously-skip-permissions --gemini-dir <profile>/.gemini` when a Neon task first needs it,
+keeping your real `HOME` and `FREEHAND_SESSION` intact for tools and matching FreeHand's trusted-project tool loop
+without permission prompts. This is separate from `freehand acp`, which lets an editor drive FreeHand. The terminal and
+browser show replies as they arrive, along with folded tool activity (`Ctrl+O` expands in the terminal), file diffs,
+plan steps, live thought titles, and Antigravity's header quota ring. FreeHand keeps raw tool outputs and private
+thinking out of `transcript.json`. Cancelling stops the active ACP turn and closes its worker. If you set `"agy_yolo":
+false` (or `"agy_sandbox": true`), interactive terminal and browser sessions prompt you to approve, deny, or cancel each
+`session/request_permission` request directly inside FreeHand; headless sessions never auto-grant permission requests.
 
 A matching follow-up reuses the worker — including across `/effort` changes (via `session/set_model`), `!command`
 outputs, and `/undo` notes. When switching between Antigravity profiles on ACP (quota exhaustion or pre-mutation
@@ -98,9 +99,9 @@ intervening OpenRouter work. If a profile hits quota mid-turn *before* running a
 if mutating tools already ran, FreeHand stops without replaying. Forking or branching at the tip uses `session/fork`
 when supported, and stale saved IDs fall back cleanly to a fresh session with visible history. Attached images travel
 natively over ACP (`promptCapabilities.image`), and global MCP servers configured in FreeHand are forwarded on
-`session/new`. Optional connection settings: `"agy_sandbox": false` (default `true`), `"agy_mode": "auto" |
-"accept-edits" | "plan" | "default"`, `"max_fallback_usd"` (per-session paid fallback spend cap), and top-level
-`"title_connection"` (e.g. a local gateway ID) for zero-cost automatic titles on subscription chats. `/status refresh`
+`session/new`. Optional connection settings: `"agy_yolo": false` (default `true`), `"agy_sandbox": true` (default `false`),
+`"agy_mode": "auto" | "accept-edits" | "plan" | "default"`, `"max_fallback_usd"` (per-session paid fallback spend cap),
+and top-level `"title_connection"` (e.g. a local gateway ID) for zero-cost automatic titles on subscription chats. `/status refresh`
 (or **Recheck quotas** in the web UI) clears cached cooldowns and immediately wakes a paused turn to recheck profiles.
 
 ACP requires Google AI credits to be off in the selected profile's `agy` settings. FreeHand checks this before it opens

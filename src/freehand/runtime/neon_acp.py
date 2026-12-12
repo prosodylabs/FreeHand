@@ -32,6 +32,7 @@ class WorkerKey(NamedTuple):
     cwd: str
     settings_mtime: int | None
     sandbox: bool
+    yolo: bool
     mcp_key: str
 
 
@@ -255,6 +256,8 @@ class Client:
         self.inbox: queue.Queue = queue.Queue()
         self.stderr_tail: collections.deque = collections.deque(maxlen=30)
         cmd = ["agy", "acp"]
+        if identity.yolo:
+            cmd.append("--dangerously-skip-permissions")
         if identity.sandbox:
             cmd.append("--sandbox")
         if identity.home:

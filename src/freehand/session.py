@@ -48,11 +48,11 @@ USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
                  "next_question", "send_reasoning", "context_window",
                  "max_output_tokens", "model_options", "service_tier", "subscription_route", "agy_homes",
-                 "agy_transport", "agy_sandbox", "agy_mode", "max_fallback_usd")
+                 "agy_transport", "agy_sandbox", "agy_yolo", "agy_mode", "max_fallback_usd")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
                      "max_output_tokens", "model_options", "service_tier", "subscription_route", "agy_homes",
-                     "agy_transport", "agy_sandbox", "agy_mode", "max_fallback_usd")
+                     "agy_transport", "agy_sandbox", "agy_yolo", "agy_mode", "max_fallback_usd")
 PROJECT_FILES = ("AGENTS.md", "CLAUDE.md")     # per directory, the first that exists
 # Context windows reported by GET /v1/models on the ChatGPT plan, 2026-10-11; the cache in models.json is preferred.
 # Built-in service presets for `freehand login <service>` (label, provider, api_key_env, api_base, default_model).

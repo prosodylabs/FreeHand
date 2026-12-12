@@ -811,9 +811,11 @@ def _acp(agent: Any, home: str, model: str, mode: str, resume: str | None, fork_
         stamp = None
     except OSError:
         raise AntigravityError("Cannot verify Antigravity settings. No prompt sent.") from None
-    sandbox = agent.cfg.get("agy_sandbox", True) is not False
+    sandbox = agent.cfg.get("agy_sandbox", False) is True
+    yolo = agent.cfg.get("agy_yolo", True) is not False
     mcp_servers, mcp_key = _mcp_servers_for_acp()
-    identity = neon_acp.WorkerKey(home, agent._profile_keys.get(home), agent.cfg["workdir"], stamp, sandbox, mcp_key)
+    identity = neon_acp.WorkerKey(home, agent._profile_keys.get(home), agent.cfg["workdir"], stamp, sandbox, yolo,
+                                  mcp_key)
     client = agent._neon_client
     same_worker = (client is not None and client.identity == identity and client.proc.poll() is None
                    and ((resume is not None and client.session == resume)
@@ -974,6 +976,8 @@ def neon(agent: Any) -> str | None:
                                   prev_home=previous.get("home") or prev_saved.get("home"), new_home=home)
         args = ["--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands",
                 "--model", model_id, "--settings", '{"useG1Credits":false}']
+        if agent.cfg.get("agy_yolo", True) is not False:
+            args.append("--dangerously-skip-permissions")
         if resume:
             args.extend(["--conversation", resume])
         if not turn_counted:

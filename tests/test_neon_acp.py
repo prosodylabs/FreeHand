@@ -221,10 +221,12 @@ def test_acp_streams_preserves_home_reuses_worker_across_effort_and_hands_off(ne
     assert "Edit file" in journal_text  # lightweight tool metadata IS persisted for reloads/exports
     assert "file output" not in json.dumps(a.items) and "Inspecting files" not in json.dumps(a.items)
 
-    # Real HOME was preserved (profile isolation used --gemini-dir) and progress.PROMPT was appended via _meta.
+    # Real HOME was preserved (profile isolation used --gemini-dir), yolo mode is default (no --sandbox),
+    # and progress.PROMPT was appended via _meta.
     records = [json.loads(ln) for ln in (homes[0] / "meta.jsonl").read_text().splitlines()]
     new_req = next(r for r in records if r["method"] == "session/new")
     assert new_req["home"] == real_home and "--gemini-dir" in new_req["argv"]
+    assert "--dangerously-skip-permissions" in new_req["argv"] and "--sandbox" not in new_req["argv"]
     assert "Progress updates" in new_req["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
 
     # Effort change reuses the live ACP worker via session/set_model without restarting.
