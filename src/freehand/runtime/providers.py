@@ -378,6 +378,8 @@ class Responses:
         true or false."""
         cfg = agent.cfg
         setting = cfg.get("mid_turn_steering", "auto")
+        if getattr(agent, "_openrouter", False):
+            return False
         if setting in (False, "off") or not getattr(agent, "steerable", False) or getattr(agent, "_ws_off", False):
             return False
         if setting in (True, "on"):

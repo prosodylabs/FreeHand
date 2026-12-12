@@ -43,7 +43,7 @@ from rich.text import Text
 
 from freehand import (wake, __version__, brand, cli, connections, export, hooks, inputs, meter, session, style, tui,
                       usercommands)
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, providers, subscriptions
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
 from freehand.terminal_theme import TerminalTheme
@@ -186,6 +186,10 @@ def viewed_note(viewed: list[dict[str, Any]]) -> str:
 
 def cost_text(agent: Agent, long: bool = True) -> str:
     m = agent.meta
+    if "fallback_usd" in m:
+        if m.get("fallback_unknown"):
+            return "OpenRouter cost unknown"
+        return f"${m['fallback_usd']:.2f} OpenRouter"
     if not m.get("cost_known", True) or not m["input_tokens"]:
         return ""
     if m.get("auth") == "chatgpt":
@@ -262,6 +266,10 @@ NAME_A_KEY = "--api-key-env names one"     # ends what plan_text says of another
 def plan_text(agent: Agent) -> str:
     """How this session signs its requests: which credential, and the service when it is not the provider's own
     (a gateway). Its words match /status's list of credentials, so the two never seem to disagree."""
+    route = subscriptions.route(agent.cfg)
+    if route:
+        plan = "ChatGPT" if route == "astra" else "Antigravity"
+        return f"{plan} plan · paid OpenRouter fallback on quota exhaustion"
     provider = str(agent.cfg.get("provider") or "openai-responses")
     env = str(agent.cfg.get("api_key_env") or "")
     base = str(agent.cfg.get("api_base") or "").rstrip("/")
@@ -3303,7 +3311,10 @@ def session_rows(found: list[dict[str, Any]], folders: bool = False) -> list[tup
     for s in found:
         m = s.get("meta") or {}
         cost = ""
-        if m.get("cost_known", True) and float(m.get("cost_usd") or 0) >= 0.01:
+        if "fallback_usd" in m:
+            cost = (" · OpenRouter cost unknown" if m.get("fallback_unknown")
+                    else f" · ${m['fallback_usd']:.2f} OpenRouter")
+        elif m.get("cost_known", True) and float(m.get("cost_usd") or 0) >= 0.01:
             cost = f" · {'≈' if m.get('auth') == 'chatgpt' else ''}${float(m.get('cost_usd') or 0):.2f}"
         calls = f"{s['turns']} call{'s' * (s['turns'] != 1)}"
         title = s["title"] or "(no title)"

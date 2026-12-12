@@ -54,6 +54,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import auth as _auth
     from . import providers as _providers
     from . import compaction as _compaction
+    from . import subscriptions as _subs
     from . import progress as _progress
     from . import shellenv as _shellenv
     from . import calltrace as _trace
@@ -62,6 +63,7 @@ except ImportError:                    # run as a script (container mode): its o
     import auth as _auth  # noqa: E402
     import providers as _providers  # noqa: E402
     import compaction as _compaction  # noqa: E402
+    import subscriptions as _subs  # noqa: E402
     import progress as _progress  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
     import calltrace as _trace  # noqa: E402
@@ -748,6 +750,7 @@ class Agent:
         self.trace = _trace.Trace(_trace.trace_dir(root))   # what each call sent and got back; out of the model's view
         self._req: int | None = None                    # the request being sent in this attempt (trace number)
         self._summary = ""                              # the reasoning summary part being streamed
+        self._openrouter = False  # paid fallback for the remainder of one user turn
         self._compacting = False
         self._summary_request: Any = None
         self.request_ends: list[int] = []               # message counts of the last requests (Claude cache points)
@@ -1097,6 +1100,11 @@ class Agent:
     # ---- model ------------------------------------------------------------------------------------------------------ #
     def credentials(self, force_refresh: bool = False) -> tuple[str | None, str]:
         """The secret for the next call and which credential it is: "chatgpt", "google", "api_key" or "none"."""
+        if self._openrouter:
+            key = _providers.api_key(_subs.KEY)
+            if not key:
+                raise _auth.NeedLogin("Plan quota exhausted; OpenRouter fallback needs OPENROUTER_API_KEY.")
+            return key, "api_key"
         if self.provider.name == _providers.COPILOT:
             return None, "copilot"
         mode = str(self.cfg.get("auth") or "auto")
@@ -1145,7 +1153,11 @@ class Agent:
         self._response_started = False
         self._last_transport = "http"
         try:
-            out = self.provider.send(self._summary_request or self, token, kind)
+            request = self._summary_request or self
+            if self._openrouter and self.provider.name == _providers.RESPONSES:
+                out = _subs.astra_request(request, token)
+            else:
+                out = self.provider.send(request, token, kind)
         except BaseException as exc:
             self._outcome(False, latency_s=round(now() - t1, 3), error_type=type(exc).__name__,
                           status=getattr(exc, "status", None), code=getattr(exc, "code", None),
@@ -1215,12 +1227,13 @@ class Agent:
         """A failed model call in words the person can act on: who answered, what it means, the service's own
         message, and what to do; the raw body stays in the call trace."""
         from urllib.parse import urlparse
-        host = urlparse(str(self.cfg.get("api_base") or "")).hostname or "the service"
+        base = _subs.OPENROUTER if self._openrouter else self.cfg.get("api_base")
+        host = urlparse(str(base or "")).hostname or "the service"
         detail = error_detail(exc.body) if exc.status else exc.body
         # a sentence ends with a full stop, unless it ends with a link, which the stop would break when clicked
         detail = detail if detail.endswith((".", "!", "?")) or re.search(r"https?://\S+$", detail) else detail + "."
         chatgpt = self.meta.get("auth") == "chatgpt"
-        env = _providers.key_env(self.cfg, self.provider)
+        env = _subs.KEY if self._openrouter else _providers.key_env(self.cfg, self.provider)
         retried = f", still after retrying for {exc.retried_s:.0f}s" if exc.retried_s else ""
         status = exc.status
         if status == 0:
@@ -1252,7 +1265,25 @@ class Agent:
             return f"{host} sent a reply that could not be read{retried}: {detail}"
         return f"{host} answered HTTP {status}: {detail}"
 
+    def _fallback(self, plan: str) -> None:
+        self._openrouter = True
+        message = f"{plan} quota exhausted. Using paid OpenRouter for this turn; next message retries the plan."
+        self.journal("subscription_fallback", plan=plan, model=self.cfg["model"])
+        self.observe("transport_fallback", message=message)
+
     def call_model(self) -> dict[str, Any]:
+        try:
+            return self._call_model()
+        except ModelError as exc:
+            # Only the official plan's explicit quota signal. No failover on throttling, refusal,
+            # authentication failure, timeout or a failure of the paid request itself.
+            if (exc.code != USAGE_LIMIT_CODE or exc.status != 429 or self._openrouter
+                    or self.meta.get("auth") != "chatgpt" or _subs.route(self.cfg) != "astra"):
+                raise
+        self._fallback("ChatGPT")
+        return self._call_model()
+
+    def _call_model(self) -> dict[str, Any]:
         force_refresh = refreshed = False
         unreadable = retries = connection_retries = 0
         limit = self._retry_limit("stream_max_retries")
@@ -1364,10 +1395,15 @@ class Agent:
         out = int(u.get("output_tokens") or 0)
         reasoning = int(((u.get("output_tokens_details") or {}).get("reasoning_tokens")) or 0)
         priced = str(self.cfg.get("model"))
+        if self._openrouter and self.provider.name == _providers.RESPONSES:
+            priced = "openai/" + priced
         pr = self.cfg.get("pricing_per_token") or PRICING.get(base_model(priced)) or cached_pricing(priced)
         m = self.meta
         reported_cost = u.get("cost_usd")
-        if pr:
+        if (self._openrouter or m.get("auth") == "antigravity") and isinstance(reported_cost, (int, float)):
+            cost = float(reported_cost)
+            has_cost = True
+        elif pr:
             rate = pr["long"] if pr.get("long") and inp > int(pr.get("long_above") or LONG_CONTEXT_ABOVE) else pr
             plain = max(inp - cached - written, 0)          # input tokens neither read from nor written to the cache
             cost = (plain * float(rate.get("input", 0)) + cached * float(rate.get("cached_input", 0))
@@ -1380,6 +1416,10 @@ class Agent:
             cost = 0.0
             has_cost = False
             m["cost_known"] = False
+        if self._openrouter:
+            m["fallback_usd"] = round(m.get("fallback_usd", 0.0) + cost, 6)
+            if not has_cost:
+                m["fallback_unknown"] = True
         m["model_calls"] += 1
         m["input_tokens"] += inp
         m["cached_tokens"] += cached
@@ -1391,6 +1431,7 @@ class Agent:
         self.context_est = None
         m["model_latency_s"] = round(m["model_latency_s"] + float(resp.get("_latency_s") or 0), 1)
         self.journal("model_call", request=self._req, model=resp.get("model"), request_model=priced,
+                     billing="openrouter" if self._openrouter else m.get("auth"),
                      **({"purpose": "compaction"} if self._compacting else {}),
                      status=resp.get("status"), input_tokens=inp, cached_tokens=cached,
                      cache_write_tokens=written,
@@ -1706,6 +1747,27 @@ class Agent:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
         condition is reached."""
+        try:
+            return self._run_turn(interactive)
+        finally:
+            self._openrouter = False
+
+    def _run_turn(self, interactive: bool) -> tuple[str, str]:
+        if self.cfg.get("max_cost_usd") and self.meta["cost_usd"] >= float(self.cfg["max_cost_usd"]):
+            return "stopped_max_cost", f"max_cost_usd={self.cfg['max_cost_usd']} reached"
+        if _subs.route(self.cfg) == "neon":
+            self._req = None
+            self.meta["auth"] = "antigravity"
+            self.observe("model_call", turn=self.meta["turn"] + 1)
+            try:
+                reply = _subs.neon(self)
+            except _subs.AntigravityError as exc:
+                return "error", str(exc)
+            if reply is not None:
+                self._on_stream("response.output_text.delta", {"delta": reply})
+                self._on_stream("response.completed", {})
+                return ("replied" if interactive else "done"), reply
+            self._fallback("Antigravity Gemini")
         # Keep session-wide turn numbers while giving each run its own loop budget.
         start_turn = self.meta["turn"]
         empty_replies = 0
