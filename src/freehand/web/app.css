@@ -675,7 +675,8 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 .agy-plan li.in_progress { color: var(--ink); font-weight: 500; }
 .agy-plan li.completed { color: var(--faint); }
 .agy-plan li .mark { flex: none; width: 12px; text-align: center; }
-#service-card hr { border: 0; border-top: 1px solid var(--hair); margin: 6px 0; }
+#service-card hr { grid-column: 1 / -1; border: 0; border-top: 1px solid var(--hair); margin: 6px 0; }
+#service-card .what { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #service-card .profile-row { font-size: 12px; }
 .pop .sub { font-size: 11.5px; color: var(--faint); padding: 4px 10px 2px; }
 /* Keep branch search and actions in reach while the full local branch list scrolls. */

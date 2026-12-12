@@ -1288,7 +1288,10 @@ class InputArea:
 
         def placeholder() -> Fragments:
             if self.host.busy:
-                return [("class:placeholder", "Write to the model; it reads this before its next step")]
+                text = ("Queue a message; it runs after this turn"
+                        if getattr(self.host, "queues_after_turn", False)
+                        else "Write to the model; it reads this before its next step")
+                return [("class:placeholder", text)]
             return [("class:placeholder", "Ask anything · / commands · @ files")]
 
         control = BufferControl(buffer=self.buffer, input_processors=[ConditionalProcessor(

@@ -596,9 +596,7 @@ def _format_agy_tools_summary(tools: list[dict[str, Any]], max_chars: int = 3200
         paths = [str(p) for p in (ev.get("paths") or []) if p][:4]
         cmd = " ".join(str(ev.get("command") or "").split())[:160]
         status = str(ev.get("status") or "completed")
-        parts = [f"- [{tk}] {title}"]
-        if paths:
-            parts.append(" · " + ", ".join(paths))
+        parts = [f"- [{tk}] {neon_acp.tool_label(title, paths)}"]
         if cmd and cmd not in title:
             parts.append(f" · `$ {cmd}`")
         if status not in ("completed", "in_progress", "pending"):

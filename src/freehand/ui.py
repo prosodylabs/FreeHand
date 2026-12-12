@@ -43,7 +43,7 @@ from rich.text import Text
 
 from freehand import (wake, __version__, brand, cli, connections, export, hooks, inputs, meter, session, style, tui,
                       usercommands)
-from freehand.runtime import auth, providers, subscriptions
+from freehand.runtime import auth, neon_acp, providers, subscriptions
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
 from freehand.terminal_theme import TerminalTheme
@@ -1062,10 +1062,9 @@ class Renderer:
             self.heard = True
             self.settle()
             self.close_line()
-            label = clean(data["title"])
+            title = clean(data["title"])
             paths = [clean(path) for path in (data.get("paths") or [])]
-            if paths:
-                label += " · " + ", ".join(self.rel(path) for path in paths)
+            label = neon_acp.tool_label(title, paths, self.rel)
             status = data.get("status", "in_progress")
             active = status in ("pending", "in_progress")
             tid = str(data.get("id") or "")
@@ -1583,7 +1582,7 @@ class Renderer:
         elif k == "agy_tool":
             title = clean(entry.get("title") or "Tool")
             paths = [clean(p) for p in (entry.get("paths") or [])]
-            label = title + (" · " + ", ".join(self.rel(p) for p in paths) if paths else "")
+            label = neon_acp.tool_label(title, paths, self.rel)
             status = str(entry.get("status") or "completed")
             item = {"id": str(len(self.agy_group.calls) if self.agy_group else 0), "title": title, "label": label,
                     "kind": str(entry.get("tool_kind") or "other"), "status": status, "paths": paths,
@@ -1842,15 +1841,19 @@ class Interactive:
                 for line in live_out[-TAIL_LINES:]:
                     out += [("class:rule", "\n" + PIPE + "    "),
                             ("class:dim", tui.fit(plain_line(line), max(width - 8, 12)))]
-        neon_route = subscriptions.route(self.agent.cfg) == "neon"
+        queues_after = self.queues_after_turn
         for n, text in enumerate(self.queued):
             first = text.splitlines()[0] if text else ""
-            note = " · after this turn" if neon_route else " · at the next step"
+            note = " · after this turn" if queues_after else " · at the next step"
             if n == len(self.queued) - 1 and tui.get_cwidth(first) + len(note) + 26 <= width:   # only where it fits
                 note += " · ↑ takes it back"
             out += [("class:rule", "\n" + PIPE + "  "), ("class:accent", "↳ "),
                     ("class:dim", tui.fit(first, max(width - 8 - len(note), 12)) + note)]
         return out
+
+    @property
+    def queues_after_turn(self) -> bool:
+        return subscriptions.route(self.agent.cfg) == "neon" and not getattr(self.agent, "_openrouter", False)
 
     @property
     def palette(self) -> dict[str, str]:

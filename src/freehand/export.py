@@ -16,6 +16,7 @@ from typing import Any, Iterator
 
 from freehand import __version__, session
 from freehand.runtime.agent import image_mime
+from freehand.runtime.neon_acp import tool_label
 
 MAX_OUTPUT_LINES = 400
 
@@ -312,7 +313,7 @@ def export_html(d: Path) -> str:
             out.append(f'<div class="entry reply">{_md(e["text"])}</div>')
         elif k == "agy_tool":
             title = str(e.get("title") or "Tool")
-            paths = [rel(p) for p in (e.get("paths") or [])]
+            paths = [str(p) for p in (e.get("paths") or [])]
             status = str(e.get("status") or "completed")
             ok = status == "completed"
             body = ""
@@ -320,7 +321,7 @@ def export_html(d: Path) -> str:
                 body += f'<pre class="out"><code>$ {html.escape(str(e["command"]))}</code></pre>'
             if e.get("diff"):
                 body += _diff(str(e["diff"]))
-            label = " · ".join([title, *paths]) if paths else title
+            label = tool_label(title, paths, rel)
             out.append('<div class="entry">' + _tool("" if ok else "bad",
                                                      str(e.get("tool_kind") or "Tool").title(), label,
                                                      "" if ok else status, body) + "</div>")

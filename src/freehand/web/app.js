@@ -1896,7 +1896,7 @@ function showEvent(ev) {
       break;
     case "agy_tool": {
       let tool = view.agyTools.get(ev.id);
-      const label = [ev.title, ...(ev.paths || [])].join(" · ");
+      const label = agyToolLabel(ev.title, ev.paths);
       if (!tool) {
         view.callNodes = new Set();
         closeBlocks();
@@ -2874,6 +2874,20 @@ function limitName(w) {
   return w.minutes >= 10080 ? "Weekly limit" : w.minutes >= 1440 ? `${Math.round(w.minutes / 1440)}-day limit`
     : w.minutes ? `${Math.round(w.minutes / 60)}h limit` : "Limit";
 }
+function agyToolLabel(title, paths) {
+  const head = String(title || "Tool");
+  const slashTokens = head.split(/\s+/).filter((t) => t.includes("/"))
+    .map((t) => t.replace(/^[.,:;()[\]{}'"`]+|[.,:;()[\]{}'"`]+$/g, "")).filter(Boolean);
+  const extra = [];
+  for (const raw of paths || []) {
+    const p = String(raw || "").trim();
+    if (!p) continue;
+    const norm = p.startsWith("./") ? p.slice(2) : p;
+    if (head.includes(norm) || slashTokens.some((tok) => norm.endsWith(`/${tok}`))) continue;
+    if (!extra.includes(p)) extra.push(p);
+  }
+  return extra.length ? `${head} · ${extra.join(", ")}` : head;
+}
 function resetsIn(t) {
   const mins = Math.max(0, Math.round((t * 1000 - Date.now()) / 60000)), d = Math.floor(mins / 1440);
   const h = Math.floor(mins % 1440 / 60), m = mins % 60;
@@ -2911,10 +2925,16 @@ function paintService() {
   if (Array.isArray(item.profiles) && item.profiles.length > 1) {
     card.append(el("hr"));
     for (const prof of item.profiles) {
-      const summary = (prof.windows || []).map((w) => `${w.id === "weekly" ? "wk" : w.id} ${left(w)}%`).join(" · ");
+      const pws = prof.windows || [];
+      const minLeft = prof.empty ? 0 : (pws.length ? Math.min(...pws.map(left)) : 100);
+      const summary = pws.map((w) => `${w.id === "weekly" ? "wk" : w.id} ${left(w)}%`).join(" · ");
       const prow = el("span", "row profile-row");
-      prow.append(el("span", "what", prof.name), el("span", "left", prof.empty ? "exhausted" : summary || "ok"));
+      prow.append(ring(minLeft), el("span", "what", prof.name),
+        el("span", "left", prof.empty ? "exhausted" : summary || "ok"));
       card.append(prow);
+      if (prof.empty && prof.reset && prof.reset * 1000 > Date.now()) {
+        card.append(el("span", "when", resetsIn(prof.reset)));
+      }
     }
   }
 }

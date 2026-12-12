@@ -13,7 +13,7 @@ import pytest
 from rich.console import Console
 
 from freehand import control, export, limits, session, ui
-from freehand.runtime import agent, subscriptions as subs
+from freehand.runtime import agent, neon_acp, subscriptions as subs
 from test_subscriptions import quota, routed
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="executable fixture uses a shebang")
@@ -857,3 +857,58 @@ def test_openrouter_detour_resumes_natively_on_cycled_agy_profile(neon, monkeypa
     assert any(r["method"] == "session/resume" and r["params"]["sessionId"] == cid for r in p2_records)
     last_prompt = [r for r in p2_records if r["method"] == "session/prompt"][-1]["params"]["prompt"][0]["text"]
     assert "Intervening turn(s) ran via OpenRouter" in last_prompt and "handled by openrouter" in last_prompt
+
+
+def test_agy_tool_label_deduplicates_paths_already_in_title(tmp_path):
+    from freehand import ui
+
+    rel = lambda p: p.replace("/home/jordan/", "")  # noqa: E731
+    assert neon_acp.tool_label(
+        "File Documents/athena/AGENTS.md", ["/home/jordan/Documents/athena/AGENTS.md"], rel
+    ) == "File Documents/athena/AGENTS.md"
+    assert neon_acp.tool_label(
+        "File Documents/athena/AGENTS.md", ["/home/jordan/Documents/athena/AGENTS.md"]
+    ) == "File Documents/athena/AGENTS.md"
+    assert neon_acp.tool_label(
+        "Edit file", ["/home/jordan/a.py", "/home/jordan/b.py"], rel
+    ) == "Edit file · a.py, b.py"
+    assert neon_acp.tool_label(
+        "Edit a.py", ["/home/jordan/src/a.py"], rel
+    ) == "Edit a.py · src/a.py"
+
+    buf = io.StringIO()
+    r = ui.Renderer(Console(file=buf, force_terminal=False, width=120), live=True, workdir=tmp_path)
+    r("agy_tool", {"id": "1", "first": True, "tool_kind": "read", "status": "failed",
+                   "title": "File notes/AGENTS.md", "paths": [str(tmp_path / "notes/AGENTS.md")],
+                   "output": "file does not exist"})
+    text = r.agy_group_text(r.agy_group).plain
+    assert "File notes/AGENTS.md" in text
+    assert "File notes/AGENTS.md · notes/AGENTS.md" not in text
+
+
+def test_tui_busy_placeholder_reflects_queue_after_turn(tmp_path):
+    from prompt_toolkit.history import InMemoryHistory
+    from prompt_toolkit.input import DummyInput
+    from prompt_toolkit.output import DummyOutput
+    from freehand import tui
+
+    class FakeHost:
+        busy = True
+        palette = {"bar_low": "green", "bar_mid": "yellow", "bar_high": "red"}
+        queues_after_turn = True
+
+        def activity(self): return []
+        def footer_parts(self): return ("Neon", 0.1, "")
+        def interrupt(self): pass
+        def on_paste(self, data): return data
+        def paste_image(self): return None
+        def expand_last(self): pass
+        def take_back(self): return None
+
+    host = FakeHost()
+    area = tui.InputArea(host, commands={}, files=None, history=InMemoryHistory(),
+                         style=None, input=DummyInput(), output=DummyOutput())
+    proc = area.input_window.content.input_processors[0].processor
+    assert proc.text()[0][1] == "Queue a message; it runs after this turn"
+    host.queues_after_turn = False
+    assert proc.text()[0][1] == "Write to the model; it reads this before its next step"

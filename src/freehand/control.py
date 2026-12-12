@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freehand import connections, wake, export, hooks, inputs, session, ui
-from freehand.runtime import subscriptions
+from freehand.runtime import neon_acp, subscriptions
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
@@ -147,7 +147,7 @@ def history(d: Path) -> list[dict[str, Any]]:
             ok = status == "completed"
             paths = e.get("paths") or []
             title = str(e.get("title") or "Tool")
-            label = " · ".join([title, *paths]) if paths else title
+            label = neon_acp.tool_label(title, paths)
             out.append({"type": "tool", "name": "agy",
                         "args": {"description": label, "kind": e.get("tool_kind") or "other",
                                  "command": e.get("command") or "", "diff": e.get("diff") or "",

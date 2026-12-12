@@ -13,7 +13,7 @@ import threading
 import time
 import weakref
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Callable, NamedTuple
 
 VALID_TOOL_KINDS = frozenset({"read", "edit", "delete", "move", "search", "execute", "think", "fetch",
                               "switch_mode", "other"})
@@ -190,6 +190,29 @@ def _tool(update: dict, prior: dict) -> dict:
         "diff": "\n".join(diffs)[:6000] if diffs else prior.get("diff", ""),
         "output": "\n".join(output)[:8000] if output else prior.get("output", ""),
     }
+
+
+def tool_label(title: str, paths: list[str] | tuple[str, ...],
+               rel: Callable[[str], str] | None = None) -> str:
+    """Format an ACP tool heading with any paths not already named in *title*."""
+    head = str(title or "Tool")
+    slash_tokens = [tok.strip(".,:;()[]{}'\"`") for tok in head.split() if "/" in tok]
+    extra: list[str] = []
+    for raw in paths or ():
+        p = str(raw or "").strip()
+        if not p:
+            continue
+        shown = rel(p) if rel else p
+        norm_raw = p[2:] if p.startswith("./") else p
+        norm_shown = shown[2:] if shown.startswith("./") else shown
+        if norm_shown in head or norm_raw in head:
+            continue
+        if any(norm_raw.endswith("/" + tok) or norm_shown.endswith("/" + tok)
+               for tok in slash_tokens if tok):
+            continue
+        if shown not in extra:
+            extra.append(shown)
+    return f"{head} · {', '.join(extra)}" if extra else head
 
 
 def _permission_request(req_id: Any, body: dict) -> dict:
