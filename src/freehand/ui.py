@@ -69,6 +69,7 @@ COMMAND_GROUPS = [
     }),
     ("Model", {
         "/model": "switch the model",
+        "/credits": "paid OpenRouter fallback for this session (on or off, default off waits for a reset)",
         "/effort": "reasoning effort, among those the model takes",
         "/usage": "this session's tokens and cost (and your ChatGPT plan's page)",
     }),
@@ -269,7 +270,14 @@ def plan_text(agent: Agent) -> str:
     route = subscriptions.route(agent.cfg)
     if route:
         plan = "ChatGPT" if route == "astra" else "Antigravity"
-        return f"{plan} plan · paid OpenRouter fallback on quota exhaustion"
+        if route == "neon":
+            homes = agent.cfg.get("agy_homes") or [""]
+            home = agent.meta.get("antigravity", {}).get("home")
+            if home in homes:
+                plan += f" profile {homes.index(home) + 1}/{len(homes)}"
+        if agent.cfg.get("openrouter_credits") is True:
+            return f"{plan} · paid OpenRouter fallback on"
+        return f"{plan} · OpenRouter credits off · wait for reset"
     provider = str(agent.cfg.get("provider") or "openai-responses")
     env = str(agent.cfg.get("api_key_env") or "")
     base = str(agent.cfg.get("api_base") or "").rstrip("/")
@@ -868,6 +876,9 @@ class Renderer:
             self.call_state = (self.logc.mark() if self.logc is not None else 0, self.printed, self.last_kind,
                                self.in_reply, self.stream_chars)
             self.spinner.start("thinking")
+        elif kind == "retry" and data.get("layer") == "subscription":
+            self.retrying, self.retry_until = data["reason"], data["retry_at"]
+            self.notice(self.retrying + (" " + data["detail"] if self.live else ""), "warn")
         elif kind == "retry":
             self.retry(data)
         elif kind == "transport_fallback":
@@ -1280,8 +1291,8 @@ class Interactive:
     """The input stays at the bottom while the model works in a background thread. Enter while it works sends a
     message for its next step; Esc or Ctrl-C stops the turn; Ctrl-D quits when idle."""
 
-    BUSY_OK = {"/help", "/status", "/usage", "/thinking", "/theme", "/skills", "/diff", "/copy", "/quit", "/vim",
-               "/mouse"}
+    BUSY_OK = {"/credits", "/help", "/status", "/usage", "/thinking", "/theme", "/skills", "/diff", "/copy",
+               "/quit", "/vim", "/mouse"}
 
     def __init__(self, session_dir: Path, cwd: Path, *, console: Console | None = None,
                  pt_input: Any = None, pt_output: Any = None, first: str | None = None,
@@ -1289,6 +1300,7 @@ class Interactive:
         self.cwd = cwd
         # --model, --effort and the rest as given to this process: /new and /fork keep them, as the first one had
         self.overrides = dict(overrides or {})
+        self.overrides.pop("openrouter_credits", None)  # /new always starts with paid fallback off
         self.hidden_steps = 0                            # of a resumed session, not drawn (ctrl+o draws them)
         # in a terminal the session runs on one fixed full screen: what it prints goes to a log
         # shown above the input, which stays at the bottom; scrolling moves through the log, never the terminal
@@ -2455,6 +2467,16 @@ class Interactive:
             self.undo()
         elif cmd == "/help":
             self.help()
+        elif cmd == "/credits":
+            if not subscriptions.route(self.agent.cfg):
+                self.say("/credits controls fallback on Astra and Neon subscription connections only.", "warn")
+                return None
+            if arg and arg not in ("on", "off"):
+                self.say("Use /credits on or /credits off.", "err")
+                return None
+            if arg:
+                session.set_credits(self.agent, arg == "on")
+            self.say(plan_text(self.agent))
         elif cmd == "/model":
             if not arg:
                 models = self.models()

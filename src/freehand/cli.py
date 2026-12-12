@@ -630,7 +630,7 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
     return rc
 
 
-VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env"}
+VALUE_OPTIONS = {"--credits", "-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env"}
 
 
 def first_message(argv: list[str], commands: set[str]) -> tuple[list[str], str | None]:
@@ -974,6 +974,8 @@ def cmd_acp(args: argparse.Namespace) -> int:
     overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
                                   ("provider", args.provider), ("api_base", args.api_base),
                                   ("api_key_env", args.api_key_env)) if v}
+    if args.credits:
+        overrides["openrouter_credits"] = args.credits == "on"
     return acp.run(overrides)
 
 
@@ -1253,23 +1255,27 @@ def cmd_agy_profiles(args: argparse.Namespace) -> int:
     if not shutil.which("agy"):
         print("Install agy and put it on PATH.", file=sys.stderr)
         return 2
+    seen = {}
     for number in range(1, 5):
-        home = Path.home() if number == 1 else Path.home() / ".local/share/freehand-agy" / str(number)
-        env = subs.profile_env(str(home))
-
-        def signed_in():
-            return home.is_dir() and subprocess.run(
-                ["agy", "login", "--status"], env=env, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL).returncode == 0
-
-        ready = signed_in()
+        home = Path.home() / ".local/share/freehand-agy" / str(number)
+        if number == 1 and not home.is_dir():
+            home = Path.home()
+        ready, key = subs.login_status(str(home)) if home.is_dir() else (False, None)
         if args.setup and not ready:
             home.mkdir(parents=True, mode=0o700, exist_ok=True)
             print(f"Profile {number}/4 — choose a distinct Google account in the browser.", flush=True)
-            if subprocess.call(["agy", "login", "--no-browser"], env=env) or not signed_in():
+            result = subprocess.call(["agy", "login", "--no-browser"], env=subs.profile_env(str(home)))
+            ready, key = subs.login_status(str(home))
+            if result or not ready:
                 print("Sign-in incomplete. Run setup again to continue.", file=sys.stderr)
                 return 1
-            ready = True
+        if key and key in seen:
+            print(f"{number}  same sign-in as profile {seen[key]}  skipped")
+            continue
+        if key:
+            seen[key] = number
+            if args.refresh:
+                key.unlink(missing_ok=True)
         with session._settings_lock():
             data = session.read_settings()
             cfg = neon_config(data)
@@ -1277,12 +1283,17 @@ def cmd_agy_profiles(args: argparse.Namespace) -> int:
                 return 2
             homes = cfg.get("agy_homes", [str(Path.home())])
             if args.setup and ready and ("agy_homes" not in cfg or str(home) not in homes):
-                if str(home) not in homes:
+                if number == 1 and str(Path.home()) in homes and home != Path.home():
+                    homes = [str(home) if h == str(Path.home()) else h for h in homes]
+                elif str(home) not in homes:
                     homes = [*homes, str(home)]
                 cfg["agy_homes"] = homes
                 session.sync_connection(data)
                 session.write_settings(data)
         state = "signed in" if ready else "needs login"
+        until = subs.cooldowns.read(key)
+        if until:
+            state += time.strftime("  reset %d %b %H:%M:%S %Z", time.localtime(until))
         print(f"{number}  {state}  {'in rotation' if str(home) in homes else 'inactive'}  {home}")
     return 0
 
@@ -1329,6 +1340,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="resume a session by ID (prefix), or pick one from this directory")
     parser.add_argument("--fork", "--fork-session", dest="fork", action="store_true",
                         help="with --resume or -c: go on in a copy of the session, leaving it as it was")
+    parser.add_argument("--credits", choices=["on", "off"],
+                        help="paid OpenRouter fallback for a subscription session (default off waits for quota)")
     parser.add_argument("--model", dest="session_model", help="model for this session")
     parser.add_argument("--effort", dest="session_effort", choices=["none", "low", "medium", "high", "xhigh", "max"],
                         help="reasoning effort for this session, among those the model takes (none: thinking off)")
@@ -1342,6 +1355,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("agy-profiles", help="show or set up Antigravity accounts for Neon")
     p.add_argument("--connection", default="neon", help="Neon connection ID")
     p.add_argument("--setup", action="store_true", help="sign in to missing profiles and enable rotation")
+    p.add_argument("--refresh", action="store_true", help="discard cached resets for the next Neon turn")
     p.set_defaults(func=cmd_agy_profiles)
     p = sub.add_parser("connection", help="list connections or select the default for new sessions")
     p.add_argument("id", nargs="?", help="saved connection ID")
@@ -1480,6 +1494,8 @@ def main(argv: list[str] | None = None) -> int:
     overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
                                     ("provider", args.provider), ("api_base", args.api_base),
                                     ("api_key_env", args.api_key_env)) if v}
+    if args.credits:
+        overrides["openrouter_credits"] = args.credits == "on"
     if args.provider == "openai-chat" and not (args.api_base and args.session_model):
         print("--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 "
               "--model <model id> --api-key-env OPENROUTER_API_KEY).", file=sys.stderr)

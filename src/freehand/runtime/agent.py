@@ -552,10 +552,11 @@ def truncate_middle(text: str, limit: int, full_path: str | None) -> str:
 class ModelError(Exception):
     """An API call that failed for good. *status* 0: no answer at all (the connection, not the service)."""
 
-    def __init__(self, status: int, body: str):
+    def __init__(self, status: int, body: str, retry_after: float | None = None):
         super().__init__(f"HTTP {status}: {body[:2000]}" if status else body[:2000])
         self.status = status
         self.body = body
+        self.retry_after = retry_after
         self.code = _auth.error_code(body)
         self.retried_s = 0.0
 
@@ -750,6 +751,8 @@ class Agent:
         self.trace = _trace.Trace(_trace.trace_dir(root))   # what each call sent and got back; out of the model's view
         self._req: int | None = None                    # the request being sent in this attempt (trace number)
         self._summary = ""                              # the reasoning summary part being streamed
+        self.quota_wake = threading.Event()
+        self._profile_keys: dict[str, Path | None] = {}
         self._openrouter = False  # paid fallback for the remainder of one user turn
         self._compacting = False
         self._summary_request: Any = None
@@ -1101,6 +1104,8 @@ class Agent:
     def credentials(self, force_refresh: bool = False) -> tuple[str | None, str]:
         """The secret for the next call and which credential it is: "chatgpt", "google", "api_key" or "none"."""
         if self._openrouter:
+            if self.cfg.get("openrouter_credits") is not True:
+                raise _auth.NeedLogin("OpenRouter credits disabled. No further paid request sent.")
             key = _providers.api_key(_subs.KEY)
             if not key:
                 raise _auth.NeedLogin("Plan quota exhausted; OpenRouter fallback needs OPENROUTER_API_KEY.")
@@ -1265,23 +1270,56 @@ class Agent:
             return f"{host} sent a reply that could not be read{retried}: {detail}"
         return f"{host} answered HTTP {status}: {detail}"
 
-    def _fallback(self, plan: str) -> None:
+    def wait_or_fallback(self, plan: str, reset: float | None) -> bool:
+        """Keep the current request and tool results in place. Only the user can enable paid routing."""
+        self.quota_wake.clear()
+        self._check_cancel()
+        if reset is not None and reset <= now():
+            return False
+        if self.cfg.get("openrouter_credits") is not True:
+            # A provider with no usable timestamp gets a sparse retry, never a tight loop.
+            when = reset or now() + 1800
+            label = time.strftime("%d %b %H:%M:%S %Z", time.localtime(when))
+            reason = f"{plan} quota exhausted. Paused until {label}."
+            self.meta["quota_resume_at"] = when
+            self.journal("subscription_wait", plan=plan, retry_at=when)
+            self.save_transcript()
+            self.save_meta()
+            self._set_abort(self.quota_wake.set)
+            try:
+                self.observe("retry", layer="subscription", reason=reason, retry_at=when, wait_s=max(0, when - now()),
+                             attempt=1, detail="Use /credits on for paid OpenRouter fallback.")
+                self.quota_wake.wait(max(0, when - now()))
+            finally:
+                self._set_abort(None)
+                self.meta.pop("quota_resume_at", None)
+                self.save_meta()
+            self._check_cancel()
+            if now() >= when or self.cfg.get("openrouter_credits") is not True:
+                self.observe("model_call", turn=self.meta["turn"])
+                return False
         self._openrouter = True
-        message = f"{plan} quota exhausted. Using paid OpenRouter for this turn; next message retries the plan."
-        self.journal("subscription_fallback", plan=plan, model=self.cfg["model"])
+        message = f"{plan} quota exhausted. Using paid OpenRouter for this turn."
+        self.journal("subscription_fallback", plan=plan, model=self.cfg["model"], reset=reset)
         self.observe("transport_fallback", message=message)
+        return True
 
     def call_model(self) -> dict[str, Any]:
-        try:
+        if self._openrouter or _subs.route(self.cfg) != "astra":
             return self._call_model()
-        except ModelError as exc:
-            # Only the official plan's explicit quota signal. No failover on throttling, refusal,
-            # authentication failure, timeout or a failure of the paid request itself.
-            if (exc.code != USAGE_LIMIT_CODE or exc.status != 429 or self._openrouter
-                    or self.meta.get("auth") != "chatgpt" or _subs.route(self.cfg) != "astra"):
-                raise
-        self._fallback("ChatGPT")
-        return self._call_model()
+        while True:
+            key = _subs.cooldowns.chatgpt_key()
+            reset = _subs.cooldowns.read(key)
+            if reset is None:
+                try:
+                    return self._call_model()
+                except ModelError as exc:
+                    if (exc.code != USAGE_LIMIT_CODE or exc.status != 429 or self.meta.get("auth") != "chatgpt"):
+                        raise
+                    reset = _subs.cooldowns.chatgpt_reset(exc.body, exc.retry_after)
+                    _subs.cooldowns.save(key, reset)
+            if self.wait_or_fallback("ChatGPT", reset):
+                return self._call_model()
 
     def _call_model(self) -> dict[str, Any]:
         force_refresh = refreshed = False
@@ -1316,7 +1354,7 @@ class Agent:
                 reason, status = "the response could not be read", 200
             except _providers.HTTPStatusError as exc:
                 self._check_cancel()
-                last = ModelError(exc.status, exc.body)
+                last = ModelError(exc.status, exc.body, exc.retry_after)
                 if exc.status == 401 and kind in ("chatgpt", "google") and not refreshed:
                     refreshed = force_refresh = True
                     continue
@@ -1331,7 +1369,7 @@ class Agent:
                 reason, detail = f"HTTP {status}", error_detail(exc.body)
             except StreamFailure as exc:
                 self._check_cancel()
-                last = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body)
+                last = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body, exc.retry_after)
                 if (exc.code in NON_RETRYABLE_CODES or image_input_error(exc.body) or _compaction.overflow(last)
                         or (self.edited_pending and last.rejects_transcript_edit())):
                     raise last from None
@@ -1767,7 +1805,6 @@ class Agent:
                 self._on_stream("response.output_text.delta", {"delta": reply})
                 self._on_stream("response.completed", {})
                 return ("replied" if interactive else "done"), reply
-            self._fallback("Antigravity Gemini")
         # Keep session-wide turn numbers while giving each run its own loop budget.
         start_turn = self.meta["turn"]
         empty_replies = 0

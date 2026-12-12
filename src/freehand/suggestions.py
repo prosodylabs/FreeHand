@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freehand import session
+from freehand.runtime import subscriptions
 from freehand.runtime.agent import Agent
 from freehand.runtime.compaction import SummaryRequest
 
@@ -88,6 +89,8 @@ class Suggestions:
             if self.saved.get("turn") == turn:
                 return dict(self.saved)
             self._cancel()
+            if subscriptions.route(cfg):
+                return {"turn": turn, "status": "empty", "text": ""}
             self.save({"turn": turn, "status": "pending", "text": ""})
             stop = self.stop = threading.Event()
             threading.Thread(target=self.work, args=(turn, dict(cfg), context(entries), stop),

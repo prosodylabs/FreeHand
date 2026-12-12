@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freehand import wake, export, hooks, inputs, session, ui
+from freehand.runtime import subscriptions
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
@@ -299,6 +300,8 @@ class Controller:
         return {"id": self.dir.name, "title": info.get("title") or "", "cwd": str(self.cwd), "busy": self.busy,
                 "project": session.project_path(info), "stopping": self.stopping,
                 "retry": self.retry, "transport_notice": self.transport_notice,
+                "subscription_route": subscriptions.route(cfg),
+                "openrouter_credits": cfg.get("openrouter_credits") is True,
                 "elsewhere": bool(self.elsewhere and not self.busy),
                 "pinned": bool(info.get("pinned")), "archived": bool(info.get("archived")),
                 "model": cfg.get("model"), "reasoning_effort": cfg.get("reasoning_effort"),
@@ -1106,6 +1109,14 @@ class Controller:
     def configure(self, key: str, value: Any) -> None:
         """The model or the reasoning effort of this session (and, like /model, of new ones). Chosen while the model
         works, it is set when the turn is over: a turn does not change model halfway."""
+        if key == "openrouter_credits":
+            with self.lock:
+                if not subscriptions.route(self.agent.cfg) or type(value) is not bool:
+                    raise ControlError("Use /credits on or off on an Astra or Neon subscription connection.")
+                if self.locked_elsewhere():
+                    raise ControlError("Change credits in the FreeHand window running this session.")
+                session.set_credits(self.agent, value)
+                return
         if key == "reasoning_effort":
             model = self.pending.get("model") or self.agent.cfg.get("model")
             offered = session.model_efforts(self.agent.cfg, model)

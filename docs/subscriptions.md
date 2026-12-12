@@ -5,6 +5,29 @@ These routes are opt-in. Merge one example into the active connection in
 Keep credentials out of this file. Configure `OPENROUTER_API_KEY` in the environment
 or FreeHand's key store if you want paid fallback.
 
+## When a plan runs out
+
+New sessions and forks start with paid fallback off. In the terminal or web
+composer, run `/credits` to check the current session.
+
+- `/credits off` waits for a subscription reset. The current task resumes
+  automatically while FreeHand stays running. Keep the terminal or web server
+  alive. Interrupting the task cancels the wait.
+- `/credits on` permits paid OpenRouter fallback in this session only. It can
+  wake a paused task immediately. Turning credits off cannot undo a request
+  that has already started.
+- For a headless run, use `freehand --credits on -p "your task"` to permit
+  paid fallback. The switch only applies to these subscription routes. A direct
+  OpenRouter connection bills normally.
+
+FreeHand keeps confirmed exhaustion deadlines under `~/.freehand/quota/`, keyed
+by a hash of the signed-in account. A known cooldown needs no quota polling.
+FreeHand checks a plan again at its reset if a task is waiting, or on the next
+message if the session is idle. Without a usable reset time a waiting task
+retries every 30 minutes. Paid turns finish on OpenRouter before switching back.
+Automatic titles and next-message suggestions are skipped on subscription routes
+to avoid background charges.
+
 ## ChatGPT Astra
 
 Sign in with ChatGPT in FreeHand first.
@@ -19,10 +42,10 @@ Sign in with ChatGPT in FreeHand first.
 }
 ```
 
-Only an explicit ChatGPT subscription usage limit triggers paid requests to
-`openai/gpt-6.3-astra` on OpenRouter. FreeHand continues the tool loop, converting
-the outbound transcript and dropping encrypted reasoning. The next user turn
-starts on ChatGPT again.
+Only an explicit ChatGPT subscription limit can trigger a wait or, with
+credits enabled, a paid request to `openai/gpt-6.3-astra` on OpenRouter.
+FreeHand keeps completed tool results. On a paid handoff it converts the
+outbound transcript and drops encrypted reasoning.
 
 ## Antigravity Neon
 
@@ -50,15 +73,21 @@ are configured. Existing sessions keep their saved settings.
 Run `freehand agy-profiles` to inspect the four slots. Run
 `freehand agy-profiles --setup` on the machine that runs FreeHand to enrol
 them. Use `--connection ID` if the saved Neon connection has a different ID.
-Slot 1 uses your normal home. Slots 2–4 use private homes under
-`~/.local/share/freehand-agy/`. Their personal settings and tools may differ.
+Slots 2–4 use private homes under `~/.local/share/freehand-agy/`. Slot 1
+uses your normal login unless you create `~/.local/share/freehand-agy/1`
+before setup. Use a private directory for slot 1 if you switch accounts
+outside FreeHand. Each profile can have different settings and tools.
 The official CLI handles each login. Open the printed URL in a browser,
 select a distinct account, and enter the code directly in the terminal.
 Each successful sign-in updates the connection's `agy_homes` list immediately.
 Rerun setup after an interruption. Start a new Neon session after setup.
 
 Keep each directory tied to one account. FreeHand checks the last profile first,
-then the others in order. It resumes by conversation ID only when the profile,
+then the others in order. Duplicate sign-ins count once. Run
+`freehand agy-profiles --refresh` to clear saved deadlines before your next
+turn if you know a plan reset early. Google AI credits stay disabled.
+FreeHand waits for the earliest eligible account when all are exhausted.
+It resumes by conversation ID only when the profile,
 session path and transcript still match. A switch starts a fresh conversation
 with prior user and assistant text. Native tool state stays in the old profile.
 

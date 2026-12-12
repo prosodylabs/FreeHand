@@ -386,3 +386,19 @@ def test_clicking_suggestion_area_only_focuses_editor_on_desktop_and_mobile(page
     assert page.eval("$('input').value") == "Add a regression test"
     assert page.eval("$('input').getAttribute('aria-describedby')") is None
     assert page.eval("suggestionCalls.length") == 1
+
+
+def test_credits_command_only_changes_current_session(page, tmp_path):
+    from freehand.runtime import subscriptions as subs
+
+    session.set_trust(tmp_path, True)
+    session.write_settings({**session.read_settings(), "provider": "openai-chat", "model": subs.NEON,
+                            "auth": "api_key", "subscription_route": "neon",
+                            "api_base": subs.OPENROUTER, "api_key_env": subs.KEY})
+    d = session.create(tmp_path, interactive=True)
+    page.eval(f"openSession({json.dumps(d.name)})")
+    for mode in ("on", "off"):
+        assert page.eval(f"runCommand('/credits {mode}')") == "ran"
+        page.wait_for(f"view.state.openrouter_credits === {json.dumps(mode == 'on')}")
+        assert json.loads((d / "config.json").read_text())["openrouter_credits"] == (mode == "on")
+    assert "openrouter_credits" not in session.read_settings()

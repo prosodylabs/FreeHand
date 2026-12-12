@@ -9,12 +9,13 @@ from freehand.runtime import agent, providers, subscriptions as subs
 
 
 def routed(tmp_path, monkeypatch, name, **extra):
+    monkeypatch.setattr(subs, "login_status", lambda home: (True, None))
     cfg = dict(model=subs.ASTRA, provider=providers.RESPONSES, auth="chatgpt")
     if name == "neon":
         cfg = dict(model=subs.NEON, provider=providers.CHAT, auth="api_key",
                    api_base=subs.OPENROUTER, api_key_env=subs.KEY)
     monkeypatch.setattr(session, "load_settings", lambda: dict(cfg, subscription_route=name, **extra))
-    config = session.new_config(tmp_path, interactive=False)
+    config = session.new_config(tmp_path, interactive=False, overrides=extra)
     assert subs.route(config) == name
     assert not subs.route(dict(config, api_base="http://localhost"))
     assert not subs.route(dict(config, subscription_route=None))
@@ -36,7 +37,7 @@ def test_profile_handoff_and_restart(tmp_path, monkeypatch):
     calls = []
     remaining = dict.fromkeys(homes, 50)
 
-    def run(owner, args, message=None, *, home):
+    def run(owner, args, message=None, *, home, **kwargs):
         if message is None:
             return quota(remaining[home])
         calls.append((home, args, message))
@@ -75,7 +76,7 @@ def test_neon_no_replay(tmp_path, monkeypatch, bad):
 
 @pytest.mark.parametrize("name", ["neon", "astra"])
 def test_paid_turn(tmp_path, monkeypatch, name):
-    a = routed(tmp_path, monkeypatch, name)
+    a = routed(tmp_path, monkeypatch, name, openrouter_credits=True)
     monkeypatch.setattr(subs, "_run", lambda *args, **kwargs: quota(0))
     monkeypatch.setattr(providers, "api_key", lambda env: object())
     credentials = a.credentials
@@ -187,3 +188,213 @@ def test_profile_setup_resumes_without_changing_default(tmp_path, monkeypatch):
     data = session.read_settings()
     assert data["active_connection"] == "astra"
     assert data["connections"]["neon"]["config"]["agy_homes"] == signed
+
+
+def weekly(fraction, reset):
+    return {**quota(0), "command": {"data": {"groups": [
+        {"name": "Gemini Models", "buckets": [
+            {"window": "weekly", "remaining_fraction": fraction, "reset_time": reset},
+            {"window": "5h", "remaining_fraction": 0, "disabled": True}]}
+    ]}}}
+
+
+def test_quota_uses_precise_balance_and_ignores_disabled_limit():
+    assert subs.gemini_quota(weekly(0.001, None)) == (False, None)
+    assert subs.gemini_quota(weekly(0, None)) == (True, None)
+    tabular = quota(25)
+    tabular["response"] = tabular["response"].replace("50%", "disabled")
+    assert subs.gemini_quota(tabular) == (False, None)
+    with pytest.raises(subs.AntigravityError):
+        subs.gemini_quota(weekly(None, None))
+
+
+def test_neon_waits_until_first_reset_and_skips_longer_cooldowns(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    homes = [str(tmp_path / str(i)) for i in range(4)]
+    for i in range(4):
+        (tmp_path / str(i)).mkdir()
+    a = routed(tmp_path, monkeypatch, "neon", agy_homes=homes)
+    clock = [1800000000]
+    monkeypatch.setattr(subs.time, "time", lambda: clock[0])
+    monkeypatch.setattr(subs, "login_status", lambda h: (True, subs.cooldowns.account_key("neon", h)))
+    probes, tasks, waits = [], [], []
+    resets = dict(zip(homes, [clock[0] + days * 86400 for days in (5, 1, 2, 4)]))
+
+    def run(owner, args, message=None, *, home):
+        if message is None:
+            probes.append(home)
+            return weekly(int(clock[0] >= resets[home]), datetime.fromtimestamp(resets[home], timezone.utc).isoformat())
+        tasks.append((home, message))
+        return {"response": "ready"}
+
+    def wake(seconds):
+        waits.append(seconds)
+        assert seconds == 86400
+        assert a.meta["quota_resume_at"] == resets[homes[1]]
+        assert subs.select_profile(a) == (None, resets[homes[1]])
+        clock[0] += seconds
+
+    monkeypatch.setattr(subs, "_run", run)
+    monkeypatch.setattr(a.quota_wake, "wait", wake)
+    monkeypatch.setattr(a, "call_model", lambda: pytest.fail("paid request"))
+    assert a.submit("once") == ("replied", "ready")
+    assert waits == [86400] and probes == homes + [homes[1]]
+    assert tasks == [(homes[1], "once")]
+    assert "quota_resume_at" not in a.meta
+
+
+def test_unknown_balance_blocks_payment_but_another_plan_can_still_run(tmp_path, monkeypatch):
+    homes = [str(tmp_path), str(tmp_path.parent)]
+    a = routed(tmp_path, monkeypatch, "neon", agy_homes=homes, openrouter_credits=True)
+    remaining = [0]
+    monkeypatch.setattr(subs, "_run", lambda *args, home: {} if home == homes[0] else quota(remaining[0]))
+    with pytest.raises(subs.AntigravityError):
+        subs.select_profile(a)
+    remaining[0] = 10
+    assert subs.select_profile(a) == (homes[1], None)
+
+
+def test_astra_waits_mid_task_without_replaying_tool(tmp_path, monkeypatch):
+    from fakes import call, say
+    a = routed(tmp_path, monkeypatch, "astra")
+    clock = [1800000000]
+    monkeypatch.setattr(subs.time, "time", lambda: clock[0])
+    key = subs.cooldowns.account_key("astra", "account")
+    monkeypatch.setattr(subs.cooldowns, "chatgpt_key", lambda: key)
+    monkeypatch.setattr(a, "credentials", lambda force: (None, "chatgpt"))
+    calls = []
+
+    def send(owner, token, kind):
+        calls.append(len(owner.items))
+        if len(calls) == 2:
+            raise providers.HTTPStatusError(429, json.dumps({"error": {"code": agent.USAGE_LIMIT_CODE}}), 7200)
+        output = call("bash", 1, command="echo once >> count") if len(calls) == 1 else say("ok")
+        return {"output": [output], "usage": {}, "status": "completed"}
+
+    def wake(seconds):
+        assert seconds == 7200 and subs.cooldowns.read(key) == clock[0] + seconds
+        clock[0] += seconds
+
+    monkeypatch.setattr(a.provider, "send", send)
+    monkeypatch.setattr(a.quota_wake, "wait", wake)
+    assert a.submit("run once") == ("replied", "ok")
+    assert len(calls) == 3 and calls[1] == calls[2]
+    assert (tmp_path / "count").read_text() == "once\n"
+    assert subs.cooldowns.read(key) is None
+
+
+def test_credits_command_wakes_only_the_current_session(tmp_path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from freehand import ui
+    a = routed(tmp_path, monkeypatch, "neon")
+    paused = threading.Event()
+    a.observer = lambda kind, data: paused.set() if data.get("layer") == "subscription" else None
+    monkeypatch.setattr(subs, "_run", lambda *args, **kwargs: quota(0))
+    monkeypatch.setattr(providers, "api_key", lambda name: object())
+    monkeypatch.setattr(providers, "_post", lambda *args: {
+        "choices": [{"finish_reason": "stop", "message": {"content": "paid"}}]})
+    app = ui.Interactive(a.h, tmp_path)
+    app.agent = a
+    app.busy = True
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(a.submit, "hello")
+            try:
+                assert paused.wait(3)
+                app.handle("/credits on")
+                assert pending.result(timeout=3) == ("replied", "paid")
+            finally:
+                a.cancel()
+        assert json.loads((a.h / "config.json").read_text())["openrouter_credits"] is True
+        assert not session.new_config(tmp_path, interactive=True).get("openrouter_credits")
+        app.handle("/credits off")
+        assert json.loads((a.h / "config.json").read_text())["openrouter_credits"] is False
+    finally:
+        app.release()
+
+
+def test_cancel_pending_reset_never_bills(tmp_path, monkeypatch):
+    a = routed(tmp_path, monkeypatch, "neon")
+    monkeypatch.setattr(subs, "_run", lambda *args, **kwargs: quota(0))
+    monkeypatch.setattr(a, "call_model", lambda: pytest.fail("paid request"))
+    a.observer = lambda kind, data: a.cancel() if data.get("layer") == "subscription" else None
+    with pytest.raises(agent.Cancelled):
+        a.submit("cancel")
+    assert "quota_resume_at" not in a.meta
+
+
+def test_neon_paid_fallback_expires_at_first_reset(tmp_path, monkeypatch):
+    homes = [str(tmp_path / str(i)) for i in range(4)]
+    for i in range(4):
+        (tmp_path / str(i)).mkdir()
+    a = routed(tmp_path, monkeypatch, "neon", agy_homes=homes, openrouter_credits=True)
+    clock = [1800000000]
+    monkeypatch.setattr(subs.time, "time", lambda: clock[0])
+    monkeypatch.setattr(subs, "login_status", lambda h: (True, subs.cooldowns.account_key("neon", h)))
+    probes, paid = [], []
+    reset = {h: clock[0] + dt for h, dt in zip(homes, [4000, 2000, 3000, 1000])}
+
+    def run(owner, args, message=None, *, home):
+        if message is None:
+            probes.append(home)
+            return weekly(int(clock[0] >= reset[home]), reset[home])
+        assert home == homes[3] and "paid reply" in message
+        return {"response": "back on plan"}
+
+    def post(*args):
+        paid.append(clock[0])
+        return {"choices": [{"finish_reason": "stop", "message": {"content": "paid reply"}}]}
+
+    monkeypatch.setattr(subs, "_run", run)
+    monkeypatch.setattr(providers, "api_key", lambda name: object())
+    monkeypatch.setattr(providers, "_post", post)
+    assert a.submit("one") == ("replied", "paid reply")
+    assert probes == homes
+    clock[0] += 999
+    a = agent.Agent(a.h)
+    a.start()
+    assert a.submit("two") == ("replied", "paid reply")
+    assert probes == homes
+    clock[0] += 1
+    assert a.submit("three") == ("replied", "back on plan")
+    assert probes == homes + [homes[3]] and len(paid) == 2
+
+
+def test_same_sign_in_does_not_create_another_quota(tmp_path, monkeypatch):
+    homes = [str(tmp_path), str(tmp_path.parent)]
+    a = routed(tmp_path, monkeypatch, "neon", agy_homes=homes)
+    monkeypatch.setattr(subs, "login_status", lambda h: (True, subs.cooldowns.account_key("neon", "one")))
+    probes = []
+
+    def run(owner, args, *, home):
+        probes.append(home)
+        return quota(0)
+
+    monkeypatch.setattr(subs, "_run", run)
+    assert subs.select_profile(a)[0] is None
+    assert probes == homes[:1]
+
+
+def test_credits_do_not_follow_a_fork_or_trigger_background_billing(tmp_path, monkeypatch):
+    from freehand.suggestions import Suggestions
+
+    a = routed(tmp_path, monkeypatch, "neon", openrouter_credits=True)
+    (a.h / "session.json").write_text(json.dumps({"cwd": str(tmp_path)}))
+    a.journal("user", text="title")
+    a.journal("assistant", text="answer")
+    monkeypatch.setattr(agent.Agent, "call_model", lambda self: pytest.fail("background request"))
+    assert session.auto_title(a.h) is None
+    s = Suggestions(a.h / "suggestions.json", lambda result: None)
+    assert s.request("turn", a.cfg, [])["status"] == "empty"
+    assert json.loads((session.fork(a.h, items=[]) / "config.json").read_text()).get("openrouter_credits") is None
+
+
+def test_credits_flag_is_session_only(tmp_path, monkeypatch):
+    from freehand import cli
+    runs = []
+    monkeypatch.setattr(cli, "run_interactive", lambda cwd, args, overrides: runs.append(overrides) or 0)
+    assert cli.main(["--credits", "on", "hello"]) == 0
+    assert cli.main(["--credits", "off"]) == 0
+    assert cli.main([]) == 0
+    assert runs == [{"openrouter_credits": True}, {"openrouter_credits": False}, {}]

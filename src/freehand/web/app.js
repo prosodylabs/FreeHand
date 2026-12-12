@@ -1012,7 +1012,8 @@ function drawRetry() {
   if (!view.retry) { box?.remove(); return; }
   const r = view.retry;
   const left = Math.max(0, Math.ceil((r.until - Date.now()) / 1000));
-  const label = r.waiting_for_network ? "Waiting for network" : r.layer === "request" ? "Retrying request"
+  const label = r.layer === "subscription" ? "Waiting for subscription quota" : r.waiting_for_network
+    ? "Waiting for network" : r.layer === "request" ? "Retrying request"
     : r.layer === "empty" ? "Retrying empty reply" : "Reconnecting";
   const count = r.max_retries == null ? "" : ` ${r.attempt}/${r.max_retries}`;
   if (head) head.append(el("span", "retry", label + count));
@@ -4197,10 +4198,28 @@ const runShell = async (text) => {
   }
 };
 
+async function sessionCredits(arg = "") {
+  if (arg && arg !== "on" && arg !== "off") return notice("Use /credits on or /credits off.");
+  try {
+    if (!view.session && !arg) return toast("OpenRouter fallback is off by default for new subscription sessions.");
+    if (!await ensureSession()) return;
+    const id = view.session;
+    if (!view.state?.subscription_route) return notice("Use /credits on an Astra or Neon subscription connection.");
+    if (arg) {
+      const { state } = await api(at("config"), { key: "openrouter_credits", value: arg === "on" });
+      if (id !== view.session) return;
+      setState(state);
+    }
+    toast(view.state.openrouter_credits ? "Paid OpenRouter fallback on for this session."
+      : "OpenRouter credits off. This session waits for subscription quota.");
+  } catch (err) { notice(err.message); }
+}
+
 // What typing "/" offers. Each does its thing here, in the page; nothing of it goes to the model.
 const COMMANDS = [
   ["/new", "start a new session in this folder", () => clearSession()],
   ["/model", "switch the model", () => pickModelAndEffort()],
+  ["/credits", "paid OpenRouter fallback for this session (on or off)", sessionCredits],
   ["/effort", "reasoning effort", () => pickEffort($("model"))],
   ["/diff", "what the files changed since your last message", () => showChanges()],
   ["/undo", "put the files back as they were before your last message", () => undo()],
@@ -4228,7 +4247,7 @@ const COMMANDS = [
 function runCommand(text) {
   const name = text.split(/\s/)[0];
   const found = COMMANDS.find((c) => c[0] === name);
-  if (found) { found[2](); return "ran"; }
+  if (found) { found[2](text.slice(name.length).trim()); return "ran"; }
   if (view.commands.some((c) => `/${c.name}` === name.toLowerCase())) return "message";
   if (name.slice(1).includes("/") || name === "/") return "message";
   const near = [...COMMANDS.map((c) => c[0]), ...view.commands.map((c) => `/${c.name}`)]

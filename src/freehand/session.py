@@ -22,7 +22,7 @@ except ImportError:
     fcntl = None  # type: ignore[assignment]
 
 from freehand import modelmetadata
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, providers, subscriptions
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
@@ -299,6 +299,17 @@ def save_setting(key: str, value: Any) -> None:
         data[key] = value
         sync_connection(data)
         write_settings(data)
+
+
+def set_credits(agent: Any, enabled: bool) -> None:
+    """Persist consent only here, including when a turn is already waiting."""
+    path = agent.h / "config.json"
+    cfg = json.loads(path.read_text(encoding="utf-8"))
+    cfg["openrouter_credits"] = enabled
+    _atomic_write_json(path, cfg)
+    agent.cfg["openrouter_credits"] = enabled
+    if enabled:
+        agent.quota_wake.set()
 
 
 def save_session_setting(config: dict[str, Any], key: str, value: Any) -> None:
@@ -715,6 +726,10 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     for name in ("config.json", "prompt.md", "snapshots.json"):
         if (d / name).exists():
             shutil.copy2(d / name, new / name)
+    cfg = json.loads((new / "config.json").read_text(encoding="utf-8"))
+    if "openrouter_credits" in cfg:
+        cfg.pop("openrouter_credits")
+        _atomic_write_json(new / "config.json", cfg)
     for name in ("images", "snapshots.git"):
         if (d / name).is_dir():
             shutil.copytree(d / name, new / name)
@@ -810,6 +825,9 @@ def auto_title(d: Path) -> str | None:
     if not asked:
         return None
     cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
+    # A background title must not bypass a subscription check or start another paid turn.
+    if subscriptions.route(cfg):
+        return None
     with tempfile.TemporaryDirectory(prefix="freehand-title-") as td:
         h = Path(td) / "title"
         h.mkdir()

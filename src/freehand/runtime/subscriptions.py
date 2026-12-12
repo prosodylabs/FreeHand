@@ -8,12 +8,14 @@ import re
 import signal
 import subprocess
 import time
+from pathlib import Path
 from typing import Any
 
 try:
-    from . import compaction, providers, shellenv
+    from . import compaction, cooldowns, providers, shellenv
 except ImportError:  # standalone runtime
     import compaction
+    import cooldowns
     import providers
     import shellenv
 
@@ -58,10 +60,33 @@ class AntigravityError(Exception):
     """The agent could not safely finish. Never retry a partially executed task elsewhere."""
 
 
-def exhausted(data: dict) -> bool:
-    """Read the tab-separated rows in `agy usage --json`; missing is not zero."""
-    if isinstance(data, dict) and data.get("status") == "SUCCESS" and isinstance(data.get("response"), str):
-        remaining = {}
+def gemini_quota(data: dict) -> tuple[bool, float | None]:
+    """Prefer exact balances. The displayed percentage can round a usable balance down to 0%."""
+    error = AntigravityError("Cannot verify Gemini quota. Check `agy usage --json`. No paid request sent.")
+    if not isinstance(data, dict) or data.get("status") != "SUCCESS":
+        raise error
+    remaining, resets = {}, {}
+    if "command" in data:
+        try:
+            groups = data["command"]["data"]["groups"]
+            for group in groups:
+                if group["name"] != "Gemini Models":
+                    continue
+                for bucket in group["buckets"]:
+                    window = bucket["window"]
+                    if window not in ("weekly", "5h"):
+                        continue
+                    if bucket.get("disabled") is True:
+                        remaining[window] = None
+                        continue
+                    value = bucket.get("remaining_fraction")
+                    if type(value) in (int, float) and 0 <= value <= 1:
+                        remaining[window] = value
+                        resets[window] = bucket.get("reset_time")
+        except (KeyError, TypeError, AttributeError):
+            raise error from None
+    elif isinstance(data.get("response"), str):
+        # Older CLI versions return only a tab-separated table.
         for line in data["response"].splitlines():
             fields = line.split("\t")
             if len(fields) < 3 or fields[0].strip().lower() != "gemini models":
@@ -69,14 +94,19 @@ def exhausted(data: dict) -> bool:
             limit = fields[1].strip().lower()
             if limit not in ("weekly limit remaining", "five hour limit remaining"):
                 continue
-            value = fields[2].strip()
-            if re.fullmatch(r"\d+(?:\.\d+)?%?", value):
+            value = fields[2].strip().lower()
+            if value == "disabled":
+                remaining[limit] = None
+            elif re.fullmatch(r"\d+(?:\.\d+)?%?", value) and float(value.rstrip("%")) <= 100:
                 remaining[limit] = float(value.rstrip("%"))
-        if 0 in remaining.values():
-            return True
-        if len(remaining) == 2:
-            return False
-    raise AntigravityError("Cannot verify Gemini quota. Check `agy usage --json`; no paid request sent.")
+                resets[limit] = fields[3].strip() if len(fields) > 3 else None
+    if 0 in remaining.values():
+        # All exhausted windows on this profile must reopen before it can serve a task.
+        dates = [cooldowns.deadline(resets[k]) for k, value in remaining.items() if value == 0]
+        return True, max((d for d in dates if d), default=None)
+    if len(remaining) == 2 and any(remaining.values()):
+        return False, None
+    raise error
 
 
 def profile_env(home: str, policy: dict | None = None) -> dict:
@@ -109,6 +139,7 @@ def _run(agent: Any, args: list[str], message: str | None = None, *, home: str =
 
             agent._set_abort(stop)
             try:
+                agent._check_cancel()
                 if message is None:
                     raw, _ = proc.communicate(timeout=25)
                     if not proc.returncode:
@@ -138,10 +169,62 @@ def _run(agent: Any, args: list[str], message: str | None = None, *, home: str =
                            "the task was not replayed on OpenRouter.")
 
 
-def _fingerprint(agent: Any, items: list) -> str:
+def _fingerprint(agent: Any, home: str, items: list) -> str:
     # A fork, rewind, transcript edit or intervening paid turn must not resume a stale external conversation.
-    raw = json.dumps([str(agent.h), items], sort_keys=True).encode()
+    key = agent._profile_keys.get(home)
+    raw = json.dumps([str(agent.h), key.name if key else None, items], sort_keys=True).encode()
     return hashlib.sha256(raw).hexdigest()
+
+
+def login_status(home: str) -> tuple[bool, Path | None]:
+    """Bind a cached zero to the CLI sign-in. Never read or copy Antigravity's credential files."""
+    try:
+        status = subprocess.run(["agy", "login", "--status"], env=profile_env(home), timeout=5,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        match = re.search(rb"[^\s@]+@[^\s@]+", status.stdout or b"")
+        if status.returncode == 0 and match:
+            return True, cooldowns.account_key("neon", match[0].decode(errors="replace").casefold())
+        return status.returncode == 0, None
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return False, None
+
+
+def select_profile(agent: Any) -> tuple[str | None, float | None]:
+    """Choose an available profile, or the earliest reset across verified exhausted accounts."""
+    homes = agent.cfg.get("agy_homes", [""])
+    if "agy_homes" in agent.cfg and (
+            not isinstance(homes, list) or not homes
+            or not all(isinstance(h, str) and os.path.isabs(h) and os.path.isdir(h) for h in homes)):
+        raise AntigravityError("agy_homes must list existing absolute profile directories.")
+    current = agent.meta.get("antigravity", {}).get("home")
+    resets = []
+    checked = set()
+    unknown = None
+    # The CLI has shared sign-in state on some installations. Check one profile at a time.
+    for home in sorted(dict.fromkeys(homes), key=lambda h: h != current):
+        agent._check_cancel()
+        if home not in agent._profile_keys:
+            agent._profile_keys[home] = login_status(home)[1]
+        key = agent._profile_keys[home]
+        if key and key in checked:
+            continue
+        until = cooldowns.read(key)
+        if not until:
+            try:
+                empty, until = gemini_quota(_run(agent, ["usage", "--json"], home=home))
+            except AntigravityError as exc:
+                unknown = exc
+                continue
+            if not empty:
+                return home, None
+            cooldowns.save(key, until)
+        checked.add(key)
+        resets.append(until)
+    if unknown:
+        raise unknown
+    # A missing reset on one account must not delay a known, earlier reset on another.
+    return None, min((t or time.time() + 1800 for t in resets), default=None)
 
 
 def neon(agent: Any) -> str | None:
@@ -151,23 +234,14 @@ def neon(agent: Any) -> str | None:
     if not agent.items or agent.items[-1].get("role") != "user":
         raise AntigravityError("Antigravity needs a new user message.")
     previous = agent.meta.get("antigravity", {})
-    homes = agent.cfg.get("agy_homes", [""])
-    if "agy_homes" in agent.cfg and (
-            not isinstance(homes, list) or not homes
-            or not all(isinstance(h, str) and os.path.isabs(h) and os.path.isdir(h) for h in homes)):
-        raise AntigravityError("agy_homes must list existing absolute profile directories.")
-    # Stay on the current profile until its quota runs out. Only confirmed zeros allow billing.
-    unknown = None
-    for home in sorted(homes, key=lambda h: h != previous.get("home")):
-        try:
-            if not exhausted(_run(agent, ["usage", "--json"], home=home)):
-                break
-        except AntigravityError as exc:
-            unknown = exc
-    else:
-        if unknown:
-            raise unknown
-        return None
+    while True:
+        home, reset = select_profile(agent)
+        if home is not None:
+            break
+        if agent.wait_or_fallback("Antigravity Gemini", reset):
+            agent.meta.pop("antigravity", None)
+            return None
+        agent._profile_keys.clear()  # A sign-in could have changed during a multi-day wait.
     effort = agent.cfg.get("reasoning_effort") or "high"
     if effort not in ("low", "medium", "high", "xhigh"):
         raise AntigravityError("Choose low, medium, high or xhigh for Antigravity Neon.")
@@ -178,7 +252,7 @@ def neon(agent: Any) -> str | None:
     if not isinstance(message, str) or any(isinstance(item.get("content"), list) for item in history):
         raise AntigravityError("Antigravity headless accepts text only. Select direct OpenRouter for images.")
     if (previous.get("home") == home and previous.get("id")
-            and previous.get("prefix") == _fingerprint(agent, history)):
+            and previous.get("prefix") == _fingerprint(agent, home, history)):
         args.extend(["--conversation", previous["id"]])
     elif history:
         # Hand off visible conversation, not Freehand's system prompt, tools or a model request.
@@ -206,7 +280,7 @@ def neon(agent: Any) -> str | None:
     agent.edited_pending = False
     cid = result.get("conversation_id")
     if isinstance(cid, str) and cid:
-        agent.meta["antigravity"] = {"id": cid, "home": home, "prefix": _fingerprint(agent, agent.items)}
+        agent.meta["antigravity"] = {"id": cid, "home": home, "prefix": _fingerprint(agent, home, agent.items)}
     agent.save_transcript()
     agent.save_meta()
     return reply
