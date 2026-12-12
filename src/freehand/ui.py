@@ -323,7 +323,8 @@ def key_text(env: str) -> str:
         env and providers.api_key(env) else ""
 
 
-PLAN_SERVICES = ("ChatGPT plan", "GitHub Copilot", "Antigravity")      # subscriptions: paid by the month, not by the token
+# Subscriptions are billed by the month, not by the token.
+PLAN_SERVICES = ("ChatGPT plan", "GitHub Copilot", "Antigravity")
 
 
 def service_text(cfg: dict[str, Any], kind: str = "") -> str:
@@ -1388,7 +1389,8 @@ class Renderer:
                 meta = Text(tui.duration(dur) if dur is not None else "done", style="dim")
             else:
                 meta = Text(status, style="err")
-            mark = ("ok", "✓ ") if status == "completed" else ("accent", "● ") if status in ("pending", "in_progress") else ("err", "✗ ")
+            mark = (("ok", "✓ ") if status == "completed"
+                    else ("accent", "● ") if status in ("pending", "in_progress") else ("err", "✗ "))
             t.append_text(self.header("agy", {}, meta, parts=[mark, ("", c["label"])]))
             if c.get("command"):
                 for line in str(c["command"]).strip().splitlines()[:20]:

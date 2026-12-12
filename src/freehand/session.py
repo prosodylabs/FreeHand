@@ -48,11 +48,11 @@ USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
                  "next_question", "send_reasoning", "context_window",
                  "max_output_tokens", "model_options", "service_tier", "subscription_route", "agy_homes",
-                 "agy_transport", "agy_sandbox", "agy_yolo", "agy_mode", "max_fallback_usd")
+                 "agy_transport", "agy_sandbox", "agy_yolo", "agy_mode", "agy_forward_mcp", "max_fallback_usd")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
                      "max_output_tokens", "model_options", "service_tier", "subscription_route", "agy_homes",
-                     "agy_transport", "agy_sandbox", "agy_yolo", "agy_mode", "max_fallback_usd")
+                     "agy_transport", "agy_sandbox", "agy_yolo", "agy_mode", "agy_forward_mcp", "max_fallback_usd")
 PROJECT_FILES = ("AGENTS.md", "CLAUDE.md")     # per directory, the first that exists
 # Context windows reported by GET /v1/models on the ChatGPT plan, 2026-10-11; the cache in models.json is preferred.
 # Built-in service presets for `freehand login <service>` (label, provider, api_key_env, api_base, default_model).
@@ -1124,8 +1124,8 @@ def context_block(cwd: Path, max_chars: int = 40000, project: bool = True,
     """Environment and instructions, sent once at the start of a session as part of the first message: the person's
     own AGENTS.md, the project's, where the skills are, and which MCP servers there are. *project* is False in a
     folder the person does not trust, whose AGENTS.md and skills are then left out.
-    *compact* skips user AGENTS.md, skills, and MCP bash notes when an external ACP driver (Antigravity) loads them
-    natively, avoiding duplicated prompt context.
+    *compact* skips user AGENTS.md and skills when Antigravity loads them natively, while keeping the bash-first
+    `freehand mcp` note so MCP servers stay behind bash rather than becoming model tools.
     Nothing is added for what is not there, so a session without these files starts as it always did."""
     if compact:
         env_lines = [ln for ln in environment(cwd).splitlines() if not ln.startswith("shell:")]
@@ -1136,6 +1136,10 @@ def context_block(cwd: Path, max_chars: int = 40000, project: bool = True,
             if len(text) > max_chars:
                 text = text[:max_chars] + f"\n…[truncated; full file: {f}]"
             parts.append(f'<project_instructions path="{f}">\n{text.strip()}\n</project_instructions>')
+        from freehand import mcp
+        names = list(mcp.servers(load_settings())) if mcp_names is None else mcp_names
+        if names:
+            parts.append(mcp.note(names, own_command() + " mcp"))
         return "<context>\n" + "\n".join(parts) + "\n</context>\n\n"
     parts = [f"<environment>\n{environment(cwd)}\n</environment>"]
     mine = user_file()
@@ -1158,8 +1162,8 @@ def context_block(cwd: Path, max_chars: int = 40000, project: bool = True,
 
 
 def fallback_context_addon(cwd: Path, max_chars: int = 40000, project: bool = True,
-                           mcp_names: list[str] | None = None) -> str:
-    """The parts omitted by context_block(..., compact=True) — user AGENTS.md, skills, and MCP bash notes —
+                           mcp_names: list[str] | None = None, *, include_mcp: bool = True) -> str:
+    """The parts omitted by context_block(..., compact=True) — user AGENTS.md, skills, and optionally MCP bash notes —
     for injecting into OpenRouter fallback system prompts when a Neon ACP session crosses to Freehand's tool loop."""
     parts: list[str] = []
     mine = user_file()
@@ -1173,10 +1177,11 @@ def fallback_context_addon(cwd: Path, max_chars: int = 40000, project: bool = Tr
         rows = "\n".join(f"- {s['name']}: {s['description']} ({s['path']})" for s in listed)
         parts.append("<skills>\nInstructions the person keeps for particular kinds of task, one file each. Read a "
                      f"file when your task matches its description.\n{rows}\n</skills>")
-    from freehand import mcp
-    names = list(mcp.servers(load_settings())) if mcp_names is None else mcp_names
-    if names:
-        parts.append(mcp.note(names, own_command() + " mcp"))
+    if include_mcp:
+        from freehand import mcp
+        names = list(mcp.servers(load_settings())) if mcp_names is None else mcp_names
+        if names:
+            parts.append(mcp.note(names, own_command() + " mcp"))
     return "\n\n".join(parts)
 
 

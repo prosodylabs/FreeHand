@@ -194,7 +194,8 @@ def _tool(update: dict, prior: dict) -> dict:
 
 def _permission_request(req_id: Any, body: dict) -> dict:
     tc = body.get("toolCall") if isinstance(body.get("toolCall"), dict) else {}
-    tool = _tool(tc, {}) if tc else {"title": "Tool action", "tool_kind": "other", "paths": [], "command": "", "diff": ""}
+    empty = {"title": "Tool action", "tool_kind": "other", "paths": [], "command": "", "diff": ""}
+    tool = _tool(tc, {}) if tc else empty
     raw_opts = body.get("options") if isinstance(body.get("options"), list) else []
     options = []
     for opt in raw_opts[:8]:
@@ -255,7 +256,7 @@ class Client:
         self.sequence = 0
         self.inbox: queue.Queue = queue.Queue()
         self.stderr_tail: collections.deque = collections.deque(maxlen=30)
-        cmd = ["agy", "acp"]
+        cmd = ["agy", "acp", "--include-default-customizations=false"]
         if identity.yolo:
             cmd.append("--dangerously-skip-permissions")
         if identity.sandbox:

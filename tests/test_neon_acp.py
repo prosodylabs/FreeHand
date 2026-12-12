@@ -221,12 +221,14 @@ def test_acp_streams_preserves_home_reuses_worker_across_effort_and_hands_off(ne
     assert "Edit file" in journal_text  # lightweight tool metadata IS persisted for reloads/exports
     assert "file output" not in json.dumps(a.items) and "Inspecting files" not in json.dumps(a.items)
 
-    # Real HOME was preserved (profile isolation used --gemini-dir), yolo mode is default (no --sandbox),
-    # and progress.PROMPT was appended via _meta.
+    # Real HOME was preserved (profile isolation used --gemini-dir), yolo mode is default (no --sandbox,
+    # no session/set_mode downgrade, no bundled default customizations), and progress.PROMPT was appended via _meta.
     records = [json.loads(ln) for ln in (homes[0] / "meta.jsonl").read_text().splitlines()]
     new_req = next(r for r in records if r["method"] == "session/new")
     assert new_req["home"] == real_home and "--gemini-dir" in new_req["argv"]
     assert "--dangerously-skip-permissions" in new_req["argv"] and "--sandbox" not in new_req["argv"]
+    assert "--include-default-customizations=false" in new_req["argv"]
+    assert not any(r["method"] == "session/set_mode" for r in records)
     assert "Progress updates" in new_req["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
 
     # Effort change reuses the live ACP worker via session/set_model without restarting.
@@ -473,7 +475,7 @@ def test_antigravity_limits_reader_and_local_title_connection(tmp_path, monkeypa
         limits._cache.clear()
 
 
-def test_acp_forwards_global_mcp_servers(neon, monkeypatch):
+def test_acp_keeps_mcp_bash_first_by_default_and_forwards_when_opted_in(neon, monkeypatch):
     a, homes, _ = neon
     orig = session.load_settings
     monkeypatch.setattr(session, "load_settings", lambda: {
@@ -483,11 +485,20 @@ def test_acp_forwards_global_mcp_servers(neon, monkeypatch):
             "local_http": {"url": "http://127.0.0.1:9999/mcp", "headers": {"X-Test": "1"}},
         },
     })
+    # Default: FreeHand keeps MCP behind `freehand mcp` in bash rather than injecting tools into agy.
     assert a.submit("hello") == ("replied", "answer")
     records = [json.loads(ln) for ln in (homes[0] / "meta.jsonl").read_text().splitlines()]
     new_req = next(r for r in records if r["method"] == "session/new")
-    names = {s["name"] for s in new_req["params"]["mcpServers"]}
-    assert names == {"local_stdio", "local_http"}
+    assert new_req["params"]["mcpServers"] == []
+    # Compact Turn-1 context retains the lightweight `freehand mcp` bash note.
+    assert "freehand mcp" in session.context_block(homes[0], project=True, compact=True)
+
+    # Opt-in: agy_forward_mcp=True restarts the worker and forwards global MCP servers on session/resume.
+    a.cfg["agy_forward_mcp"] = True
+    assert a.submit("follow") == ("replied", "answer")
+    records = [json.loads(ln) for ln in (homes[0] / "meta.jsonl").read_text().splitlines()]
+    res_reqs = [r for r in records if r["method"] == "session/resume"]
+    assert res_reqs and {s["name"] for s in res_reqs[-1]["params"]["mcpServers"]} == {"local_stdio", "local_http"}
 
 
 def test_tui_permission_modal_roundtrip(neon, tmp_path, monkeypatch):
@@ -554,6 +565,7 @@ def test_openrouter_fallback_injects_compact_context_resets_compaction_and_consu
     sys_msg = sent_bodies[0]["messages"][0]["content"]
     assert "USER_AGENT_RULE_XYZ" in sys_msg
     assert "Handoff from Antigravity" in sys_msg
+    assert "apply_patch" not in sys_msg and "`bash`" in sys_msg
     assert "Edit file" in sys_msg and "pytest -q" in sys_msg
     assert "secret_internal" not in sys_msg and "Inspecting files" not in sys_msg
     # transcript.json itself stays untouched by the outbound system addon.

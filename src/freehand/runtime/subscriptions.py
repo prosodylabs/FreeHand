@@ -173,7 +173,7 @@ def profile_env(home: str, policy: dict | None = None) -> dict:
 
 
 def acp_env(agent: Any) -> dict:
-    """Environment for `agy acp --gemini-dir`: keep the user's real HOME intact for tools and expose FREEHAND_SESSION."""
+    """Environment for `agy acp --gemini-dir`: keep real HOME intact for tools and expose FREEHAND_SESSION."""
     env = shellenv.filter_env(dict(os.environ), agent.cfg.get("shell_environment_policy"))
     env = shellenv.filter_env(env, {"ignore_default_excludes": False, "exclude": ["AGY_ADC_AUTH"]})
     env["FREEHAND_SESSION"] = str(agent.h)
@@ -222,7 +222,9 @@ def _run(agent: Any, args: list[str], message: str | None = None, *, home: str =
                 stop()
                 agent._check_cancel()
     except FileNotFoundError:
-        raise AntigravityError("Antigravity CLI (`agy`) was not found on PATH. Install `agy` and run `freehand agy-profiles --setup`.") from None
+        raise AntigravityError(
+            "Antigravity CLI (`agy`) was not found on PATH. Install `agy` and run `freehand agy-profiles --setup`."
+        ) from None
     except (OSError, ValueError, subprocess.TimeoutExpired):
         agent._check_cancel()
     if message is None:
@@ -424,7 +426,7 @@ def select_profile(agent: Any, *, skip_homes: set[str] | None = None) -> tuple[s
 
 
 def _google_credits_disabled(agent: Any, home: str, settings_path: Path, stamp: int | None) -> bool:
-    """Confirm Google AI overage credits are disabled for *home*, avoiding extra CLI boots when settings.json states it."""
+    """Confirm Google AI credits are disabled for *home*, avoiding extra CLI boots when settings.json states it."""
     if stamp is not None:
         cached = _credits_cache.get((home, stamp))
         if cached is not None:
@@ -527,7 +529,8 @@ def _acp_blocks(item: dict, prefix: str = "") -> list[dict[str, Any]]:
             if btype in ("text", "input_text") and isinstance(block.get("text"), str):
                 texts.append(block["text"])
             elif btype == "image_url":
-                url = (block.get("image_url") or {}).get("url") if isinstance(block.get("image_url"), dict) else block.get("image_url")
+                raw_img = block.get("image_url")
+                url = raw_img.get("url") if isinstance(raw_img, dict) else raw_img
                 if isinstance(url, str) and url.startswith("data:") and ";base64," in url:
                     head, b64 = url.split(";base64,", 1)
                     mime = head[5:]
@@ -630,9 +633,12 @@ def openrouter_system_addon(agent: Any) -> str:
     if not _has_full_context(agent.items):
         try:
             from freehand import session as _session
+            has_mcp_note = any(isinstance(it, dict) and it.get("role") == "user" and "freehand mcp" in _item_text(it)
+                               for it in agent.items[:3])
             addon = _session.fallback_context_addon(
                 Path(agent.cfg["workdir"]),
                 project=agent.cfg.get("project_instructions", True) is not False,
+                include_mcp=not has_mcp_note,
             )
             if addon:
                 parts.append(addon)
@@ -644,8 +650,8 @@ def openrouter_system_addon(agent: Any) -> str:
         handoff = [
             "## Handoff from Antigravity",
             "Earlier turns in this session ran through Antigravity's native agent. This turn runs on OpenRouter "
-            "with Freehand's native tools (`bash`, `apply_patch`, etc.) — use Freehand's tools rather than "
-            "Antigravity-specific tool names (`read_file`, `edit_file`, `run_command`).",
+            "with Freehand's single `bash` tool — use `bash` rather than Antigravity-specific tool names "
+            "(`read_file`, `edit_file`, `run_command`).",
         ]
         summary = _format_agy_tools_summary(tools)
         if summary:
@@ -813,7 +819,8 @@ def _acp(agent: Any, home: str, model: str, mode: str, resume: str | None, fork_
         raise AntigravityError("Cannot verify Antigravity settings. No prompt sent.") from None
     sandbox = agent.cfg.get("agy_sandbox", False) is True
     yolo = agent.cfg.get("agy_yolo", True) is not False
-    mcp_servers, mcp_key = _mcp_servers_for_acp()
+    # Freehand keeps MCP behind `freehand mcp` in bash by default; opt in with agy_forward_mcp=true to forward via ACP.
+    mcp_servers, mcp_key = _mcp_servers_for_acp() if agent.cfg.get("agy_forward_mcp") is True else ([], "")
     identity = neon_acp.WorkerKey(home, agent._profile_keys.get(home), agent.cfg["workdir"], stamp, sandbox, yolo,
                                   mcp_key)
     client = agent._neon_client
@@ -833,8 +840,10 @@ def _acp(agent: Any, home: str, model: str, mode: str, resume: str | None, fork_
     except neon_acp.SessionUnavailable:
         # Stale/purged external session ID or failed fork before any tool ran: start fresh with visible history.
         if fallback_blocks is None:
-            raise AntigravityError("Antigravity could not resume the saved session. Check the workspace before retrying. "
-                                   "No task was replayed.") from None
+            raise AntigravityError(
+                "Antigravity could not resume the saved session. Check the workspace before retrying. "
+                "No task was replayed."
+            ) from None
         neon_acp.close(agent)
         return neon_acp.run(agent, env, identity, None, fallback_blocks, model=model, mode=mode,
                             mcp_servers=mcp_servers, system_append=sys_append)
@@ -870,9 +879,15 @@ def neon(agent: Any) -> str | None:
     effort = agent.cfg.get("reasoning_effort") or "high"
     if effort not in ("low", "medium", "high", "xhigh"):
         raise AntigravityError("Choose low, medium, high or xhigh for Antigravity Neon.")
-    mode = str(agent.cfg.get("agy_mode") or "auto")
-    if mode not in VALID_AGY_MODES:
-        raise AntigravityError(f"Choose one of {', '.join(VALID_AGY_MODES)} for agy_mode.")
+    raw_mode = agent.cfg.get("agy_mode")
+    yolo = agent.cfg.get("agy_yolo", True) is not False
+    if raw_mode:
+        mode = str(raw_mode)
+        if mode not in VALID_AGY_MODES:
+            raise AntigravityError(f"Choose one of {', '.join(VALID_AGY_MODES)} for agy_mode.")
+    else:
+        # Never send session/set_mode("auto") when yolo is active; leave --dangerously-skip-permissions in effect.
+        mode = "" if yolo else "auto"
     if transport == "acp":
         # Only invalidate profiles whose token metadata isn't trackable on disk (e.g. OS keychain).
         for home in list(agent._profile_keys):
@@ -885,7 +900,9 @@ def neon(agent: Any) -> str | None:
     if transport == "print":
         message = last_item.get("content")
         if not isinstance(message, str) or any(isinstance(item.get("content"), list) for item in history):
-            raise AntigravityError("Antigravity print mode accepts text only. Use ACP transport or OpenRouter for images.")
+            raise AntigravityError(
+                "Antigravity print mode accepts text only. Use ACP transport or OpenRouter for images."
+            )
 
     previous = agent.meta.get("antigravity", {})
     prev_saved = agent.meta.get("antigravity_prev", {})
