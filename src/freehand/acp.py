@@ -130,10 +130,14 @@ class Conversation:
                 # ACP chunks cannot be retracted; separate a restarted response from its partial predecessor.
                 self.text("agent_message_chunk", "\n\n[Retrying the model request; partial output may repeat.]\n\n")
             elif kind == "agy_tool":
+                blocks = []
+                if event.get("output"):
+                    blocks.append({"type": "content", "content": {"type": "text", "text": event["output"]}})
                 self.update(sessionUpdate="tool_call" if event["first"] else "tool_call_update",
-                            toolCallId=event["id"], title=event["title"], status=event["status"], kind="other",
+                            toolCallId=event["id"], title=event["title"], status=event["status"],
+                            kind=event.get("tool_kind") or event.get("kind") or "other",
                             locations=[{"path": path} for path in event["paths"]],
-                            content=[{"type": "content", "content": {"type": "text", "text": event["output"]}}])
+                            content=blocks or [{"type": "content", "content": {"type": "text", "text": ""}}])
             elif kind == "tool_start":
                 self.start_tool(event)
             elif kind == "tool_output" and self.tool:

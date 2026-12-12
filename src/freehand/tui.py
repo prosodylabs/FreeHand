@@ -66,6 +66,7 @@ REWIND = "\x00rewind"                                 # what read() returns for 
 HISTORY = "\x00history"                               # for Ctrl-R: search what was sent (self.left holds the input)
 MODEL = "\x00model"                                   # Alt-P: open the model picker
 WAKE = "\x00wake"                                    # side-chain wake event arrived on wake.sock
+PERMISSION = "\x00permission"                        # interactive ACP tool permission request arrived
 # what pasted text and images stand for in the input until it is sent: removed whole, never in part
 PLACEHOLDER = re.compile(r"\[Pasted text #\d+ \+\d+ lines\]|\[Image #\d+\]")
 # the thread's marks at the start of a log line: left out of what a drag copies
@@ -804,6 +805,17 @@ class InputArea:
         self.left = self.buffer.text
         try:
             self.app.call_from_thread(lambda: self.app.exit(result=WAKE) if self.app.is_running else None)
+            return True
+        except Exception:
+            return False
+
+    def interrupt_for_permission(self) -> bool:
+        """Unblock the prompt so Interactive.loop() can show a tool approval picker without losing draft text."""
+        if not self.app.is_running:
+            return False
+        self.left = self.buffer.text
+        try:
+            self.app.call_from_thread(lambda: self.app.exit(result=PERMISSION) if self.app.is_running else None)
             return True
         except Exception:
             return False

@@ -757,6 +757,9 @@ class Agent:
         self.agy_checking = False
         self.agy_home: str | None = None
         self.agy_balances: dict[str, tuple[str, float | None]] = {}
+        self.agy_windows: dict[str, list[dict[str, Any]]] = {}
+        self.agy_plan: list[dict[str, str]] = []
+        self.permission_handler: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None
         self.paid_turn_usd: float | None = None
         self._openrouter = False  # paid fallback for the remainder of one user turn
         self._compacting = False
@@ -1487,7 +1490,8 @@ class Agent:
         m["output_tokens"] += out
         m["reasoning_tokens"] += reasoning
         m["cost_usd"] = round(m["cost_usd"] + cost, 6)
-        m["last_context_tokens"] = inp
+        ctx_tokens = u.get("context_tokens")
+        m["last_context_tokens"] = int(ctx_tokens) if isinstance(ctx_tokens, int) and ctx_tokens >= 0 else inp
         self.context_est = None
         m["model_latency_s"] = round(m["model_latency_s"] + float(resp.get("_latency_s") or 0), 1)
         if self._openrouter:
@@ -1810,6 +1814,7 @@ class Agent:
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
         condition is reached."""
         self.agy_home = None
+        self.agy_plan = []
         self.paid_turn_usd = None
         if _subs.route(self.cfg) != "neon":
             self.close_neon()

@@ -505,6 +505,15 @@ class Hub:
                 rows.append({"id": name, "label": spec["label"], "name": spec["label"], "present": google,
                              "source": "sign-in" if google else "", "detail": "Google Cloud sign-in",
                              "provider": spec["provider"], "primary": False})
+        from freehand.runtime import subscriptions
+        settings = session.load_settings()
+        has_neon = subscriptions.route(settings) == "neon" or any(
+            isinstance(p, dict) and isinstance(p.get("config"), dict) and subscriptions.route(p["config"]) == "neon"
+            for p in (settings.get("connections") or {}).values()
+        )
+        rows.append({"id": "antigravity", "name": "Antigravity", "label": "Antigravity",
+                     "present": has_neon, "source": "sign-in" if has_neon else "",
+                     "detail": "Antigravity CLI", "provider": providers.CHAT, "primary": False})
         return rows
 
     @staticmethod
@@ -1252,6 +1261,13 @@ class Handler(BaseHTTPRequestHandler):
             if action == "interrupt":
                 c.interrupt()
                 return {"ok": True}
+            if action == "permission":
+                c.answer_permission(str(data.get("id") or ""), option_id=str(data.get("option_id") or ""),
+                                    cancel=data.get("cancel") is True)
+                return {"ok": True, "state": c.state()}
+            if action == "refresh-quotas":
+                c.refresh_quotas()
+                return {"state": c.state()}
             if action == "unqueue":
                 c.unqueue(str(data.get("text") or ""), queue_id=str(data.get("queue_id") or ""))
                 return {"state": c.state()}

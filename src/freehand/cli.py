@@ -351,15 +351,23 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(f"API key {name}: {where}")
     if not found:
         print("No API keys (`freehand login openai`, `freehand login anthropic`, or the environment).")
-    from freehand.runtime import copilot
+    from freehand.runtime import copilot, subscriptions
     copilot_ready = copilot.ready()
     if copilot_ready:
         print("GitHub Copilot: configured (official runtime verifies credentials when used).")
     settings = session.load_settings()
-    print(f"Provider of new sessions: {settings.get('provider') or providers.RESPONSES}"
+    neon_ready = subscriptions.route(settings) == "neon"
+    if neon_ready:
+        transport = str(settings.get("agy_transport") or "acp")
+        homes = settings.get("agy_homes") if isinstance(settings.get("agy_homes"), list) else []
+        detail = f"{len(homes)} profile(s)" if homes else "default CLI profile"
+        print(f"Antigravity: configured ({detail}, {transport}; run `freehand agy-profiles` for quotas).")
+    prov = (f"Antigravity {str(settings.get('agy_transport') or 'acp').upper()}" if neon_ready
+            else (settings.get('provider') or providers.RESPONSES))
+    print(f"Provider of new sessions: {prov}"
           + (" (through the gateway in config.json)" if session.gateway() else ""))
     print(f"Credentials: {store.path}")
-    return 0 if signed_in or found or copilot_ready else 1
+    return 0 if signed_in or found or copilot_ready or neon_ready else 1
 
 
 def cmd_models(args: argparse.Namespace) -> int:
@@ -1087,6 +1095,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     prob = session.credentials_problem(cfg)
     row(prob is None, "credentials",
         "configured" if prob is None else "not configured — run `freehand login` or set an API key")
+    from freehand.runtime import subscriptions
+    if subscriptions.route(cfg) == "neon":
+        agy_bin = shutil.which("agy")
+        homes = cfg.get("agy_homes") if isinstance(cfg.get("agy_homes"), list) else []
+        transport = str(cfg.get("agy_transport") or "acp")
+        row(bool(agy_bin), "antigravity",
+            f"{agy_bin} ({len(homes) or 1} profile(s), {transport})" if agy_bin else "agy not found on PATH")
     home = auth.home()
     for fname in ("auth.json", "web.json"):
         fp = home / fname

@@ -122,6 +122,14 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
             whole = known.get("text:" + text) if len(text) == OLD_TEXT_CUT else None
             yield {"kind": "assistant", "text": whole or text, "partial": len(text) == OLD_TEXT_CUT and not whole,
                    "ts": ev.get("ts")}
+        elif kind == "agy_tool":
+            yield {"kind": "agy_tool", "title": str(ev.get("title") or "Tool"),
+                   "tool_kind": str(ev.get("tool_kind") or "other"),
+                   "status": str(ev.get("status") or "completed"),
+                   "paths": [str(p) for p in (ev.get("paths") or []) if p],
+                   "command": str(ev.get("command") or ""),
+                   "diff": str(ev.get("diff") or ""),
+                   "ts": ev.get("ts")}
         elif kind == "tool_call":
             if pending:
                 yield pending
@@ -302,6 +310,20 @@ def export_html(d: Path) -> str:
                        f'{html.escape(e["text"])}</pre></div>')
         elif k == "assistant":
             out.append(f'<div class="entry reply">{_md(e["text"])}</div>')
+        elif k == "agy_tool":
+            title = str(e.get("title") or "Tool")
+            paths = [rel(p) for p in (e.get("paths") or [])]
+            status = str(e.get("status") or "completed")
+            ok = status == "completed"
+            body = ""
+            if e.get("command"):
+                body += f'<pre class="out"><code>$ {html.escape(str(e["command"]))}</code></pre>'
+            if e.get("diff"):
+                body += _diff(str(e["diff"]))
+            label = " · ".join([title, *paths]) if paths else title
+            out.append('<div class="entry">' + _tool("" if ok else "bad",
+                                                     str(e.get("tool_kind") or "Tool").title(), label,
+                                                     "" if ok else status, body) + "</div>")
         elif k == "bash":
             r = e.get("result") or {}
             command = str(e["args"].get("command") or e["args"].get("_truncated") or "")    # _truncated: unreadable

@@ -381,7 +381,8 @@ class Workbench:
                     live = (c.agent.meta if c else None) or meta
                     row.update({"since": (c and (c.asked_at or c.elsewhere_since)) or s.get("asked") or s["updated"],
                                 "doing": c.doing if c and c.busy else None,
-                                "steps": live.get("model_calls", 0), "commands": live.get("bash_calls", 0)})
+                                "steps": live.get("model_calls", 0),
+                                "commands": live.get("bash_calls", 0) or live.get("tool_calls", 0)})
                 rows.append(row)
             return {"items": rows,
               "note": "Local session estimates, not a provider bill or remaining subscription quota."}

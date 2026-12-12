@@ -28,6 +28,7 @@ from freehand import __version__
 from freehand.runtime import auth
 
 CODEX_TIMEOUT_S = 15
+AGY_TIMEOUT_S = 15
 INSTALL_TIMEOUT_S = 300
 CACHE_S = 60                    # the page may be opened often; the service is asked at most this often
 CODEX_INSTALL = "npm install -g @openai/codex"
@@ -157,7 +158,82 @@ def chatgpt() -> dict[str, Any]:
     return {**base, "state": "ok", "plan": str(snapshot.get("planType") or ""), "windows": windows}
 
 
-READERS: dict[str, Callable[[], dict[str, Any]]] = {"chatgpt": chatgpt}
+def find_agy() -> str | None:
+    """The Antigravity CLI: on PATH, or common user/system bin locations."""
+    found = shutil.which("agy")
+    if found:
+        return found
+    for place in (Path.home() / ".local" / "bin", Path("/usr/local/bin"), Path("/opt/homebrew/bin")):
+        if os.access(place / "agy", os.X_OK):
+            return str(place / "agy")
+    return None
+
+
+def _neon_homes(settings: dict[str, Any]) -> list[str]:
+    from freehand.runtime import subscriptions
+    candidates = [settings]
+    profiles = settings.get("connections")
+    if isinstance(profiles, dict):
+        active = settings.get("active_connection")
+        if active in profiles and isinstance(profiles[active], dict):
+            candidates.insert(0, profiles[active].get("config") or {})
+        for prof in profiles.values():
+            if isinstance(prof, dict) and isinstance(prof.get("config"), dict):
+                candidates.append(prof["config"])
+    for cfg in candidates:
+        if isinstance(cfg, dict) and subscriptions.route(cfg) == "neon":
+            homes = cfg.get("agy_homes")
+            if isinstance(homes, list) and homes and all(isinstance(h, str) and h for h in homes):
+                return homes
+            return [""]
+    return [""]
+
+
+def antigravity() -> dict[str, Any]:
+    """The Antigravity Gemini plan's limits as reported by `agy usage --json` across configured profiles."""
+    from freehand import session
+    from freehand.runtime import subscriptions
+
+    base = {"source": "Antigravity CLI", "service": "Antigravity", "login": "freehand agy-profiles --setup"}
+    agy = find_agy()
+    if not agy:
+        return {**base, "state": "missing"}
+    settings = session.load_settings()
+    homes = _neon_homes(settings)
+    names = settings.get("agy_profile_names") if isinstance(settings.get("agy_profile_names"), dict) else {}
+    checked: list[dict[str, Any]] = []
+    last_error = ""
+    for i, home in enumerate(homes, 1):
+        label = str(names.get(home) or f"Profile {i}").strip()[:48]
+        try:
+            done = subprocess.run([agy, "usage", "--json"], env=subscriptions.profile_env(home),
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  timeout=AGY_TIMEOUT_S)
+            if done.returncode != 0:
+                last_error = "Not signed in to Antigravity."
+                continue
+            details = subscriptions.gemini_quota_details(json.loads(done.stdout.decode("utf-8", errors="replace")))
+        except (OSError, ValueError, subprocess.TimeoutExpired, subscriptions.AntigravityError) as exc:
+            last_error = str(exc)[:200]
+            continue
+        checked.append({"index": i, "name": label, "home": home, **details})
+    if not checked:
+        signed_out = "signed" in last_error.lower() or "login" in last_error.lower()
+        return {**base, "state": "signed_out" if signed_out else "error", "detail": last_error}
+    # Prefer the first profile with remaining quota (same order Freehand routes), else earliest reset.
+    chosen = next((p for p in checked if not p["empty"]), None)
+    if chosen is None:
+        chosen = min(checked, key=lambda p: p["reset"] or float("inf"))
+    windows = [{"id": w["id"], "minutes": w["minutes"], "used_percent": w["used_percent"],
+                "resets_at": w["resets_at"]} for w in chosen["windows"]]
+    plan = chosen["name"] if len(checked) == 1 else f"{chosen['name']} ({chosen['index']}/{len(homes)})"
+    profiles = [{"name": p["name"], "empty": p["empty"], "reset": p["reset"],
+                 "windows": [{"id": w["id"], "minutes": w["minutes"], "used_percent": w["used_percent"],
+                              "resets_at": w["resets_at"]} for w in p["windows"]]} for p in checked]
+    return {**base, "state": "ok", "plan": plan, "windows": windows, "profiles": profiles}
+
+
+READERS: dict[str, Callable[[], dict[str, Any]]] = {"chatgpt": chatgpt, "antigravity": antigravity}
 
 
 INSTALLERS: dict[str, Callable[[], dict[str, Any]]] = {"chatgpt": install_codex}

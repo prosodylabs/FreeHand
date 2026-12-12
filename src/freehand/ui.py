@@ -244,20 +244,38 @@ def profile_name(agent: Agent, home: str) -> str:
     return " ".join(clean(label).split())[:48] if isinstance(label, str) else ""
 
 
+def _quota_summary(windows: list[dict[str, Any]] | None) -> str:
+    if not windows:
+        return ""
+    parts = []
+    for w in windows:
+        used = w.get("used_percent")
+        if not isinstance(used, (int, float)):
+            continue
+        left = round(max(0.0, min(100.0, 100.0 - float(used))))
+        tag = "5h" if w.get("id") == "5h" else "wk" if w.get("id") == "weekly" else str(w.get("id") or "")
+        parts.append(f"{tag} {left}%" if tag else f"{left}%")
+    return ", ".join(parts)
+
+
 def profile_rows(agent: Agent) -> list[str]:
     if subscriptions.route(agent.cfg) != "neon":
         return []
     rows = []
+    all_windows = getattr(agent, "agy_windows", {}) or {}
     for i, home in enumerate(agent.cfg.get("agy_homes") or [""], 1):
         name = profile_name(agent, home) or f"Profile {i}"
         state, reset = agent.agy_balances.get(home, ("not checked", None))
+        pct = _quota_summary(all_windows.get(home))
         if home == agent.agy_home:
-            state = "active"
+            state = f"active ({pct})" if pct else "active"
         elif reset:
             when = time.strftime("%d %b %H:%M %Z", time.localtime(reset))
             state = f"exhausted until {when}" if reset > time.time() else "due for recheck"
+        elif state == "available" and pct:
+            state = f"available ({pct})"
         elif state == "not checked" and home == agent.meta.get("antigravity", {}).get("home"):
-            state = "last used"
+            state = f"last used ({pct})" if pct else "last used"
         rows.append(f"{i}  {name} · {state}")
     return rows
 
@@ -305,7 +323,7 @@ def key_text(env: str) -> str:
         env and providers.api_key(env) else ""
 
 
-PLAN_SERVICES = ("ChatGPT plan", "GitHub Copilot")      # subscriptions: paid by the month, not by the token
+PLAN_SERVICES = ("ChatGPT plan", "GitHub Copilot", "Antigravity")      # subscriptions: paid by the month, not by the token
 
 
 def service_text(cfg: dict[str, Any], kind: str = "") -> str:
@@ -571,6 +589,48 @@ class Commands:
         self.printed = False
 
 
+AGY_KINDS = {
+    "read": ("Reading", "Read", "file", "files"),
+    "search": ("Searching", "Searched", "time", "times"),
+    "edit": ("Editing", "Edited", "file", "files"),
+    "delete": ("Deleting", "Deleted", "file", "files"),
+    "move": ("Moving", "Moved", "file", "files"),
+    "execute": ("Running", "Ran", "command", "commands"),
+    "fetch": ("Fetching", "Fetched", "source", "sources"),
+    "other": ("Using", "Used", "tool", "tools"),
+}
+
+
+def agy_summary_text(calls: list[dict[str, Any]], active: bool) -> Text:
+    """Fold consecutive ACP tool calls into one native summary line, e.g. 'Read 4 files, ran 2 commands'."""
+    counts: dict[str, int] = {}
+    for call in calls:
+        k = call.get("kind") if call.get("kind") in AGY_KINDS else "other"
+        counts[k] = counts.get(k, 0) + 1
+    t = Text()
+    for i, kind in enumerate(k for k in AGY_KINDS if k in counts):
+        doing, did, one, many = AGY_KINDS[kind]
+        verb = doing if active else did
+        n = counts[kind]
+        t.append((verb if i == 0 else ", " + verb[0].lower() + verb[1:]) + " ")
+        t.append(str(n), style="bold")
+        t.append(" " + (one if n == 1 else many))
+    if active:
+        t.append("…")
+    return t
+
+
+class AgyTools:
+    """Consecutive Antigravity ACP tool calls between replies, folded into one live summary line (ctrl+o expands)."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.by_id: dict[str, dict[str, Any]] = {}
+        self.done = False
+        self.block: Deferred | None = None
+        self.printed = False
+
+
 def tail_lines(body: str, limit: int, hint: str = "") -> list[str]:
     """The last *limit* lines of a command's output, where a failure says why; what is left out is counted first."""
     lines = body.rstrip("\n").splitlines()
@@ -725,13 +785,15 @@ class Renderer:
         self.title: str | None = None        # the reasoning step under way, shown in the activity line until it ends
         self.last_output: tuple[Any, str] | None = None
         self.group: Commands | None = None      # the shell commands under way (live)
+        self.agy_group: AgyTools | None = None  # Antigravity ACP tool calls under way (live, folded like Commands)
         self.live_blocks = False             # the console can draw a printed block again (the full screen)
         self.expanded = False                # ctrl+o on the full screen: every command with its whole output
         self.stream_chars = 0                # streamed this turn, for the status line's token count
         self.retrying: str | None = None     # why the model call is being tried again, for the activity line
         self.retry_until = 0.0               # when it is tried again, for the line's countdown
         self.heard = False                   # a byte of this model call has come back
-        self.agy_tasks: dict[str, str] = {}
+        self.agy_tasks: dict[str, dict[str, Any]] = {}
+        self.agy_plan: list[dict[str, str]] = []
         self.server = "the server"           # who is waited for, by its host name
         self.tool_file: str | None = None    # where the running command's output is being written
         self._tail: tuple[Any, list[str]] = (None, [])
@@ -750,7 +812,7 @@ class Renderer:
         else writing, running a command, or thinking. A call tried again counts down to its next attempt and says
         why; a call nothing has come back for yet says it waits for the server (no model thinks without a byte)."""
         if self.agy_tasks:
-            return next(reversed(self.agy_tasks.values()))
+            return next(reversed(self.agy_tasks.values()))["label"]
         if self.tool and self.tool[0] == "bash":
             return "Running"
         if self.retrying:
@@ -758,7 +820,8 @@ class Renderer:
             return f"Retrying in {left}s · {self.retrying}" if left > 0 else f"Retrying now · {self.retrying}"
         if self.phase == "thinking" and not self.heard and time.time() - self.phase_t0 > WAIT_NOTE_S:
             return f"Waiting for {self.server} to answer"
-        return self.title or {"writing": "Writing"}.get(self.phase or "", "Thinking")
+        plan_step = next((e["content"] for e in self.agy_plan if e.get("status") == "in_progress"), None)
+        return self.title or plan_step or {"writing": "Writing"}.get(self.phase or "", "Thinking")
 
     def live_tail(self, limit: int) -> list[str]:
         """The last lines the running command has written so far (read from its output file, at most every 0.2s)."""
@@ -804,7 +867,9 @@ class Renderer:
     def gap(self, kind: str, aside: bool = False) -> None:
         # Something said aside (a command typed mid-turn, a notice) leaves a running command's line to finish where it
         # is: ended here it stayed "Running …" for good and the command's output was printed again below.
-        if not (aside and self.group and any(c["result"] is None for c in self.group.calls)):
+        active_bash = self.group and any(c["result"] is None for c in self.group.calls)
+        active_agy = self.agy_group and any(c["status"] in ("pending", "in_progress") for c in self.agy_group.calls)
+        if not (aside and (active_bash or active_agy)):
             self.end_group()
         if kind != "reply":
             self.in_reply = False
@@ -951,6 +1016,7 @@ class Renderer:
     def __call__(self, kind: str, data: dict[str, Any]) -> None:
         if kind == "model_call":
             self.agy_tasks.clear()
+            self.agy_plan = []
             self.settle()
             self.in_reply = False
             self.retrying, self.heard = None, False
@@ -988,24 +1054,75 @@ class Renderer:
                         self.spinner.start("thinking")
         elif kind == "agy_tool":
             self.heard = True
+            self.settle()
             self.close_line()
             label = clean(data["title"])
-            if data["paths"]:
-                label += " · " + ", ".join(self.rel(clean(path)) for path in data["paths"])
-            if data["status"] in ("pending", "in_progress"):
-                self.agy_tasks[data["id"]] = label
-                if not self.live and data["first"]:
-                    self.notice(label)
+            paths = [clean(path) for path in (data.get("paths") or [])]
+            if paths:
+                label += " · " + ", ".join(self.rel(path) for path in paths)
+            status = data.get("status", "in_progress")
+            active = status in ("pending", "in_progress")
+            tid = str(data.get("id") or "")
+            tool_kind = str(data.get("tool_kind") or data.get("kind") or "other")
+            command = clean(data.get("command") or "")
+            diff = clean(data.get("diff") or "")
+            output = clean(data.get("output") or "")
+            if self.live:
+                g = self.agy_group
+                if g is None:
+                    self.gap("tool")
+                    g = self.agy_group = AgyTools()
+                    g.block = Deferred(lambda: self.agy_group_text(g))
+                    if self.live_blocks:
+                        self.c.print(g.block, no_wrap=True, crop=False)
+                        g.printed = True
+                entry = g.by_id.get(tid)
+                if entry is None:
+                    entry = {"id": tid, "title": clean(data["title"]), "label": label, "kind": tool_kind,
+                             "status": status, "paths": paths, "command": command, "diff": diff, "output": output,
+                             "started": time.time(), "duration": None}
+                    g.by_id[tid] = entry
+                    g.calls.append(entry)
+                else:
+                    entry.update(title=clean(data["title"]), label=label, kind=tool_kind, status=status,
+                                 paths=paths or entry["paths"], command=command or entry["command"],
+                                 diff=diff or entry["diff"], output=output or entry["output"])
+                if not active and entry["duration"] is None:
+                    entry["duration"] = max(0.0, time.time() - entry["started"])
+                g.block.changed()
+                if active:
+                    self.agy_tasks[tid] = {"label": label, "command": command, "output": output,
+                                           "started": entry["started"]}
+                else:
+                    self.agy_tasks.pop(tid, None)
+                    detail_body = "\n".join(p for p in (f"$ {command}" if command else "", diff, output) if p)
+                    if detail_body:
+                        head_meta = Text(tui.duration(entry["duration"]) if entry["duration"] is not None else "",
+                                         style="dim" if status == "completed" else "err")
+                        self.last_output = (Deferred(lambda l=label, m=head_meta: self.header(
+                            "agy", {}, m, parts=[("dim", "· "), ("", l)])), detail_body)
             else:
-                self.agy_tasks.pop(data["id"], None)
-                ok = data["status"] == "completed"
-                self.notice(("✓ " if ok else data["status"] + " · ") + label, "dim" if ok else "err")
-                if data["output"]:
-                    self.output_lines(clean(data["output"]), keep=4)
-            self.phase = "thinking"
+                if active:
+                    self.agy_tasks[tid] = {"label": label, "command": command, "output": output,
+                                           "started": time.time()}
+                    if data.get("first"):
+                        self.notice(label)
+                else:
+                    self.agy_tasks.pop(tid, None)
+                    ok = status == "completed"
+                    self.notice(("✓ " if ok else status + " · ") + label, "dim" if ok else "err")
+                    if not ok and output:
+                        self.output_lines(output, keep=4)
+            self.phase = "tool" if self.agy_tasks else "thinking"
             self.spinner.start("working" if self.agy_tasks else "thinking")
+        elif kind == "agy_plan":
+            self.heard = True
+            self.agy_plan = list(data.get("entries") or [])
         elif kind == "agy_permission":
             self.notice(data["message"], "warn")
+        elif kind == "agy_permission_resolved":
+            if data.get("cancelled"):
+                self.notice(f"Permission cancelled · {data.get('title', 'tool')}", "warn")
         elif kind == "route":
             self.server = data["service"]
         elif kind == "tool_start":
@@ -1108,6 +1225,12 @@ class Renderer:
     def interrupted(self) -> None:
         if self.group and self.group.calls and self.group.calls[-1]["result"] is None:
             self.group.calls[-1]["result"] = STOPPED      # its run reads "Ran …", not "Running …", from here on
+        if self.agy_group:
+            for call in self.agy_group.calls:
+                if call["status"] in ("pending", "in_progress"):
+                    call["status"] = "cancelled"
+        self.agy_tasks.clear()
+        self.agy_plan = []
         self.settle(finished=False)
         t = Text("Interrupted", style="err")
         t.append(" · tell the model what to do instead", style="dim")
@@ -1195,14 +1318,94 @@ class Renderer:
 
     def end_group(self) -> None:
         """The run of commands is over: it becomes its summary line (printed now where it could not be drawn live)."""
-        g, self.group = self.group, None
-        if g is None or g.block is None:
-            return
-        g.done = True
-        if g.printed:
-            g.block.changed()
-        else:
-            self.c.print(g.block, no_wrap=True, crop=False)
+        for attr in ("group", "agy_group"):
+            g = getattr(self, attr)
+            setattr(self, attr, None)
+            if g is None or g.block is None:
+                continue
+            g.done = True
+            if g.printed:
+                g.block.changed()
+            else:
+                self.c.print(g.block, no_wrap=True, crop=False)
+
+    def agy_group_text(self, g: AgyTools) -> Text:
+        """Folded summary line for ACP tools, with failed tools shown inline and ctrl+o toggling full detail."""
+        if self.expanded:
+            return self.agy_group_detail(g)
+        running = any(c["status"] in ("pending", "in_progress") for c in g.calls)
+        line = agy_summary_text(g.calls, active=running)
+        failed = [c for c in g.calls if c["status"] == "failed"]
+        stopped = any(c["status"] == "cancelled" for c in g.calls)
+        if not running:
+            line.stylize("dim")
+        if failed:
+            line.append(f" · {len(failed)} failed", style="err")
+        if stopped:
+            line.append(" · stopped", style="dim")
+        t = gutter(self.c, Text(BRANCH, style="rule"), line, Text(PIPE + "  ", style="rule"))
+        for c in failed[:FAILED_SHOWN]:
+            t.append("\n")
+            t.append_text(self.agy_failure(c))
+        if len(failed) > FAILED_SHOWN:
+            more = f"… and {len(failed) - FAILED_SHOWN} more failed"
+            more += " (ctrl+o for every tool)" if self.live else ""
+            lead = Text(PIPE + "    ", style="rule")
+            t.append("\n")
+            t.append_text(gutter(self.c, lead, Text(more, style="dim"), lead))
+        return t
+
+    def agy_failure(self, c: dict[str, Any]) -> Text:
+        meta = Text("failed", style="err")
+        t = self.header("agy", {}, meta, parts=[("err", "✗ "), ("", c["label"])], lead=PIPE + "    ")
+        body = c.get("output") or c.get("command") or ""
+        if body:
+            hint = "" if not self.live else " (ctrl+o for all of it)" if self.c.width >= 56 else " (ctrl+o)"
+            for line in tail_lines(body, FAILED_LINES, hint):
+                t.append("\n")
+                t.append(PIPE + "      ", style="rule")
+                t.append(self.fit(clean(line), 9), style="dim")
+        return t
+
+    def agy_group_detail(self, g: AgyTools) -> Text:
+        """ctrl+o: every Antigravity ACP tool call with its paths, command, diff, status and output."""
+        t = Text()
+        for i, c in enumerate(g.calls):
+            if i:
+                t.append("\n")
+                t.append(PIPE, style="rule")
+                t.append("\n")
+            status = c.get("status", "completed")
+            if status in ("pending", "in_progress"):
+                meta = Text("running", style="accent")
+            elif status == "completed":
+                dur = c.get("duration")
+                meta = Text(tui.duration(dur) if dur is not None else "done", style="dim")
+            else:
+                meta = Text(status, style="err")
+            mark = ("ok", "✓ ") if status == "completed" else ("accent", "● ") if status in ("pending", "in_progress") else ("err", "✗ ")
+            t.append_text(self.header("agy", {}, meta, parts=[mark, ("", c["label"])]))
+            if c.get("command"):
+                for line in str(c["command"]).strip().splitlines()[:20]:
+                    t.append("\n")
+                    t.append(PIPE + "  ", style="rule")
+                    t.append("$ " + self.fit(clean(line), 7), style="shell")
+            if c.get("diff"):
+                for line in str(c["diff"]).rstrip("\n").splitlines()[:80]:
+                    t.append("\n")
+                    t.append(INDENT, style="rule")
+                    st = "ok" if line.startswith("+") and not line.startswith("+++") else (
+                        "err" if line.startswith("-") and not line.startswith("---") else "dim")
+                    t.append(self.fit(clean(line), len(INDENT) + 1), style=st)
+            if c.get("output"):
+                lines = str(c["output"]).rstrip("\n").splitlines()
+                if len(lines) > 200:
+                    lines = lines[:200] + [f"… +{len(lines) - 200} lines"]
+                for line in lines:
+                    t.append("\n")
+                    t.append(INDENT, style="rule")
+                    t.append(self.fit(clean(line), len(INDENT) + 1), style="dim")
+        return t
 
     def group_text(self, g: Commands) -> Text:
         """Summary line: "Ran 2 shell commands" once done, "Running …" while one runs (the activity line names
@@ -1370,6 +1573,32 @@ class Renderer:
                     else f"[exit {r.get('exit_code')}, {float(r.get('duration_s') or 0):.1f}s]")
             self.tool_start("bash", entry["args"])
             self.tool_end("bash", entry["args"], export.bash_output(entry).rstrip("\n") + "\n" + tail)
+        elif k == "agy_tool":
+            title = clean(entry.get("title") or "Tool")
+            paths = [clean(p) for p in (entry.get("paths") or [])]
+            label = title + (" · " + ", ".join(self.rel(p) for p in paths) if paths else "")
+            status = str(entry.get("status") or "completed")
+            item = {"id": str(len(self.agy_group.calls) if self.agy_group else 0), "title": title, "label": label,
+                    "kind": str(entry.get("tool_kind") or "other"), "status": status, "paths": paths,
+                    "command": clean(entry.get("command") or ""), "diff": clean(entry.get("diff") or ""),
+                    "output": "", "started": 0.0, "duration": None}
+            if self.live:
+                g = self.agy_group
+                if g is None:
+                    self.gap("tool")
+                    g = self.agy_group = AgyTools()
+                    g.block = Deferred(lambda g=g: self.agy_group_text(g))
+                    if self.live_blocks:
+                        self.c.print(g.block, no_wrap=True, crop=False)
+                        g.printed = True
+                g.calls.append(item)
+                g.block.changed()
+            else:
+                ok = status == "completed"
+                self.gap("tool")
+                self.c.print(Deferred(lambda l=label, ok=ok, st=status: self.header(
+                    "agy", {}, None if ok else Text(st, style="err"),
+                    parts=[("dim" if ok else "err", "✓ " if ok else "✗ "), ("", l)])))
         elif k in ("bash", "apply_patch", "view_image"):
             r = entry.get("result") or {}
             ok = (r.get("exit_code") == 0 and not r.get("killed")) if k == "bash" else r.get("ok", True) is not False
@@ -1437,6 +1666,8 @@ class Interactive:
         self.queue_lock = threading.RLock()
         self._wake_pending: deque[tuple[str, str]] = deque()
         self._wake_server: wake.WakeServer | None = None
+        self._perm_lock = threading.RLock()
+        self._pending_permission: dict[str, Any] | None = None
         self.sent_as: dict[str, str] = {}       # a queued message as typed -> as the model gets it (@ expanded)
         self.images: dict[int, tuple[str, bytes]] = {}
         self.image_paths: dict[int, str] = {}          # an image pasted as a file: its path, for the history
@@ -1466,6 +1697,7 @@ class Interactive:
         self.agent.log_to_stderr = False
         self.agent.login_hint = "/login"           # a failed sign-in is fixed from here, without leaving
         self.agent.observer = self.observe
+        self.agent.permission_handler = self._request_permission
         self.agent.steerable = True                # someone types here: a message can steer a running response
         hooks.attach(self.agent, session_dir, self.cwd)
         self.resumed = bool(self.agent.start())
@@ -1588,9 +1820,25 @@ class Interactive:
             for line in [] if r.expanded and self.logc is not None else r.live_tail(TAIL_LINES):
                 out += [("class:rule", "\n" + PIPE + "    "),
                         ("class:dim", tui.fit(plain_line(line), max(width - 8, 12)))]
+        elif r.agy_tasks:
+            active_task = next(reversed(r.agy_tasks.values()))
+            clock = " · " + tui.duration(now - active_task.get("started", now))
+            cmd_line = (str(active_task.get("command") or "").strip().splitlines() or [""])[0]
+            if cmd_line:
+                out += [("class:rule", "\n" + PIPE + "  "), ("class:shell", "$ "),
+                        ("", tui.fit(cmd_line, max(width - 8 - len(clock), 12))), ("class:dim", clock)]
+            else:
+                out += [("class:rule", "\n" + PIPE + "  "),
+                        ("class:dim", tui.fit(active_task["label"], max(width - 6 - len(clock), 12)) + clock)]
+            live_out = str(active_task.get("output") or "").rstrip("\n").splitlines()
+            if live_out and not (r.expanded and self.logc is not None):
+                for line in live_out[-TAIL_LINES:]:
+                    out += [("class:rule", "\n" + PIPE + "    "),
+                            ("class:dim", tui.fit(plain_line(line), max(width - 8, 12)))]
+        neon_route = subscriptions.route(self.agent.cfg) == "neon"
         for n, text in enumerate(self.queued):
             first = text.splitlines()[0] if text else ""
-            note = " · at the next step"
+            note = " · after this turn" if neon_route else " · at the next step"
             if n == len(self.queued) - 1 and tui.get_cwidth(first) + len(note) + 26 <= width:   # only where it fits
                 note += " · ↑ takes it back"
             out += [("class:rule", "\n" + PIPE + "  "), ("class:accent", "↳ "),
@@ -1611,6 +1859,11 @@ class Interactive:
         return head, self.context_level(), tail
 
     def interrupt(self) -> None:
+        with self._perm_lock:
+            pending = self._pending_permission
+            if pending is not None:
+                pending["result"] = {"cancelled": True}
+                pending["event"].set()
         if self.busy:
             self.stopping = True
             self.refresh()
@@ -1853,6 +2106,12 @@ class Interactive:
                     self.prompt.commands = self.menu_commands()
                 except Exception:  # noqa: BLE001  (a command file that cannot be read: the built-ins stay)
                     self.prompt.commands = COMMANDS
+                with self._perm_lock:
+                    has_perm = self._pending_permission is not None
+                if has_perm:
+                    self.prefill = prefill
+                    self._resolve_permission()
+                    continue
                 with self.queue_lock:
                     pending_wake = self._wake_pending.popleft() if self._wake_pending else None
                 if pending_wake is not None:
@@ -1881,6 +2140,10 @@ class Interactive:
                         ev = self._wake_pending.popleft() if self._wake_pending else None
                     if ev is not None:
                         self._dispatch_wake(*ev)
+                    continue
+                if text == tui.PERMISSION:
+                    self.prefill = self.prompt.left
+                    self._resolve_permission()
                     continue
                 if not text.strip():
                     continue
@@ -1916,6 +2179,50 @@ class Interactive:
             images.append((path.name, data))
             labels.append(f"{short_path(path)} · {size_text(len(data))}")
         return text, images, labels, problems
+
+    def _request_permission(self, req: dict[str, Any]) -> dict[str, Any]:
+        """Ask the person to approve or deny an Antigravity ACP tool permission request on the main TUI thread."""
+        if self.prompt is None:
+            return {"cancelled": True}
+        ev = threading.Event()
+        slot: dict[str, Any] = {"req": req, "event": ev, "result": {"cancelled": True}}
+        with self._perm_lock:
+            self._pending_permission = slot
+        self.prompt.interrupt_for_permission()
+        try:
+            while not ev.wait(0.1):
+                if self.agent._cancel.is_set():
+                    return {"cancelled": True}
+            return slot["result"]
+        finally:
+            with self._perm_lock:
+                if self._pending_permission is slot:
+                    self._pending_permission = None
+
+    def _resolve_permission(self) -> None:
+        with self._perm_lock:
+            slot = self._pending_permission
+        if slot is None:
+            return
+        req = slot["req"]
+        options = req.get("options") or []
+        subtitle_parts = []
+        if req.get("command"):
+            subtitle_parts.append("$ " + clean(req["command"]).splitlines()[0][:100])
+        elif req.get("paths"):
+            subtitle_parts.append(", ".join(self.renderer.rel(clean(p)) for p in req["paths"][:3]))
+        subtitle_parts.append("Esc cancels the tool action")
+        rows = [(opt["name"], opt.get("kind") or "") for opt in options]
+        try:
+            pick = self.select(f"Antigravity permission · {clean(req.get('title') or 'Tool')}", rows,
+                               subtitle=" · ".join(subtitle_parts), filterable=False)
+        except KeyboardInterrupt:
+            pick = None
+        if pick is not None and 0 <= pick < len(options):
+            slot["result"] = {"option_id": options[pick]["id"]}
+        else:
+            slot["result"] = {"cancelled": True}
+        slot["event"].set()
 
     def _on_wake(self, payload: dict[str, Any]) -> str:
         source = str(payload.get("source") or "external")
@@ -2176,7 +2483,9 @@ class Interactive:
             export.store_image(self.dir, data)
             parts.append(image_part(data))
         if self.fresh:
-            text = session.context_block(self.cwd, project=self.trusted()) + text
+            neon_acp = (subscriptions.route(self.agent.cfg) == "neon"
+                        and self.agent.cfg.get("agy_transport", "acp") == "acp")
+            text = session.context_block(self.cwd, project=self.trusted(), compact=neon_acp) + text
             self.fresh = False
         t0 = time.time()
 
@@ -2536,6 +2845,10 @@ class Interactive:
         from freehand.runtime import copilot
         if copilot.ready():
             found.append("GitHub Copilot (official runtime)")
+        if subscriptions.route(self.agent.cfg) == "neon":
+            homes = self.agent.cfg.get("agy_homes") or [""]
+            in_use = " (in use)" if not self.agent._openrouter else ""
+            found.append(f"Antigravity CLI ({len(homes)} profile{'s' * (len(homes) != 1)}){in_use}")
         saved = store.api_keys()
         for name in sorted({v[2] for v in cli.KEY_SERVICES.values()} | set(saved)):
             used = " (in use)" if name == env and not chatgpt else ""
@@ -2554,8 +2867,11 @@ class Interactive:
         window = cfg.get("context_window")
         used = m["last_context_tokens"]
         cached = f" ({100 * m['cached_tokens'] / m['input_tokens']:.0f}% cached)" if m["input_tokens"] else ""
+        transport = (f"Antigravity {str(cfg.get('agy_transport', 'acp')).upper()}"
+                     if subscriptions.route(cfg) == "neon" and not self.agent._openrouter
+                     else str(cfg.get("provider") or "openai-responses"))
         grid.add_row("Model", Text(f"{route_label(self.agent, self.model_menu)} · {cfg.get('reasoning_effort')} · "
-                                   f"{cfg.get('provider') or 'openai-responses'}"))
+                                   f"{transport}"))
         grid.add_row("Account", Text(plan_text(self.agent)))
         if rows := profile_rows(self.agent):
             grid.add_row("Gemini profiles", Text("\n".join(rows)))
@@ -2728,6 +3044,12 @@ class Interactive:
         elif cmd == "/fork":
             self.fork()
         elif cmd == "/status":
+            if arg == "refresh" and subscriptions.route(self.agent.cfg) == "neon":
+                for home in self.agent.cfg.get("agy_homes") or [""]:
+                    key = self.agent._profile_keys.get(home) or subscriptions.login_status(home)[1]
+                    subscriptions.cooldowns.clear(key)
+                    self.agent.agy_balances.pop(home, None)
+                self.say("Cleared cached Antigravity cooldowns; profiles will be rechecked on the next turn.", "dim")
             self.status()
         elif cmd == "/context":
             editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
@@ -2778,6 +3100,8 @@ class Interactive:
                      f"out {m['output_tokens']:,}{cost}")
             if m.get("auth") == "chatgpt":           # the plan's limits are ChatGPT's to show
                 self.say(f"Your ChatGPT plan's usage: {auth.USAGE_URL}", "dim")
+            elif rows := profile_rows(self.agent):
+                self.say("Antigravity profiles:\n" + "\n".join(rows), "dim")
         elif cmd == "/login":
             self.login()
         elif cmd == "/logout":
@@ -3531,7 +3855,7 @@ class JsonEvents:
         elif kind == "transcript_edit":
             self.emit({"type": "context_edit", **{k: v for k, v in data.items()}})
         elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed",
-                      "agy_tool", "agy_permission", "route"):
+                      "agy_tool", "agy_plan", "agy_permission", "agy_permission_resolved", "route"):
             self.emit({"type": kind, **data})
 
     def close_line(self) -> None:

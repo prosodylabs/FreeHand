@@ -52,6 +52,12 @@ def doing(event: dict[str, Any], was: dict[str, Any] | None) -> dict[str, Any] |
     if kind == "agy_tool":
         active = event["status"] in ("pending", "in_progress")
         return {"kind": "tool" if active else "thinking", "text": event["title"], "label": event["title"]}
+    if kind == "agy_plan":
+        step = next((e["content"] for e in (event.get("entries") or []) if e.get("status") == "in_progress"), "")
+        return {"kind": "thinking", "text": step, "label": step} if step else was
+    if kind == "agy_permission_request":
+        title = str(event.get("title") or "tool")
+        return {"kind": "permission", "text": f"Approval needed: {title}", "label": f"Approval needed: {title}"}
     if kind == "tool_start":
         args = event.get("args") if isinstance(event.get("args"), dict) else {}
         description = args.get("description")
@@ -136,6 +142,17 @@ def history(d: Path) -> list[dict[str, Any]]:
             out.append({"type": "turn_end", "status": e["status"], "summary": e["summary"], "at": e.get("ts")})
         elif k == "changes":
             out.append({"type": "changes", "files": e["files"], "commit": e.get("commit"), "to": e.get("to")})
+        elif k == "agy_tool":
+            status = str(e.get("status") or "completed")
+            ok = status == "completed"
+            paths = e.get("paths") or []
+            title = str(e.get("title") or "Tool")
+            label = " · ".join([title, *paths]) if paths else title
+            out.append({"type": "tool", "name": "agy",
+                        "args": {"description": label, "kind": e.get("tool_kind") or "other",
+                                 "command": e.get("command") or "", "diff": e.get("diff") or "",
+                                 "paths": paths},
+                        "done": True, "ok": ok, "status": status, "output": "", "at": e.get("ts")})
         elif k in ("bash", "apply_patch", "view_image"):
             r = e.get("result") or {}
             args = e["args"] if "_truncated" not in e["args"] else {"command": e["args"]["_truncated"]}
@@ -203,7 +220,9 @@ class Controller:
         self.agent = Agent(session_dir)
         self.agent.log_to_stderr = False
         self.agent.observer = self.observe
+        self.agent.permission_handler = self._request_permission
         self.agent.steerable = True                # someone types here: a message can steer a running response
+        self._pending_permission: dict[str, Any] | None = None
         hooks.attach(self.agent, session_dir, cwd)
         resumed = bool(self.agent.start())
         self.fresh = not resumed or not self.agent.items
@@ -265,7 +284,7 @@ class Controller:
             kind = event.get("type")
             if kind == "retry":
                 self.retry = dict(event)
-            elif kind in ("model_call", "text", "reasoning", "tool_start", "retry_end", "turn_end",
+            elif kind in ("model_call", "text", "reasoning", "tool_start", "agy_tool", "retry_end", "turn_end",
                           "transport_fallback"):
                 self.retry = None
             self.doing = doing(event, self.doing)
@@ -300,6 +319,7 @@ class Controller:
         info = session.info(self.dir)
         with self.lock:
             queued, waiting = list(self.queued), list(self.waiting)
+            pending_perm = dict(self._pending_permission["req"]) if self._pending_permission else None
         return {"id": self.dir.name, "title": info.get("title") or "", "cwd": str(self.cwd), "busy": self.busy,
                 "project": session.project_path(info), "stopping": self.stopping,
                 "retry": self.retry, "transport_notice": self.transport_notice,
@@ -308,6 +328,8 @@ class Controller:
                 "paid_turn": self.agent._openrouter,
                 "route_detail": ui.route_detail(self.agent) if subscriptions.route(cfg) else "",
                 "profiles": ui.profile_rows(self.agent),
+                "pending_permission": pending_perm,
+                "agy_plan": list(getattr(self.agent, "agy_plan", []) or []),
                 "elsewhere": bool(self.elsewhere and not self.busy),
                 "pinned": bool(info.get("pinned")), "archived": bool(info.get("archived")),
                 "model": cfg.get("model"), "reasoning_effort": cfg.get("reasoning_effort"),
@@ -450,8 +472,11 @@ class Controller:
                 self.emit({"type": "block_end"})
         elif kind == "route":
             self.emit({"type": kind, "state": self.state()})
-        elif kind in ("agy_tool", "agy_permission"):
-            if data.get("first"):
+        elif kind == "agy_plan":
+            self.agent.agy_plan = list(data.get("entries") or [])
+            self.emit({"type": kind, "entries": self.agent.agy_plan})
+        elif kind in ("agy_tool", "agy_permission", "agy_permission_resolved"):
+            if kind == "agy_tool" and data.get("first"):
                 self._turn_tools += 1
             self.emit({"type": kind, **data})
         elif kind == "tool_start":
@@ -704,7 +729,9 @@ class Controller:
             parts.append(image_part(data))
         if self.fresh:
             trusted = self.agent.cfg.get("project_instructions", True) is not False
-            text = session.context_block(self.cwd, project=trusted, mcp_names=self.mcp_names) + text
+            neon_acp = (subscriptions.route(self.agent.cfg) == "neon"
+                        and self.agent.cfg.get("agy_transport", "acp") == "acp")
+            text = session.context_block(self.cwd, project=trusted, mcp_names=self.mcp_names, compact=neon_acp) + text
             self.fresh = False
         elif self.mcp_refresh is not None:
             text = self.mcp_refresh + "\n\n" + text
@@ -797,8 +824,56 @@ class Controller:
         """messages.json, as the terminal interface keeps it: what a rewind and an undo go back to."""
         session._atomic_write_json(self.dir / "messages.json", records)
 
+    def _request_permission(self, req: dict[str, Any]) -> dict[str, Any]:
+        """Pause the ACP turn and ask the connected web/desktop interface to approve or deny the tool action."""
+        ev = threading.Event()
+        slot: dict[str, Any] = {"req": req, "event": ev, "result": {"cancelled": True}}
+        with self.lock:
+            self._pending_permission = slot
+        self.emit({"type": "agy_permission_request", **req})
+        try:
+            while not ev.wait(0.1):
+                if self.closed or self.agent._cancel.is_set():
+                    return {"cancelled": True}
+            return slot["result"]
+        finally:
+            with self.lock:
+                if self._pending_permission is slot:
+                    self._pending_permission = None
+
+    def answer_permission(self, req_id: str, *, option_id: str = "", cancel: bool = False) -> None:
+        with self.lock:
+            slot = self._pending_permission
+            if slot is None or (req_id and slot["req"]["id"] != req_id):
+                raise ControlError("That permission request is no longer waiting.")
+            if cancel or not option_id:
+                slot["result"] = {"cancelled": True}
+            else:
+                valid = {opt["id"] for opt in slot["req"].get("options") or []}
+                if option_id not in valid:
+                    raise ControlError("Invalid permission option.")
+                slot["result"] = {"option_id": option_id}
+            slot["event"].set()
+
+    def refresh_quotas(self) -> None:
+        from freehand import limits
+        with self.lock:
+            if subscriptions.route(self.agent.cfg) != "neon":
+                raise ControlError("Quota refresh applies to Antigravity Neon sessions.")
+            for home in self.agent.cfg.get("agy_homes") or [""]:
+                key = self.agent._profile_keys.get(home) or subscriptions.login_status(home)[1]
+                subscriptions.cooldowns.clear(key)
+                self.agent.agy_balances.pop(home, None)
+        with limits._lock:
+            limits._cache.pop("antigravity", None)
+        self.emit({"type": "route", "state": self.state()})
+
     def interrupt(self) -> None:
         with self.lock:
+            slot = self._pending_permission
+            if slot is not None:
+                slot["result"] = {"cancelled": True}
+                slot["event"].set()
             shell = None if self.shell_proc is None else list(self.shell_proc)
             if self.shell_cancel is not None:
                 self.shell_cancel.set()
@@ -1073,6 +1148,16 @@ class Controller:
         session._atomic_write_json(d / "messages.json", kept)
         (d / ".state").mkdir(exist_ok=True)
         meta = {**self.agent.meta, "status": "idle", "finish_summary": None}
+        if n + 1 == len(shown) and isinstance(meta.get("antigravity"), dict) and meta["antigravity"].get("id"):
+            prev = meta["antigravity"]
+            meta["antigravity"] = {
+                "home": prev.get("home"),
+                "fork_from": prev["id"],
+                "fork_prefix": prev.get("prefix"),
+                "fork_dir": str(self.dir),
+            }
+        else:
+            meta.pop("antigravity", None)
         session._atomic_write_json(d / ".state" / "meta.json", meta)
         copy = Agent(d)                                    # writes the transcript with its hash and last good copy
         copy.log_to_stderr = False

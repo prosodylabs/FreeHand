@@ -48,11 +48,11 @@ USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
                  "next_question", "send_reasoning", "context_window",
                  "max_output_tokens", "model_options", "service_tier", "subscription_route", "agy_homes",
-                 "agy_transport")
+                 "agy_transport", "agy_sandbox", "agy_mode")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
                      "max_output_tokens", "model_options", "service_tier", "subscription_route", "agy_homes",
-                     "agy_transport")
+                     "agy_transport", "agy_sandbox", "agy_mode")
 PROJECT_FILES = ("AGENTS.md", "CLAUDE.md")     # per directory, the first that exists
 # Context windows reported by GET /v1/models on the ChatGPT plan, 2026-10-11; the cache in models.json is preferred.
 # Built-in service presets for `freehand login <service>` (label, provider, api_key_env, api_base, default_model).
@@ -756,6 +756,14 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     _atomic_write_json(new / "messages.json", messages)
     (new / ".state").mkdir(exist_ok=True)
     meta = {**meta, "status": "idle", "finish_summary": None}
+    if isinstance(meta.get("antigravity"), dict) and meta["antigravity"].get("id"):
+        prev = meta["antigravity"]
+        meta["antigravity"] = {
+            "home": prev.get("home"),
+            "fork_from": prev["id"],
+            "fork_prefix": prev.get("prefix"),
+            "fork_dir": str(d),
+        }
     _atomic_write_json(new / ".state" / "meta.json", meta)
     copy = Agent(new)                               # writes the transcript with its hash and last good copy
     copy.log_to_stderr = False
@@ -830,7 +838,17 @@ def auto_title(d: Path) -> str | None:
     cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
     # A background title must not bypass a subscription check or start another paid turn.
     if subscriptions.route(cfg):
-        return None
+        settings = load_settings()
+        cid = settings.get("title_connection")
+        profile = (settings.get("connections") or {}).get(cid) if isinstance(cid, str) and cid else None
+        if not (isinstance(profile, dict) and isinstance(profile.get("config"), dict)):
+            return None
+        title_cfg = dict(profile["config"])
+        if subscriptions.route(title_cfg):
+            return None
+        if isinstance(settings.get("title_model"), str) and settings["title_model"].strip():
+            title_cfg["model"] = settings["title_model"].strip()
+        cfg = title_cfg
     with tempfile.TemporaryDirectory(prefix="freehand-title-") as td:
         h = Path(td) / "title"
         h.mkdir()
@@ -899,6 +917,17 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
             out += ["## You (shared)", "", f"{fence}text", str(ev.get("text", "")), fence, ""]
         elif kind == "assistant" and ev.get("text"):
             out += ["## Model", "", str(ev["text"]), ""]
+        elif kind == "agy_tool":
+            title = str(ev.get("title") or "Tool")
+            paths = [str(p) for p in (ev.get("paths") or []) if p]
+            label = " · ".join([title, *paths]) if paths else title
+            status = str(ev.get("status") or "completed")
+            mark = "✓" if status == "completed" else f"✗ ({status})"
+            out += [f"> {mark} {label}", ""]
+            if ev.get("command"):
+                out += [f"{fence}console", f"$ {ev['command']}", fence, ""]
+            if ev.get("diff"):
+                out += [f"{fence}diff", str(ev["diff"]).strip(), fence, ""]
         elif kind == "tool_call":
             args = export._args(str(ev.get("args") or ""), known)
             if ev.get("tool") == "bash":
@@ -1079,11 +1108,23 @@ def _model_invocation(value: str | None) -> bool:
 
 
 def context_block(cwd: Path, max_chars: int = 40000, project: bool = True,
-                  mcp_names: list[str] | None = None) -> str:
+                  mcp_names: list[str] | None = None, *, compact: bool = False) -> str:
     """Environment and instructions, sent once at the start of a session as part of the first message: the person's
     own AGENTS.md, the project's, where the skills are, and which MCP servers there are. *project* is False in a
     folder the person does not trust, whose AGENTS.md and skills are then left out.
+    *compact* skips user AGENTS.md, skills, and MCP bash notes when an external ACP driver (Antigravity) loads them
+    natively, avoiding duplicated prompt context.
     Nothing is added for what is not there, so a session without these files starts as it always did."""
+    if compact:
+        env_lines = [ln for ln in environment(cwd).splitlines() if not ln.startswith("shell:")]
+        parts = ["<environment>\n" + "\n".join(env_lines) + "\n</environment>"]
+        for f in (project_files(cwd) if project else []):
+            # Project-local AGENTS.md/CLAUDE.md are tiny and ensure parity if cwd differs from agy's workspace root.
+            text = f.read_text(encoding="utf-8", errors="replace")
+            if len(text) > max_chars:
+                text = text[:max_chars] + f"\n…[truncated; full file: {f}]"
+            parts.append(f'<project_instructions path="{f}">\n{text.strip()}\n</project_instructions>')
+        return "<context>\n" + "\n".join(parts) + "\n</context>\n\n"
     parts = [f"<environment>\n{environment(cwd)}\n</environment>"]
     mine = user_file()
     for f, tag in ([(mine, "user_instructions")] if mine else []) + [

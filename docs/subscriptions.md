@@ -67,21 +67,25 @@ Only configure accounts authorised to see that history and the workspace.
 }
 ```
 
-FreeHand starts `agy acp --sandbox` when a Neon task first needs it. This is
-separate from `freehand acp`, which lets an editor drive FreeHand. The terminal
-and browser show replies as they arrive, along with tool activity, file paths
-and output previews. FreeHand keeps raw tool events and private thinking out
-of the transcript. Cancelling stops the active ACP turn and closes its worker.
-FreeHand never grants a tool permission on your behalf. If a tool needs
-interactive approval, review the workspace in Antigravity before continuing.
+FreeHand starts `agy acp --sandbox --gemini-dir <profile>/.gemini` when a Neon task first needs it, keeping your real
+`HOME` and `FREEHAND_SESSION` intact for tools. This is separate from `freehand acp`, which lets an editor drive
+FreeHand. The terminal and browser show replies as they arrive, along with folded tool activity (`Ctrl+O` expands in
+the terminal), file diffs, plan steps, live thought titles, and Antigravity's header quota ring. FreeHand keeps raw
+tool outputs and private thinking out of `transcript.json`. Cancelling stops the active ACP turn and closes its worker.
+FreeHand never auto-grants tool permissions on your behalf; in interactive terminal and browser sessions it prompts you
+to approve, deny, or cancel each `session/request_permission` request directly inside FreeHand.
 
-A matching follow-up reuses the worker. After a restart FreeHand resumes the
-saved conversation if the account and history still match. A profile change
-starts a new worker. ACP requires Google AI credits to be off in the selected
-profile's `agy` settings. FreeHand checks this before it opens a worker.
-For a CLI without ACP support, set `"agy_transport": "print"` on the Neon
-connection. Print mode returns only the final reply. FreeHand never switches
-transports automatically after an error.
+A matching follow-up reuses the worker — including across `/effort` changes (via `session/set_model`), `!command`
+outputs, and `/undo` notes. Forking or branching at the tip uses `session/fork` when supported, and stale saved IDs
+fall back cleanly to a fresh session with visible history. After a restart FreeHand resumes the saved conversation if
+the account and history still match. Attached images travel natively over ACP (`promptCapabilities.image`), and global
+MCP servers configured in FreeHand are forwarded on `session/new`. Optional connection settings: `"agy_sandbox": false`
+(default `true`), `"agy_mode": "auto" | "accept-edits" | "plan" | "default"`, and top-level `"title_connection"` (e.g.
+a local gateway ID) for zero-cost automatic titles on subscription chats.
+
+ACP requires Google AI credits to be off in the selected profile's `agy` settings. FreeHand checks this before it opens
+a worker. For a CLI without ACP support, set `"agy_transport": "print"` on the Neon connection. Print mode accepts text
+only and returns only the final reply. FreeHand never switches transports automatically after an error.
 
 `/status` shows the last known balance state of each profile and any recorded
 reset times. Unchecked profiles are labelled as such. Give profiles optional

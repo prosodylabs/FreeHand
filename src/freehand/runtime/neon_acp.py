@@ -1,9 +1,12 @@
 """Antigravity as an ACP v1 server. One child per active Freehand agent, never a shared account pool."""
 from __future__ import annotations
 
+import collections
+import difflib
 import json
 import os
 import queue
+import re
 import signal
 import subprocess
 import threading
@@ -12,17 +15,31 @@ import weakref
 from pathlib import Path
 from typing import Any, NamedTuple
 
+VALID_TOOL_KINDS = frozenset({"read", "edit", "delete", "move", "search", "execute", "think", "fetch",
+                              "switch_mode", "other"})
+VALID_STATUSES = frozenset({"in_progress", "pending", "completed", "failed", "cancelled"})
+
 
 class WorkerKey(NamedTuple):
     home: str
     account: Path | None
-    model: str
     cwd: str
     settings_mtime: int | None
+    sandbox: bool
+    mcp_key: str
 
 
 class ProtocolError(Exception):
-    """Only local diagnostics, never the server's raw JSON or stderr."""
+    """Only local diagnostics, never the server's raw JSON or credentials."""
+
+    def __init__(self, message: str, *, code: int | None = None, detail: str = "") -> None:
+        super().__init__(message)
+        self.code = code
+        self.detail = detail
+
+
+class SessionUnavailable(ProtocolError):
+    """The server could not resume or fork the requested session ID."""
 
 
 def _read(proc: subprocess.Popen, inbox: queue.Queue) -> None:
@@ -41,6 +58,20 @@ def _read(proc: subprocess.Popen, inbox: queue.Queue) -> None:
         inbox.put(None)
 
 
+def _read_stderr(proc: subprocess.Popen, tail: collections.deque) -> None:
+    try:
+        assert proc.stderr is not None
+        while True:
+            line = proc.stderr.readline(4096)
+            if not line:
+                return
+            text = " ".join(line.decode("utf-8", errors="replace").split())[:240]
+            if text:
+                tail.append(text)
+    except OSError:
+        pass
+
+
 def _kill(proc: subprocess.Popen) -> None:
     if proc.poll() is None:
         try:
@@ -54,66 +85,187 @@ def _kill(proc: subprocess.Popen) -> None:
 
 def _stop(proc: subprocess.Popen) -> None:
     try:
-        proc.stdin.close()
+        if proc.stdin and not proc.stdin.closed:
+            proc.stdin.close()
         proc.wait(timeout=1)
     except (OSError, subprocess.TimeoutExpired):
         _kill(proc)
         proc.wait()
-    proc.stdout.close()
+    for pipe in (proc.stdout, proc.stderr):
+        if pipe and not pipe.closed:
+            try:
+                pipe.close()
+            except OSError:
+                pass
 
 
 def _text(value: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _sanitize_error(raw: Any) -> str:
+    text = " ".join(_text(raw).split())[:240]
+    # Strip any token-like strings just in case a backend echoes bearer credentials.
+    return re.sub(r"(?i)(?:bearer\s+|ya29\.[A-Za-z0-9._-]+|sk-[A-Za-z0-9._-]{12,})[^\s]*", "[redacted]", text)
+
+
+def _format_diff(path: str, old_text: Any, new_text: Any) -> str:
+    if not isinstance(new_text, str):
+        return ""
+    old_lines = old_text.splitlines(keepends=True) if isinstance(old_text, str) else []
+    new_lines = new_text.splitlines(keepends=True)
+    name = path or "file"
+    lines = list(difflib.unified_diff(old_lines, new_lines, fromfile=f"a/{name}", tofile=f"b/{name}", n=2))
+    if not lines and new_lines:
+        lines = [f"+++ b/{name}\n", *(f"+{ln}" for ln in new_lines)]
+    return "".join(lines)[:6000]
+
+
 def _tool(update: dict, prior: dict) -> dict:
-    """Extract just the human-facing fields. Never forward raw inputs, hidden thoughts or metadata."""
-    args = update["args"] if isinstance(update.get("args"), dict) else {}
-    title = _text(args.get("toolSummary")) or _text(update.get("title")) or prior.get("title")
-    title = title or _text(update.get("name")) or _text(update.get("kind")) or "Tool"
+    """Extract allowlisted human-facing fields. Never forward arbitrary raw inputs or private metadata."""
+    raw = update.get("rawInput") if isinstance(update.get("rawInput"), dict) else None
+    if raw is None:
+        raw = update.get("args") if isinstance(update.get("args"), dict) else {}
+    title = (_text(raw.get("toolSummary")) or _text(raw.get("description"))
+             or _text(update.get("title")) or prior.get("title")
+             or _text(update.get("name")) or _text(update.get("kind")) or "Tool")
+    command = (_text(raw.get("CommandLine")) or _text(raw.get("command")) or prior.get("command", ""))[:2000]
+    raw_kind = _text(update.get("kind"))
+    kind = raw_kind if raw_kind in VALID_TOOL_KINDS else prior.get("tool_kind", "other")
     status = update.get("status", prior.get("status", "in_progress"))
-    if status not in ("in_progress", "pending", "completed", "failed", "cancelled"):
+    if status not in VALID_STATUSES:
         status = "in_progress"
-    paths = [_text(loc.get("path")) for loc in update.get("locations") or []]
+    paths = [_text(loc.get("path")) for loc in (update.get("locations") or []) if isinstance(loc, dict)]
+    for path_key in ("Path", "path", "TargetFile", "target_file"):
+        p = _text(raw.get(path_key))
+        if p:
+            paths.append(p)
     output = []
+    diffs = []
     for block in update.get("content") or []:
-        if block.get("type") == "content" and block.get("content", {}).get("type") == "text":
-            output.append(_text(block["content"].get("text")))
-        elif block.get("type") == "diff":
-            paths.append(_text(block.get("path")))
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype == "content":
+            inner = block.get("content")
+            if isinstance(inner, dict) and inner.get("type") == "text":
+                text = _text(inner.get("text"))
+                if text:
+                    output.append(text)
+        elif btype == "diff":
+            path = _text(block.get("path"))
+            if path:
+                paths.append(path)
+            rendered = _format_diff(path, block.get("oldText"), block.get("newText"))
+            if rendered:
+                diffs.append(rendered)
+    if diffs and kind == "other":
+        kind = "edit"
+    elif command and kind == "other":
+        kind = "execute"
     paths = list(dict.fromkeys(p for p in paths if p))
-    return {"title": " ".join(title.split())[:180], "status": status,
-            "paths": [p[:500] for p in paths[:10]] or prior.get("paths", []),
-            "output": "\n".join(output)[:8000] if output else prior.get("output", "")}
+    return {
+        "title": " ".join(title.split())[:180],
+        "tool_kind": kind,
+        "status": status,
+        "paths": [p[:500] for p in paths[:10]] or prior.get("paths", []),
+        "command": command,
+        "diff": "\n".join(diffs)[:6000] if diffs else prior.get("diff", ""),
+        "output": "\n".join(output)[:8000] if output else prior.get("output", ""),
+    }
 
 
-def _usage(data: dict) -> dict:
-    agy = (data.get("_meta") or {}).get("antigravity") or {}
+def _permission_request(req_id: Any, body: dict) -> dict:
+    tc = body.get("toolCall") if isinstance(body.get("toolCall"), dict) else {}
+    tool = _tool(tc, {}) if tc else {"title": "Tool action", "tool_kind": "other", "paths": [], "command": "", "diff": ""}
+    raw_opts = body.get("options") if isinstance(body.get("options"), list) else []
+    options = []
+    for opt in raw_opts[:8]:
+        if isinstance(opt, dict) and isinstance(opt.get("optionId"), str) and opt["optionId"]:
+            options.append({
+                "id": opt["optionId"],
+                "name": " ".join(_text(opt.get("name") or opt["optionId"]).split())[:80],
+                "kind": _text(opt.get("kind"))[:40],
+            })
+    return {
+        "id": str(req_id),
+        "tool_call_id": _text(tc.get("toolCallId")),
+        "title": tool["title"],
+        "tool_kind": tool["tool_kind"],
+        "paths": tool["paths"],
+        "command": tool["command"],
+        "options": options,
+    }
+
+
+def _usage(data: dict) -> dict[str, int]:
+    out: dict[str, int] = {}
+    if not isinstance(data, dict):
+        return out
+    # Standard ACP v1 usage_update reports live context window occupancy (used / size).
+    for name, keys in (("context_used", ("used",)), ("context_size", ("size",))):
+        for k in keys:
+            v = data.get(k)
+            if type(v) is int and v >= 0:
+                out[name] = v
+                break
+    meta = data.get("_meta") if isinstance(data.get("_meta"), dict) else {}
+    agy = meta.get("antigravity") if isinstance(meta.get("antigravity"), dict) else {}
     source = agy.get("turnUsage") or data.get("usage") or agy.get("usage") or {}
-    if not isinstance(source, dict):
-        return {}
-    fields = {"input_tokens": ("inputTokens", "input_tokens"), "output_tokens": ("outputTokens", "output_tokens"),
-              "cache_read_tokens": ("cachedReadTokens", "cacheReadTokens", "cache_read_tokens"),
-              "thinking_tokens": ("thoughtTokens", "thinkingTokens", "thinking_tokens")}
-    return {name: source[k] for name, keys in fields.items() for k in keys
-            if type(source.get(k)) is int and source[k] >= 0}
+    if isinstance(source, dict):
+        fields = {
+            "input_tokens": ("inputTokens", "input_tokens"),
+            "output_tokens": ("outputTokens", "output_tokens"),
+            "cache_read_tokens": ("cachedReadTokens", "cacheReadTokens", "cache_read_tokens"),
+            "thinking_tokens": ("thoughtTokens", "thinkingTokens", "thinking_tokens"),
+        }
+        for name, keys in fields.items():
+            for k in keys:
+                v = source.get(k)
+                if type(v) is int and v >= 0:
+                    out[name] = v
+                    break
+    return out
 
 
 class Client:
     def __init__(self, env: dict, identity: WorkerKey) -> None:
         self.identity = identity
         self.session = ""
+        self.model = ""
+        self.mode = ""
+        self.capabilities: dict[str, Any] = {}
         self.sequence = 0
         self.inbox: queue.Queue = queue.Queue()
-        self.proc = subprocess.Popen(["agy", "acp", "--sandbox"], cwd=identity.cwd, env=env,
-                                     start_new_session=True,
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.stderr_tail: collections.deque = collections.deque(maxlen=30)
+        cmd = ["agy", "acp"]
+        if identity.sandbox:
+            cmd.append("--sandbox")
+        if identity.home:
+            cmd.extend(["--gemini-dir", str(Path(identity.home) / ".gemini")])
+        try:
+            self.proc = subprocess.Popen(cmd, cwd=identity.cwd, env=env, start_new_session=True,
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except FileNotFoundError:
+            raise ProtocolError("Antigravity CLI (`agy`) was not found on PATH.") from None
         self.close = weakref.finalize(self, _stop, self.proc)
         threading.Thread(target=_read, args=(self.proc, self.inbox), daemon=True, name="neon-acp").start()
+        threading.Thread(target=_read_stderr, args=(self.proc, self.stderr_tail), daemon=True,
+                         name="neon-acp-err").start()
 
     def _send(self, **msg: Any) -> None:
         self.proc.stdin.write((json.dumps({"jsonrpc": "2.0", **msg}) + "\n").encode())
         self.proc.stdin.flush()
+
+    def shutdown(self) -> None:
+        session_caps = self.capabilities.get("sessionCapabilities") or {}
+        if self.session and "close" in session_caps and self.proc.poll() is None:
+            try:
+                self.sequence += 1
+                self._send(id=self.sequence, method="session/close", params={"sessionId": self.session})
+            except (OSError, ValueError):
+                pass
+        self.close()
 
     def _call(self, agent: Any, method: str, params: dict, update: Any = None) -> dict:
         self.sequence += 1
@@ -129,62 +281,167 @@ class Client:
             except queue.Empty:
                 continue
             if msg is None:
-                raise ProtocolError(f"ACP disconnected during {method}.")
+                hint = self.stderr_tail[-1] if self.stderr_tail else ""
+                suffix = f" ({hint})" if hint else ""
+                raise ProtocolError(f"ACP disconnected during {method}{suffix}.", detail=hint)
             if "method" in msg:
-                body = msg.get("params") or {}
+                body = msg.get("params") if isinstance(msg.get("params"), dict) else {}
                 if "id" in msg:
                     if msg["method"] == "session/request_permission":
-                        # The sandbox's own review remains in force. Never grant a request on the user's behalf.
-                        self._send(id=msg["id"], result={"outcome": {"outcome": "cancelled"}})
-                        if update and body.get("sessionId") == self.session:
-                            update({"sessionUpdate": "permission_required"})
+                        req = _permission_request(msg["id"], body)
+                        handler = getattr(agent, "permission_handler", None)
+                        if callable(handler) and req["options"] and body.get("sessionId") == self.session:
+                            try:
+                                answer = handler(req)
+                            except BaseException:
+                                try:
+                                    self._send(id=msg["id"], result={"outcome": {"outcome": "cancelled"}})
+                                except (OSError, ValueError):
+                                    pass
+                                raise
+                            deadline = time.monotonic() + timeout
+                            option_id = _text((answer or {}).get("option_id")) if isinstance(answer, dict) else ""
+                            valid_ids = {opt["id"] for opt in req["options"]}
+                            if option_id and option_id in valid_ids:
+                                self._send(id=msg["id"],
+                                           result={"outcome": {"outcome": "selected", "optionId": option_id}})
+                                agent.observe("agy_permission_resolved", id=req["id"], option_id=option_id,
+                                              title=req["title"])
+                            else:
+                                self._send(id=msg["id"], result={"outcome": {"outcome": "cancelled"}})
+                                agent.observe("agy_permission_resolved", id=req["id"], cancelled=True,
+                                              title=req["title"])
+                        else:
+                            # Never grant a request on the user's behalf when no interactive prompt is attached.
+                            self._send(id=msg["id"], result={"outcome": {"outcome": "cancelled"}})
+                            if update and body.get("sessionId") == self.session:
+                                update({"sessionUpdate": "permission_required", "title": req["title"],
+                                        "paths": req["paths"]})
                     else:
                         self._send(id=msg["id"], error={"code": -32601, "message": "Unsupported client method"})
                 elif update and msg["method"] == "session/update" and body.get("sessionId") == self.session:
-                    deadline = time.monotonic() + timeout
-                    update(body["update"])
+                    item = body.get("update")
+                    if isinstance(item, dict):
+                        deadline = time.monotonic() + timeout
+                        update(item)
                 continue
-            if msg.get("id") != self.sequence or "error" in msg or not isinstance(msg.get("result"), dict):
-                raise ProtocolError(f"ACP failed during {method}.")
+            if msg.get("id") != self.sequence:
+                continue
+            if "error" in msg:
+                err = msg.get("error") if isinstance(msg.get("error"), dict) else {}
+                code = err.get("code") if isinstance(err.get("code"), int) else None
+                detail = _sanitize_error(err.get("message"))
+                suffix = f": {detail}" if detail else "."
+                raise ProtocolError(f"ACP failed during {method}{suffix}", code=code, detail=detail)
+            if not isinstance(msg.get("result"), dict):
+                raise ProtocolError(f"ACP returned an invalid result during {method}.")
             return msg["result"]
 
-    def connect(self, agent: Any, resume: str | None) -> None:
+    def connect(self, agent: Any, resume: str | None, *, fork_from: str | None = None, model: str,
+                mode: str = "auto", mcp_servers: list[dict[str, Any]] | None = None,
+                system_append: str = "") -> bool:
+        """Open or resume an ACP session. Returns True if resume/fork succeeded, False if a fresh session opened."""
         info = self._call(agent, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
         if info.get("protocolVersion") != 1:
             raise ProtocolError("Antigravity does not support ACP v1.")
-        options = {"cwd": agent.cfg["workdir"], "mcpServers": []}
-        method = "session/new"
-        if resume:
-            caps = info.get("agentCapabilities") or {}
-            method = "session/resume" if "resume" in (caps.get("sessionCapabilities") or {}) else "session/load"
-            options["sessionId"] = resume
-        # session/load may replay the whole history. Only a session/prompt can produce new output.
-        result = self._call(agent, method, options)
-        self.session = _text(result.get("sessionId", resume))
-        if not self.session or (resume and self.session != resume):
-            raise ProtocolError("Antigravity did not confirm the requested session.")
-        self._call(agent, "session/set_model", {"sessionId": self.session, "modelId": self.identity.model})
-        self._call(agent, "session/set_mode", {"sessionId": self.session, "modeId": "auto"})
+        caps = info.get("agentCapabilities") if isinstance(info.get("agentCapabilities"), dict) else {}
+        self.capabilities = caps
+        session_caps = caps.get("sessionCapabilities") if isinstance(caps.get("sessionCapabilities"), dict) else {}
+        mcp_caps = caps.get("mcpCapabilities") if isinstance(caps.get("mcpCapabilities"), dict) else {}
+        meta_caps = caps.get("_meta") if isinstance(caps.get("_meta"), dict) else {}
+        agy_caps = meta_caps.get("antigravity") if isinstance(meta_caps.get("antigravity"), dict) else {}
 
-    def prompt(self, agent: Any, message: str) -> dict:
+        servers = []
+        for srv in mcp_servers or []:
+            if srv.get("type") == "http" and not mcp_caps.get("http"):
+                continue
+            servers.append(srv)
+
+        base_options: dict[str, Any] = {"cwd": agent.cfg["workdir"], "mcpServers": servers}
+        if system_append and isinstance(agy_caps.get("systemPrompt"), dict) and agy_caps["systemPrompt"].get("append"):
+            base_options["_meta"] = {"antigravity": {"systemPrompt": {"append": system_append}}}
+
+        attached = False
+        if resume:
+            method = "session/resume" if "resume" in session_caps else "session/load"
+            try:
+                # session/load may replay the whole history. Only a session/prompt can produce new output.
+                result = self._call(agent, method, {**base_options, "sessionId": resume})
+                self.session = _text(result.get("sessionId", resume))
+                if not self.session or self.session != resume:
+                    raise SessionUnavailable("Antigravity did not confirm the requested session.")
+                attached = True
+            except ProtocolError as exc:
+                raise SessionUnavailable(str(exc), code=exc.code, detail=exc.detail) from None
+        elif fork_from and "fork" in session_caps:
+            try:
+                result = self._call(agent, "session/fork", {**base_options, "sessionId": fork_from})
+                self.session = _text(result.get("sessionId"))
+                if not self.session:
+                    raise SessionUnavailable("Antigravity did not return a forked session ID.")
+                attached = True
+            except ProtocolError as exc:
+                raise SessionUnavailable(str(exc), code=exc.code, detail=exc.detail) from None
+        else:
+            result = self._call(agent, "session/new", base_options)
+            self.session = _text(result.get("sessionId"))
+            if not self.session:
+                raise ProtocolError("Antigravity did not confirm the new session.")
+
+        self.ensure_model(agent, model)
+        self.ensure_mode(agent, mode)
+        return attached
+
+    def ensure_model(self, agent: Any, model: str) -> None:
+        if model and model != self.model:
+            self._call(agent, "session/set_model", {"sessionId": self.session, "modelId": model})
+            self.model = model
+
+    def ensure_mode(self, agent: Any, mode: str) -> None:
+        if mode and mode != self.mode:
+            self._call(agent, "session/set_mode", {"sessionId": self.session, "modeId": mode})
+            self.mode = mode
+
+    def prompt(self, agent: Any, blocks: list[dict[str, Any]]) -> dict:
         parts: list[str] = []
         tools: dict[str, dict] = {}
-        usage: dict = {}
-        blocked = False
+        tool_order: list[str] = []
+        usage: dict[str, int] = {}
+        blocked_title: str | None = None
         boundary = False
+        in_thought = False
+
+        def close_thought() -> None:
+            nonlocal in_thought
+            if in_thought:
+                in_thought = False
+                agent._on_stream("response.reasoning_summary_part.done", {})
 
         def update(item: dict) -> None:
-            nonlocal blocked, boundary
-            kind = item["sessionUpdate"]
-            if kind == "agent_message_chunk" and item["content"].get("type") == "text":
-                chunk = _text(item["content"].get("text"))
-                if chunk:
-                    chunk = ("\n\n" if boundary and parts else "") + chunk
-                    boundary = False
-                    parts.append(chunk)
-                    agent._on_stream("response.output_text.delta", {"delta": chunk})
+            nonlocal blocked_title, boundary, in_thought
+            kind = _text(item.get("sessionUpdate"))
+            if kind == "agent_thought_chunk":
+                content = item.get("content")
+                if isinstance(content, dict) and content.get("type") == "text":
+                    chunk = _text(content.get("text"))
+                    if chunk:
+                        if not in_thought:
+                            in_thought = True
+                            agent._on_stream("response.reasoning_summary_part.added", {})
+                        agent._on_stream("response.reasoning_summary_text.delta", {"delta": chunk})
+            elif kind == "agent_message_chunk":
+                content = item.get("content")
+                if isinstance(content, dict) and content.get("type") == "text":
+                    chunk = _text(content.get("text"))
+                    if chunk:
+                        close_thought()
+                        chunk = ("\n\n" if boundary and parts else "") + chunk
+                        boundary = False
+                        parts.append(chunk)
+                        agent._on_stream("response.output_text.delta", {"delta": chunk})
             elif kind in ("tool_call", "tool_call_update"):
-                key = _text(item["toolCallId"])
+                close_thought()
+                key = _text(item.get("toolCallId"))
                 if not key:
                     raise ProtocolError("ACP tool update has no identifier.")
                 prior = tools.get(key, {})
@@ -192,40 +449,76 @@ class Client:
                 if tool != prior:
                     if not prior:
                         agent.meta["tool_calls"] += 1
+                        tool_order.append(key)
+                    if tool["tool_kind"] == "execute" and prior.get("tool_kind") != "execute":
+                        agent.meta["bash_calls"] += 1
                     tools[key] = tool
                     boundary = True
                     agent.observe("agy_tool", id=key, first=not prior, **tool)
+            elif kind == "plan":
+                raw_entries = item.get("entries") if isinstance(item.get("entries"), list) else []
+                entries = []
+                for entry in raw_entries[:20]:
+                    if isinstance(entry, dict) and _text(entry.get("content")):
+                        entries.append({
+                            "content": " ".join(_text(entry.get("content")).split())[:200],
+                            "status": _text(entry.get("status")) or "pending",
+                            "priority": _text(entry.get("priority")),
+                        })
+                if entries:
+                    agent.observe("agy_plan", entries=entries)
             elif kind == "permission_required":
-                blocked = True
-                agent.observe("agy_permission", message="Antigravity needs interactive approval. Tool not approved.")
+                close_thought()
+                title = _text(item.get("title")) or "a tool action"
+                blocked_title = title
+                agent.observe("agy_permission",
+                              message=f"Antigravity requested approval for {title}. Tool not approved.")
             elif kind == "usage_update":
-                usage.update(_usage(item))
+                got = _usage(item)
+                if got:
+                    usage.update(got)
+                    if "context_used" in got:
+                        agent.meta["last_context_tokens"] = got["context_used"]
+                        if got.get("context_size") and not agent.cfg.get("context_window"):
+                            agent.cfg["context_window"] = got["context_size"]
+                        agent.notify_route()
 
         try:
-            result = self._call(agent, "session/prompt", {"sessionId": self.session,
-                                "prompt": [{"type": "text", "text": message}]}, update)
+            result = self._call(agent, "session/prompt", {"sessionId": self.session, "prompt": blocks}, update)
         except BaseException:
+            close_thought()
             try:
                 self._send(method="session/cancel", params={"sessionId": self.session})
             except (OSError, ValueError):
                 pass
             raise
-        if blocked:
-            raise ProtocolError("A tool required interactive approval. Freehand did not grant it.")
+        close_thought()
+        if blocked_title is not None:
+            raise ProtocolError(f"Tool approval required for {blocked_title}. Freehand did not grant it.")
         if result.get("stopReason") != "end_turn":
-            raise ProtocolError("Antigravity stopped before completing the turn.")
+            reason = _text(result.get("stopReason"))
+            extra = f" ({reason})" if reason else ""
+            raise ProtocolError(f"Antigravity stopped before completing the turn{extra}.")
         usage.update(_usage(result))
-        return {"response": "".join(parts), "conversation_id": self.session, "usage": usage}
+        return {
+            "response": "".join(parts),
+            "conversation_id": self.session,
+            "usage": usage,
+            "tools": [tools[k] for k in tool_order if k in tools],
+        }
 
 
 def close(agent: Any) -> None:
     client, agent._neon_client = agent._neon_client, None
     if client:
-        client.close()
+        client.shutdown()
 
 
-def run(agent: Any, env: dict, identity: WorkerKey, resume: str | None, message: str) -> dict:
+def run(agent: Any, env: dict, identity: WorkerKey, resume: str | None, blocks: list[dict[str, Any]], *,
+        model: str, mode: str = "auto", fork_from: str | None = None,
+        mcp_servers: list[dict[str, Any]] | None = None, system_append: str = "") -> dict:
     complete = False
+    watchdog: threading.Timer | None = None
     try:
         if not agent._neon_client:
             agent._neon_client = Client(env, identity)
@@ -235,15 +528,25 @@ def run(agent: Any, env: dict, identity: WorkerKey, resume: str | None, message:
         watchdog.daemon = True
         agent._set_abort(watchdog.start)
         if not client.session:
-            client.connect(agent, resume)
+            client.connect(agent, resume, fork_from=fork_from, model=model, mode=mode,
+                           mcp_servers=mcp_servers, system_append=system_append)
+        else:
+            client.ensure_model(agent, model)
+            client.ensure_mode(agent, mode)
         agent._check_cancel()
-        reply = client.prompt(agent, message)
+        reply = client.prompt(agent, blocks)
         complete = bool(reply["response"].strip())
         return reply
+    except SessionUnavailable:
+        raise
+    except ProtocolError:
+        raise
     except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
         raise ProtocolError("Invalid or interrupted ACP exchange.") from exc
     finally:
         agent._set_abort(None)
-        if not complete:
+        if watchdog is not None:
+            watchdog.cancel()
+        if not complete or getattr(agent, "cancelled", False):
             close(agent)
         agent._check_cancel()

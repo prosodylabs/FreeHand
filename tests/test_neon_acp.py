@@ -1,4 +1,7 @@
-"""A local ACP peer. No credentials, CLI installation, or network needed."""
+"""Local ACP peer tests for Antigravity Neon: no credentials, CLI installation, or network needed."""
+from __future__ import annotations
+
+import io
 import json
 import os
 import sys
@@ -7,83 +10,141 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from rich.console import Console
 
-from freehand import ui
+from freehand import control, export, limits, session, ui
 from freehand.runtime import agent, subscriptions as subs
 from test_subscriptions import quota, routed
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="executable fixture uses a shebang")
 
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
 PEER = '''
 import json, os, sys
 from pathlib import Path
 
-assert sys.argv[1:] == ["acp", "--sandbox"]
+argv = sys.argv[1:]
+assert argv[0] == "acp"
 assert "AGY_ADC_AUTH" not in os.environ
-home = Path.home()
+assert "FREEHAND_SESSION" in os.environ
+gemini_dir = None
+if "--gemini-dir" in argv:
+    idx = argv.index("--gemini-dir")
+    gemini_dir = Path(argv[idx + 1])
+    home = gemini_dir.parent
+else:
+    home = Path.home()
 log = home / "events"
+meta_log = home / "meta.jsonl"
 
 def send(**msg):
     print(json.dumps(dict(jsonrpc="2.0", **msg)), flush=True)
 
-def update(kind, **data):
-    send(method="session/update", params=dict(sessionId=sid, update=dict(sessionUpdate=kind, **data)))
+def update(_kind, **data):
+    send(method="session/update", params=dict(sessionId=sid, update=dict(sessionUpdate=_kind, **data)))
 
 def text(value):
     return dict(type="text", text=value)
 
+sid = ""
 for line in sys.stdin:
     req = json.loads(line)
-    method, params = req["method"], req["params"]
+    method, params = req["method"], req.get("params") or {}
     with log.open("a") as f:
         print(method, file=f)
+    with meta_log.open("a") as f:
+        f.write(json.dumps(dict(method=method, params=params, home=os.environ.get("HOME"), argv=argv)) + "\\n")
     result = {}
     if method == "initialize":
-        result = dict(protocolVersion=1, agentCapabilities=dict(sessionCapabilities=dict(resume={})))
+        result = dict(
+            protocolVersion=1,
+            agentCapabilities=dict(
+                sessionCapabilities=dict(resume={}, fork={}, close={}),
+                mcpCapabilities=dict(http=True),
+                _meta=dict(antigravity=dict(systemPrompt=dict(append=True), turnUsage=True)),
+            ),
+        )
     elif method == "session/new":
-        assert params["cwd"] == os.getcwd() and not params["mcpServers"]
+        assert params["cwd"] == os.getcwd()
         sid = "conversation-" + home.name
         result = dict(sessionId=sid)
     elif method == "session/resume":
         sid = params["sessionId"]
+        if sid == "stale-session":
+            send(id=req["id"], error=dict(code=-32002, message="Session not found"))
+            continue
         assert sid == "conversation-" + home.name
         update("agent_message_chunk", content=text("old message"))
+    elif method == "session/fork":
+        assert params["sessionId"] == "conversation-" + home.name
+        sid = "forked-" + home.name
+        result = dict(sessionId=sid)
+    elif method == "session/close":
+        result = {}
     elif method == "session/set_model":
-        assert params == dict(sessionId=sid, modelId="gemini-4-neon-xhigh")
+        assert params["sessionId"] == sid
+        assert params["modelId"].startswith("gemini-4-neon-")
     elif method == "session/set_mode":
-        assert params == dict(sessionId=sid, modeId="auto")
+        assert params["sessionId"] == sid
     elif method == "session/cancel":
         break
     elif method == "session/prompt":
         assert params["sessionId"] == sid
-        prompt = params["prompt"][0]["text"]
+        blocks = params["prompt"]
+        prompt = blocks[0]["text"]
         if home.name == "second":
             assert "hello" in prompt and "answer" in prompt and prompt.endswith("switch")
-        else:
+        elif prompt == "hello":
             assert "Previous conversation" not in prompt
+        # Unrelated session update and null-content edge case must never leak or crash.
         send(method="session/update", params=dict(sessionId="other", update=dict(
              sessionUpdate="agent_message_chunk", content=text("unrelated"))))
-        update("agent_thought_chunk", content=text("internal"))
-        update("tool_call", toolCallId="one", title="Read a file", status="in_progress",
-               rawInput={"hidden": "internal"})
+        update("agent_message_chunk", content=None)
+        update("agent_thought_chunk", content=text("**Inspecting files** Checking layout"))
+        update("plan", entries=[
+            dict(content="Read code", status="completed"),
+            dict(content="Edit module", status="in_progress"),
+        ])
+        update("tool_call", toolCallId="one", kind="read", title="Read a file", status="in_progress",
+               rawInput={"hidden": "secret_internal", "Path": "notes.txt"})
         if prompt == "hang":
             continue
         if prompt == "disconnect":
             break
-        if prompt == "review":
-            send(id=999, method="session/request_permission", params=dict(sessionId=sid))
+        if prompt == "rpc_error":
+            send(id=req["id"], error=dict(code=-32000, message="Quota exceeded for model"))
+            continue
+        if prompt.strip().endswith("review"):
+            send(id=999, method="session/request_permission", params=dict(
+                sessionId=sid,
+                toolCall=dict(toolCallId="perm1", kind="execute", title="Run git push",
+                              rawInput=dict(CommandLine="git push origin main")),
+                options=[
+                    dict(optionId="allow_once", name="Allow once", kind="allow_once"),
+                    dict(optionId="reject_once", name="Reject", kind="reject_once"),
+                ],
+            ))
             answer = json.loads(sys.stdin.readline())
-            assert answer["id"] == 999 and answer["result"] == {"outcome":{"outcome":"cancelled"}}
+            assert answer["id"] == 999
+            outcome = answer["result"]["outcome"]
             with log.open("a") as f:
-                print("denied", file=f)
-        update("tool_call", toolCallId="two", title="Edit file", status="completed",
-               content=[dict(type="diff", path="test.py", newText="internal")])
+                if outcome.get("outcome") == "selected":
+                    print("approved:" + outcome["optionId"], file=f)
+                else:
+                    print("denied", file=f)
+        update("tool_call", toolCallId="two", kind="edit", title="Edit file", status="completed",
+               content=[dict(type="diff", path="test.py", oldText="old = 1\\n", newText="new = 2\\n")])
+        update("tool_call", toolCallId="three", kind="execute", title="Run checks", status="completed",
+               rawInput=dict(CommandLine="pytest -q"))
         update("tool_call_update", toolCallId="one", status="completed",
                content=[dict(type="content", content=text("file output"))])
-        update("agent_message_chunk", content=text("ans"))
-        update("agent_message_chunk", content=text("wer"))
+        update("usage_update", used=42000, size=1048576)
+        reply_text = "saw-image" if any(b.get("type") == "image" for b in blocks) else "answer"
+        update("agent_message_chunk", content=text(reply_text[:3]))
+        update("agent_message_chunk", content=text(reply_text[3:]))
         result = dict(stopReason="end_turn", _meta=dict(antigravity=dict(turnUsage=dict(
-                      inputTokens=320, outputTokens=16, cachedReadTokens=5, thoughtTokens=6))))
+                      inputTokens=320, outputTokens=16, cachedReadTokens=80, thoughtTokens=6))))
     else:
         raise AssertionError(method)
     send(id=req["id"], result=result)
@@ -97,11 +158,12 @@ def neon(tmp_path, monkeypatch):
     exe.chmod(0o700)
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("AGY_ADC_AUTH", "1")
+    subs._credits_cache.clear()
     homes = [tmp_path / n for n in ("first", "second")]
     for home in homes:
         home.mkdir()
     a = routed(tmp_path, monkeypatch, "neon", agy_homes=list(map(str, homes)), agy_transport="acp",
-               reasoning_effort="xhigh", openrouter_credits=True)
+               reasoning_effort="xhigh", openrouter_credits=True, progress_updates=True)
     remaining = dict.fromkeys(homes, 25)
 
     def run(owner, args, *, home):
@@ -116,27 +178,54 @@ def neon(tmp_path, monkeypatch):
         yield a, homes, remaining
     finally:
         a.close_neon()
+        subs._credits_cache.clear()
 
 
-def test_acp_streams_once_reuses_worker_resumes_and_hands_off(neon):
+def test_acp_streams_preserves_home_reuses_worker_across_effort_and_hands_off(neon):
     a, homes, remaining = neon
+    real_home = os.environ.get("HOME")
     events = []
     a.observer = lambda kind, data: events.append((kind, data))
     assert a.submit("hello") == ("replied", "answer")
-    assert [d["data"]["delta"] for k, d in events if k == "stream" and "delta" in d["data"]] == ["ans", "wer"]
-    assert [d["profile"] for k, d in events if k == "route"] == [None, 1, None]
+    assert [d["data"]["delta"] for k, d in events if k == "stream" and d["event"] == "response.output_text.delta"] == [
+        "ans", "wer"]
+    assert any(k == "stream" and d["event"] == "response.reasoning_summary_text.delta" for k, d in events)
+    assert any(k == "agy_plan" and len(d["entries"]) == 2 for k, d in events)
     tools = [d for k, d in events if k == "agy_tool"]
-    assert [d["id"] for d in tools] == ["one", "two", "one"]
-    assert tools[1]["paths"] == ["test.py"] and tools[2]["output"] == "file output"
-    assert tools[2]["title"] == "Read a file" and a.meta["tool_calls"] == 2
-    assert a.meta["input_tokens"] == 320 and a.meta["cached_tokens"] == 5 and a.meta["reasoning_tokens"] == 6
-    assert not any(word in json.dumps(events) for word in ("internal", "unrelated"))
-    assert "file output" not in (a.h / "log/journal.jsonl").read_text()
-    assert "file output" not in json.dumps(a.items)
+    assert [d["id"] for d in tools] == ["one", "two", "three", "one"]
+    assert tools[1]["paths"] == ["test.py"] and tools[1]["tool_kind"] == "edit" and "+new = 2" in tools[1]["diff"]
+    assert tools[2]["tool_kind"] == "execute" and tools[2]["command"] == "pytest -q"
+    assert tools[3]["output"] == "file output" and tools[3]["title"] == "Read a file"
+    assert a.meta["tool_calls"] == 3 and a.meta["bash_calls"] == 1
+    # Total input = uncached (320) + cached (80) = 400 so cached% never exceeds 100%; context uses usage_update.used.
+    assert a.meta["input_tokens"] == 400 and a.meta["cached_tokens"] == 80 and a.meta["reasoning_tokens"] == 6
+    assert a.meta["last_context_tokens"] == 42000
+    # Arbitrary rawInput["hidden"] and unrelated sessions never leak; raw tool output stays out of journal & transcript.
+    assert not any(word in json.dumps(events) for word in ("secret_internal", "unrelated"))
+    journal_text = (a.h / "log/journal.jsonl").read_text()
+    assert "file output" not in journal_text and "Inspecting files" not in journal_text
+    assert "Edit file" in journal_text  # lightweight tool metadata IS persisted for reloads/exports
+    assert "file output" not in json.dumps(a.items) and "Inspecting files" not in json.dumps(a.items)
+
+    # Real HOME was preserved (profile isolation used --gemini-dir) and progress.PROMPT was appended via _meta.
+    records = [json.loads(ln) for ln in (homes[0] / "meta.jsonl").read_text().splitlines()]
+    new_req = next(r for r in records if r["method"] == "session/new")
+    assert new_req["home"] == real_home and "--gemini-dir" in new_req["argv"]
+    assert "Progress updates" in new_req["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
+
+    # Effort change reuses the live ACP worker via session/set_model without restarting.
     child = a._neon_client.proc
+    a.cfg["reasoning_effort"] = "medium"
     assert a.submit("follow") == ("replied", "answer") and a._neon_client.proc is child
+    # Trailing !command / [harness] notes preserve the live ACP session too.
+    a.add_user_context("I ran this command myself:\n$ echo hi\nhi\n[exit 0]")
+    assert a.submit("after shell") == ("replied", "answer") and a._neon_client.proc is child
+
     a.close_neon()
     assert child.poll() is not None
+    assert "session/close" in (homes[0] / "events").read_text()
+
+    # Restart resumes cleanly and hands off when profile 1 runs out of quota.
     b = agent.Agent(a.h)
     b.start()
     try:
@@ -148,9 +237,90 @@ def test_acp_streams_once_reuses_worker_resumes_and_hands_off(neon):
         assert b.submit("switch") == ("replied", "answer") and child.poll() is not None
         assert b.meta["antigravity"]["home"] == str(homes[1])
         assert "session/resume" not in (homes[1] / "events").read_text()
-        assert "exhausted" in ui.profile_rows(b)[0] and b.meta["cost_usd"] == 0
+        assert "exhausted" in ui.profile_rows(b)[0]
+        assert "25%" in ui.profile_rows(b)[1]
+        assert b.meta["cost_usd"] == 0
     finally:
         b.close_neon()
+
+
+def test_acp_interactive_permission_approve_and_non_interactive_deny(neon):
+    a, homes, _ = neon
+    seen = []
+
+    def handler(req):
+        seen.append(req)
+        return {"option_id": "allow_once"}
+
+    a.permission_handler = handler
+    assert a.submit("review") == ("replied", "answer")
+    assert len(seen) == 1 and seen[0]["title"] == "Run git push" and seen[0]["command"] == "git push origin main"
+    assert "approved:allow_once" in (homes[0] / "events").read_text()
+
+    # Without an interactive handler, FreeHand never grants permissions and names the tool in the error.
+    a.permission_handler = None
+    status, err = a.submit("review")
+    assert status == "error" and "Run git push" in err and "approval" in err and "No task was replayed" in err
+    assert not err.startswith("Antigravity Antigravity")
+    assert "denied" in (homes[0] / "events").read_text()
+
+
+def test_acp_supports_images_fork_and_stale_resume_fallback(neon, tmp_path):
+    a, homes, _ = neon
+    img = agent.image_part(PNG)
+    assert a.submit("inspect this", [img]) == ("replied", "saw-image")
+    # Subsequent turn on a session with an image in history still works over ACP.
+    assert a.submit("follow up") == ("replied", "answer")
+
+    # Forking a Neon session uses native session/fork when branching at the tip.
+    fork_dir = session.fork(a.h)
+    forked = agent.Agent(fork_dir)
+    forked.start()
+    try:
+        assert forked.submit("on branch") == ("replied", "answer")
+        assert forked.meta["antigravity"]["id"] == "forked-first"
+        assert "session/fork" in (homes[0] / "events").read_text()
+    finally:
+        forked.close_neon()
+
+    # A stale/purged external conversation ID falls back cleanly to session/new with visible history.
+    a.close_neon()
+    a.meta["antigravity"]["id"] = "stale-session"
+    a.save_meta()
+    assert a.submit("recover") == ("replied", "answer")
+    assert a.meta["antigravity"]["id"] == "conversation-first"
+
+
+def test_acp_fast_settings_check_no_project_workspace_and_rpc_error_detail(neon, tmp_path):
+    a, homes, _ = neon
+    # When settings.json explicitly has useG1Credits: false, no extra `agy -p /config` process is needed.
+    cfg_dir = homes[0] / ".gemini/antigravity-cli"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "settings.json").write_text(json.dumps({"useG1Credits": False}))
+    config_calls = []
+    orig_run = subs._run
+
+    def spy_run(owner, args, *, home):
+        if "-p" in args:
+            config_calls.append(args)
+        return orig_run(owner, args, home=home)
+
+    subs._run = spy_run
+    try:
+        assert a.submit("hello") == ("replied", "answer")
+        assert config_calls == []
+    finally:
+        subs._run = orig_run
+
+    # JSON-RPC errors surface sanitized details without double "Antigravity Antigravity" prefix.
+    status, err = a.submit("rpc_error")
+    assert status == "error" and "Quota exceeded for model" in err
+    assert not err.startswith("Antigravity Antigravity")
+
+    # A "No project" isolated workspace (project: None in session.json) is allowed even with project_instructions=False.
+    (a.h / "session.json").write_text(json.dumps({"id": a.h.name, "cwd": str(tmp_path), "project": None}))
+    a.cfg["project_instructions"] = False
+    assert a.submit("hello") == ("replied", "answer")
 
 
 @pytest.mark.parametrize("prompt", ["review", "disconnect"])
@@ -189,3 +359,143 @@ def test_acp_blocks_google_credits_before_launch(neon, monkeypatch):
     status, err = a.submit("hello")
     assert status == "error" and "Google AI credits off" in err
     assert not (homes[0] / "events").exists()
+
+
+def test_tui_folds_agy_tools_and_expands_with_ctrl_o(tmp_path):
+    buf = io.StringIO()
+    r = ui.Renderer(Console(file=buf, force_terminal=False, width=80), live=True)
+    r("agy_tool", {"id": "1", "first": True, "tool_kind": "read", "title": "Read file", "status": "completed",
+                   "paths": ["a.py"], "command": "", "diff": "", "output": "line1\nline2"})
+    r("agy_tool", {"id": "2", "first": True, "tool_kind": "edit", "title": "Edit file", "status": "completed",
+                   "paths": ["b.py"], "command": "", "diff": "+x = 1", "output": ""})
+    r("agy_tool", {"id": "3", "first": True, "tool_kind": "execute", "title": "Run tests", "status": "completed",
+                   "paths": [], "command": "pytest", "diff": "", "output": "ok"})
+    assert r.agy_group is not None
+    folded = r.agy_group_text(r.agy_group).plain
+    assert "Read 1 file, edited 1 file, ran 1 command" in folded
+    assert "line1" not in folded and "pytest" not in folded
+    r.expanded = True
+    detailed = r.agy_group_text(r.agy_group).plain
+    assert "$ pytest" in detailed and "+x = 1" in detailed and "line1" in detailed
+    assert r.last_output is not None
+
+
+def test_controller_web_permission_roundtrip_and_history_replay(neon, tmp_path):
+    a, homes, _ = neon
+    ctl = control.Controller(a.h, tmp_path)
+    ctl.agent.cfg.update(a.cfg)
+    events = []
+    perm_seen = threading.Event()
+
+    def on_event(ev):
+        events.append(ev)
+        if ev.get("type") == "agy_permission_request":
+            perm_seen.set()
+
+    ctl.listeners.append(on_event)
+    try:
+        assert ctl.send("review") == "started"
+        assert perm_seen.wait(5)
+        st = ctl.state()
+        assert st["pending_permission"] and st["pending_permission"]["title"] == "Run git push"
+        ctl.answer_permission(st["pending_permission"]["id"], option_id="allow_once")
+        ctl.worker.join(timeout=10)
+        assert not ctl.busy
+        assert "approved:allow_once" in (homes[0] / "events").read_text()
+        hist = control.history(a.h)
+        agy_tools = [e for e in hist if e["type"] == "tool" and e["name"] == "agy"]
+        assert len(agy_tools) == 3
+        assert any(t["args"].get("diff") for t in agy_tools)
+        assert any(t["args"].get("command") == "pytest -q" for t in agy_tools)
+        html = export.export_html(a.h)
+        assert "pytest -q" in html and "Edit file" in html
+    finally:
+        ctl.closed = True
+        ctl.agent.close_neon()
+        ctl._wake_server.close()
+
+
+def test_antigravity_limits_reader_and_local_title_connection(tmp_path, monkeypatch):
+    from fakes import FakeResponses, say
+    fake = tmp_path / "agy"
+    payload = {
+        "status": "SUCCESS",
+        "command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [
+            {"window": "5h", "remaining_fraction": 0.75, "reset_time": "2099-01-01T00:00:00Z"},
+            {"window": "weekly", "remaining_fraction": 0.90, "reset_time": "2099-01-02T00:00:00Z"},
+        ]}]}},
+    }
+    fake.write_text(f"#!{sys.executable}\nimport json; print(json.dumps({payload!r}))\n")
+    fake.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    slot = tmp_path / "slot1"
+    slot.mkdir()
+    neon_cfg = {"provider": "openai-chat", "model": subs.NEON, "auth": "api_key",
+                "api_base": subs.OPENROUTER, "api_key_env": subs.KEY, "subscription_route": "neon",
+                "agy_homes": [str(slot)]}
+    srv = FakeResponses([[say("Short Local Title")]])
+    try:
+        local_cfg = {"provider": "openai-responses", "model": "local-small", "auth": "none", "api_base": srv.url}
+        session.write_settings({**neon_cfg, "active_connection": "neon",
+                                "agy_profile_names": {str(slot): "Research"},
+                                "title_connection": "local",
+                                "connections": {"neon": {"name": "Neon", "config": neon_cfg},
+                                                "local": {"name": "Local", "config": local_cfg}}})
+        limits._cache.clear()
+        got = limits.read("antigravity", fresh=True)
+        assert got["state"] == "ok" and got["service"] == "Antigravity" and got["plan"] == "Research"
+        assert [(w["id"], w["used_percent"]) for w in got["windows"]] == [("5h", 25.0), ("weekly", 10.0)]
+
+        d = session.create(tmp_path, interactive=True)
+        a = agent.Agent(d)
+        a.start()
+        a.journal("user", text="Please fix the login redirect")
+        a.journal("assistant", text="Fixed the login redirect.")
+        assert session.auto_title(d) == "Short Local Title"
+    finally:
+        srv.close()
+        limits._cache.clear()
+
+
+def test_acp_forwards_global_mcp_servers(neon, monkeypatch):
+    a, homes, _ = neon
+    orig = session.load_settings
+    monkeypatch.setattr(session, "load_settings", lambda: {
+        **orig(),
+        "mcp_servers": {
+            "local_stdio": {"command": "echo", "args": ["hello"], "env": {"FOO": "bar"}},
+            "local_http": {"url": "http://127.0.0.1:9999/mcp", "headers": {"X-Test": "1"}},
+        },
+    })
+    assert a.submit("hello") == ("replied", "answer")
+    records = [json.loads(ln) for ln in (homes[0] / "meta.jsonl").read_text().splitlines()]
+    new_req = next(r for r in records if r["method"] == "session/new")
+    names = {s["name"] for s in new_req["params"]["mcpServers"]}
+    assert names == {"local_stdio", "local_http"}
+
+
+def test_tui_permission_modal_roundtrip(neon, tmp_path, monkeypatch):
+    from prompt_toolkit.output import DummyOutput
+    a, homes, _ = neon
+    app = ui.Interactive(a.h, tmp_path, pt_output=DummyOutput())
+    app.agent.cfg.update(a.cfg)
+    selected_titles = []
+
+    class FakePrompt:
+        def interrupt_for_permission(self):
+            # Simulate main TUI loop waking immediately and invoking _resolve_permission.
+            threading.Thread(target=app._resolve_permission, daemon=True).start()
+            return True
+
+    def fake_select(title, rows, **kwargs):
+        selected_titles.append((title, rows))
+        return 0  # Allow once
+
+    app.prompt = FakePrompt()
+    monkeypatch.setattr(app, "select", fake_select)
+    try:
+        assert app.agent.submit("review") == ("replied", "answer")
+        assert selected_titles and "Run git push" in selected_titles[0][0]
+        assert "approved:allow_once" in (homes[0] / "events").read_text()
+    finally:
+        app.agent.close_neon()

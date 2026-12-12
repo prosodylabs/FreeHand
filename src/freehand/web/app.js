@@ -872,6 +872,18 @@ function liveLabel() {
   return view.state?.stopping ? "Stopping…" : liveDescription() || "Working";
 }
 
+function renderAgyDiff(text) {
+  const wrap = el("pre", "agy-diff");
+  wrap.tabIndex = 0;
+  wrap.setAttribute("aria-label", "File diff");
+  for (const line of String(text || "").split("\n")) {
+    const cls = line.startsWith("+++") || line.startsWith("---") || line.startsWith("@@") ? "hdr"
+      : line.startsWith("+") ? "add" : line.startsWith("-") ? "del" : "";
+    wrap.append(el("span", cls, line + "\n"));
+  }
+  return wrap;
+}
+
 function addTool(name, args) {
   const box = step("tool", "running");
   const run = box.parentNode;
@@ -892,19 +904,26 @@ function addTool(name, args) {
     box.dataset.description = description;
     summary.title = description;
   }
-  if (description && name === "bash") {
+  let commandNode = null;
+  if (description && (name === "bash" || (name === "agy" && args.command))) {
     // Keep the executed source separate from its human-facing title, never replace or abbreviate it.
-    const source = el("pre", "raw-command", String(args.command ?? ""));
-    source.tabIndex = 0;
-    source.setAttribute("aria-label", "Bash command");
-    box.append(source);
+    commandNode = el("pre", "raw-command", String(args.command ?? ""));
+    commandNode.tabIndex = 0;
+    commandNode.setAttribute("aria-label", name === "bash" ? "Bash command" : "Command");
+    box.append(commandNode);
+  }
+  let diffNode = null;
+  if (name === "agy" && args.diff) {
+    diffNode = renderAgyDiff(args.diff);
+    box.append(diffNode);
   }
   const output = el("pre", "tool-output");
   output.tabIndex = 0;
   output.setAttribute("aria-label", "Command output");
   box.append(output);
   box.open = !description;
-  return { box, output, status, args, command: String(args.command ?? name), started: Date.now(), live: "" };
+  return { box, output, status, args, command: String(args.command ?? name), commandNode, diffNode,
+    title: description || name, started: Date.now(), live: "" };
 }
 
 function endTool(tool, data) {
@@ -913,7 +932,10 @@ function endTool(tool, data) {
   tool.box.classList.toggle("stopped", stopped);
   tool.box.classList.toggle("failed", data.ok === false && !stopped);
   tool.status.textContent = data.status || "";
-  tool.output.textContent = data.output || (data.done === false ? "" : "(no output)");
+  const hasDetail = Boolean(tool.diffNode || tool.commandNode);
+  const text = data.output || (data.done === false || hasDetail ? "" : "(no output)");
+  tool.output.textContent = text;
+  tool.output.hidden = !text && hasDetail;
   tool.box.open = data.ok === false;
 }
 
@@ -1602,8 +1624,8 @@ const atWork = (state) => Boolean(state && (state.busy || state.elsewhere));
 
 const FOLDS_LIVE = new Set(["model_call", "agy_tool", "tool_start", "tool_end", "context_edit"]);
 
-const CALL_THROUGH = new Set(["reasoning", "text", "tool_start", "assistant", "context_edit", "turn_end", "interrupt",
-  "retry_end", "transport_fallback"]);
+const CALL_THROUGH = new Set(["reasoning", "text", "tool_start", "agy_tool", "agy_permission_request", "assistant",
+  "context_edit", "turn_end", "interrupt", "retry_end", "transport_fallback"]);
 
 function show(ev) {
   if (ev.type === "user") {
@@ -1615,8 +1637,10 @@ function show(ev) {
       view.userMessages.add(key);
     }
   }
-  if (!view.replaying && !nearBottom() && (ev.delta || ev.text || ev.type.startsWith("tool_"))
-      && ["text", "assistant", "user", "tool_start", "tool_end", "tool_output", "reasoning"].includes(ev.type)) {
+  if (!view.replaying && !nearBottom() && (ev.delta || ev.text || ev.type.startsWith("tool_") || ev.type === "agy_tool"
+      || ev.type === "agy_permission_request")
+      && ["text", "assistant", "user", "tool_start", "tool_end", "tool_output", "agy_tool",
+        "agy_permission_request", "reasoning"].includes(ev.type)) {
     view.unseenContent = true;
     syncLatest();
   }
@@ -1625,6 +1649,65 @@ function show(ev) {
   const busy = atWork(view.state);
   if ((ev.type === "user" || ev.type === "model_call") && (busy || ev.type === "model_call")) ensureLive();
   if (FOLDS_LIVE.has(ev.type) && busy) foldLive();
+}
+
+function showPermissionCard(req) {
+  log.querySelectorAll(".perm-card").forEach((n) => n.remove());
+  if (!req || !req.id || !(req.options || []).length) return;
+  const card = el("div", "perm-card");
+  card.dataset.permId = req.id;
+  card.append(el("div", "perm-head", `Antigravity requests approval · ${req.title || "Tool action"}`));
+  if (req.command) {
+    const pre = el("pre", "raw-command", req.command);
+    pre.tabIndex = 0;
+    card.append(pre);
+  } else if ((req.paths || []).length) {
+    card.append(el("div", "perm-paths", req.paths.join(" · ")));
+  }
+  const bar = el("div", "perm-actions");
+  const respond = guard(async (payload) => {
+    bar.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+    try {
+      const res = await api(at("permission"), { id: req.id, ...payload });
+      if (res.state) setState(res.state);
+      card.remove();
+    } catch (err) {
+      bar.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+      notice(err.message);
+    }
+  });
+  for (const opt of req.options) {
+    const primary = String(opt.kind || "").startsWith("allow");
+    const btn = el("button", primary ? "btn ink" : "btn", opt.name);
+    btn.type = "button";
+    btn.addEventListener("click", () => respond({ option_id: opt.id }));
+    bar.append(btn);
+  }
+  const cancel = el("button", "btn", "Cancel");
+  cancel.type = "button";
+  cancel.addEventListener("click", () => respond({ cancel: true }));
+  bar.append(cancel);
+  card.append(bar);
+  add(card);
+  toBottom();
+}
+
+function drawAgyPlan(entries) {
+  let box = log.querySelector(".agy-plan");
+  if (!entries || !entries.length) { box?.remove(); return; }
+  if (!box) {
+    box = el("div", "agy-plan");
+    add(box);
+  }
+  const list = el("ul");
+  for (const item of entries) {
+    const st = item.status || "pending";
+    const mark = st === "completed" ? "✓" : st === "in_progress" ? "●" : "○";
+    const row = el("li", st);
+    row.append(el("span", "mark", mark), el("span", "text", item.content || ""));
+    list.append(row);
+  }
+  box.replaceChildren(el("div", "plan-head", "Plan"), list);
 }
 
 function showEvent(ev) {
@@ -1651,7 +1734,9 @@ function showEvent(ev) {
       if (!ev.state?.retry) { view.retry = null; drawRetry(); }
       if (ev.state?.retry && atWork(ev.state)) retryState(ev.state.retry);
       if (ev.state?.transport_notice && atWork(ev.state)) transportNotice(ev.state.transport_notice);
-      if (ev.type === "idle") { loadOverview().catch(() => {}); refreshChanged(); }
+      if (ev.state?.pending_permission && atWork(ev.state)) showPermissionCard(ev.state.pending_permission);
+      else log.querySelectorAll(".perm-card").forEach((n) => n.remove());
+      if (ev.type === "idle") { log.querySelectorAll(".agy-plan").forEach((n) => n.remove()); loadOverview().catch(() => {}); refreshChanged(); }
       if (ev.problem) notice(ev.problem);           // a model chosen mid-turn that could not be set
       break;
     case "user":
@@ -1778,26 +1863,55 @@ function showEvent(ev) {
     case "agy_permission":
       notice(ev.message);
       break;
+    case "agy_permission_request":
+      if (!view.replaying) showPermissionCard(ev);
+      break;
+    case "agy_permission_resolved":
+      log.querySelectorAll(".perm-card").forEach((n) => n.remove());
+      break;
+    case "agy_plan":
+      if (!view.replaying) drawAgyPlan(ev.entries);
+      break;
     case "agy_tool": {
       let tool = view.agyTools.get(ev.id);
-      const label = [ev.title, ...ev.paths].join(" · ");
+      const label = [ev.title, ...(ev.paths || [])].join(" · ");
       if (!tool) {
         view.callNodes = new Set();
         closeBlocks();
-        tool = addTool("agy", { description: label });
+        tool = addTool("agy", { description: label, command: ev.command || "", diff: ev.diff || "",
+          kind: ev.tool_kind || ev.kind || "other" });
         view.agyTools.set(ev.id, tool);
       }
+      tool.title = ev.title || tool.title;
       tool.box.querySelector(".cmd").textContent = label;
       tool.box.querySelector("summary").title = label;
-      view.workDescription = ev.title;
+      if (ev.command && !tool.commandNode) {
+        tool.commandNode = el("pre", "raw-command", ev.command);
+        tool.commandNode.tabIndex = 0;
+        tool.commandNode.setAttribute("aria-label", "Command");
+        tool.output.before(tool.commandNode);
+      }
+      if (ev.diff) {
+        const nextDiff = renderAgyDiff(ev.diff);
+        if (tool.diffNode) tool.diffNode.replaceWith(nextDiff);
+        else tool.output.before(nextDiff);
+        tool.diffNode = nextDiff;
+      }
       if (["pending", "in_progress"].includes(ev.status)) {
-        tool.output.textContent = ev.output;
+        const follow = tool.output.scrollHeight - tool.output.clientHeight - tool.output.scrollTop < 24;
+        tool.output.textContent = ev.output || "";
+        tool.output.hidden = !ev.output && Boolean(tool.diffNode || tool.commandNode);
+        if (follow && ev.output) tool.output.scrollTop = tool.output.scrollHeight;
+        view.workDescription = ev.title;
+        working(ev.title);
       } else {
         endTool(tool, { output: ev.output, status: ev.status, ok: ev.status === "completed" });
         view.agyTools.delete(ev.id);
         if (!view.replaying) refreshChangedSoon();
+        const remaining = [...view.agyTools.values()].pop();
+        view.workDescription = remaining ? remaining.title : ev.title;
+        working(remaining ? remaining.title : "thinking");
       }
-      working(view.agyTools.size ? ev.title : "thinking");
       break;
     }
     case "tool_start":
@@ -1916,6 +2030,7 @@ function showEvent(ev) {
     case "turn_end": {
       for (const tool of view.agyTools.values()) endTool(tool, { status: "stopped", ok: false });
       view.agyTools.clear();
+      log.querySelectorAll(".perm-card, .agy-plan").forEach((n) => n.remove());
       if (ev.state && !view.replaying) setState(ev.state);
       if (["error", "stopped_usage_limit", "stopped_refusal", "context_full"].includes(ev.status)) rollbackCall();
       view.callNodes = new Set();
@@ -2771,6 +2886,15 @@ function paintService() {
     card.append(row);
     if (w.resets_at) card.append(el("span", "when", resetsIn(w.resets_at)));
   }
+  if (Array.isArray(item.profiles) && item.profiles.length > 1) {
+    card.append(el("hr"));
+    for (const prof of item.profiles) {
+      const summary = (prof.windows || []).map((w) => `${w.id === "weekly" ? "wk" : w.id} ${left(w)}%`).join(" · ");
+      const prow = el("span", "row profile-row");
+      prow.append(el("span", "what", prof.name), el("span", "left", prof.empty ? "exhausted" : summary || "ok"));
+      card.append(prow);
+    }
+  }
 }
 async function drawService(name, fresh = false) {
   const changed = name !== serviceLimits.name;
@@ -2826,9 +2950,11 @@ function drawModel() {
 function hint() {
   const busy = view.state && view.state.busy;
   const stopping = busy && view.state && view.state.stopping;
+  const neon = view.state && view.state.subscription_route === "neon";
   const left = stopping ? "Stopping…"
     : busy ? (view.state && view.state.steer ? `Enter steers · ${MOD}Enter queues · Esc stops`
-      : `Enter sends for the next step · ${MOD}Enter queues · Esc stops`)
+      : neon ? "Enter queues after this turn · Esc stops"
+        : `Enter sends for the next step · ${MOD}Enter queues · Esc stops`)
     : view.state && view.state.elsewhere ? "Working in another Freehand window or terminal: followed here as it goes"
       : `Enter sends · ${MOD}Enter queues · Shift+Enter new line`;
   $("hint").replaceChildren(el("span", "", left));
@@ -6188,8 +6314,23 @@ $("more").addEventListener("click", () => {
   const st = view.state;
   const used = st.context_window ? `${tokens(st.context_tokens)} of ${tokens(st.context_window)} tokens in context`
     : "";
+  const subItems = [];
+  if (st.subscription_route) {
+    const on = Boolean(st.openrouter_credits);
+    subItems.push([`Paid fallback: ${on ? "On (turn off)" : "Off (turn on)"}`, () => sessionCredits(on ? "off" : "on")]);
+    if (st.subscription_route === "neon") {
+      subItems.push(["Refresh Antigravity quotas", guard(async () => {
+        const res = await api(at("refresh-quotas"), {});
+        if (res.state) setState(res.state);
+        drawService(serviceLimits.name || "Antigravity", true);
+        toast("Cleared cached Antigravity cooldowns");
+      })]);
+    }
+    subItems.push("-");
+  }
   popMenu($("more"), sessionMenu(view.session, st.title, st, $("more"), [
     ...(used || st.cost ? [[used, st.cost].filter(Boolean).join(" · ")] : []),
+    ...subItems,
     ["Undo those changes", () => undo()],
     ["Go back to an earlier message", () => pickRewind()],
     ["Look inside the model's context", () => showContext()],
