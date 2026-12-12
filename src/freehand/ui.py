@@ -185,12 +185,16 @@ def viewed_note(viewed: list[dict[str, Any]]) -> str:
     return f"{len(viewed)} image{'s' if len(viewed) != 1 else ''} · {shown}"
 
 
+def fallback_cost(meta: dict) -> str:
+    if meta.get("fallback_unknown"):
+        return "OpenRouter total unknown"
+    return f"${meta['fallback_usd']:.2f} OpenRouter total"
+
+
 def cost_text(agent: Agent, long: bool = True) -> str:
     m = agent.meta
     if "fallback_usd" in m:
-        if m.get("fallback_unknown"):
-            return "OpenRouter cost unknown"
-        return f"${m['fallback_usd']:.2f} OpenRouter"
+        return fallback_cost(m)
     if not m.get("cost_known", True) or not m["input_tokens"]:
         return ""
     if m.get("auth") == "chatgpt":
@@ -3400,8 +3404,7 @@ def session_rows(found: list[dict[str, Any]], folders: bool = False) -> list[tup
         m = s.get("meta") or {}
         cost = ""
         if "fallback_usd" in m:
-            cost = (" · OpenRouter cost unknown" if m.get("fallback_unknown")
-                    else f" · ${m['fallback_usd']:.2f} OpenRouter")
+            cost = " · " + fallback_cost(m)
         elif m.get("cost_known", True) and float(m.get("cost_usd") or 0) >= 0.01:
             cost = f" · {'≈' if m.get('auth') == 'chatgpt' else ''}${float(m.get('cost_usd') or 0):.2f}"
         calls = f"{s['turns']} call{'s' * (s['turns'] != 1)}"

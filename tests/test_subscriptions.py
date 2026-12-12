@@ -74,6 +74,24 @@ def test_neon_no_replay(tmp_path, monkeypatch, bad):
     assert a.submit("hello")[0] == "error"
 
 
+def test_empty_reply_identifies_profile_and_never_replays(tmp_path, monkeypatch):
+    homes = [str(tmp_path), str(tmp_path.parent)]
+    a = routed(tmp_path, monkeypatch, "neon", agy_homes=homes, openrouter_credits=True)
+    tasks = []
+
+    def run(owner, args, message=None, *, home):
+        if message is None:
+            return quota(0 if home == homes[0] else 100)
+        tasks.append((home, message))
+        return {"status": "SUCCESS", "response": ""}
+
+    monkeypatch.setattr(subs, "_run", run)
+    monkeypatch.setattr(a, "call_model", lambda: pytest.fail("paid request"))
+    status, summary = a.submit("continue")
+    assert status == "error" and "Antigravity profile 2" in summary and "approval" in summary
+    assert tasks == [(homes[1], "continue")] and not a._openrouter
+
+
 @pytest.mark.parametrize("name", ["neon", "astra"])
 def test_paid_turn(tmp_path, monkeypatch, name):
     a = routed(tmp_path, monkeypatch, name, openrouter_credits=True)
@@ -100,7 +118,7 @@ def test_paid_turn(tmp_path, monkeypatch, name):
     assert a.meta["fallback_usd"] == 0.125
     from freehand import ui
     assert "paid OpenRouter" in ui.plan_text(a)
-    assert ui.cost_text(a) == "$0.12 OpenRouter"
+    assert ui.cost_text(a) == "$0.12 OpenRouter total"
     assert not a._openrouter
     if name == "neon":
         monkeypatch.setattr(subs, "_run", lambda *args, **kwargs: quota(10) if len(args) == 2 else {"response": "ok"})

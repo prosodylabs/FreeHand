@@ -284,7 +284,10 @@ def neon(agent: Any) -> str | None:
     result = _run(agent, args, message, home=home)
     reply = result.get("response")
     if not isinstance(reply, str) or not reply.strip():
-        raise AntigravityError("Antigravity returned no reply. The task was not replayed.")
+        # Print mode can report SUCCESS with no text when a tool needs interactive approval.
+        profile = f" profile {agent.cfg['agy_homes'].index(home) + 1}" if home else ""
+        raise AntigravityError(f"Antigravity{profile} returned no reply. A tool may need interactive approval. "
+                               "Check the workspace before retrying. No task was replayed on OpenRouter.")
     usage = result["usage"] if isinstance(result.get("usage"), dict) else {}
     agent.account({"model": "gemini-4-neon-" + effort, "status": "completed", "_latency_s": time.monotonic() - start,
                    "usage": {"input_tokens": usage.get("input_tokens"), "output_tokens": usage.get("output_tokens"),
