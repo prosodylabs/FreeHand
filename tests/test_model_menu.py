@@ -56,7 +56,8 @@ def test_terminal_menu_changes_connection_and_preserves_session(tmp_path, monkey
     assert [i["content"] for i in agent.items] == ["Keep this message", "Done"]
     assert app.overrides == {}
     app.command("/credits on")
-    assert app.footer_parts()[0].startswith("[google->openrouter] Neon")
+    assert "paid OpenRouter fallback on" in ui.plan_text(agent)
+    assert app.footer_parts()[0].startswith("[google] Neon")
     for query, model, window, tag in [("local", LOCAL, 262144, "[local]"), ("kaya", KAYA, 131072, "[kaya]")]:
         app.command("/model " + query)
         assert agent.cfg["model"] == model and agent.cfg["context_window"] == window
@@ -68,7 +69,7 @@ def test_terminal_menu_changes_connection_and_preserves_session(tmp_path, monkey
         assert "openrouter_credits" not in fresh
     app.command("/model astra")
     assert agent.provider.name == "openai-responses" and subs.route(agent.cfg) == "astra"
-    assert app.footer_parts()[0].startswith("[openai->openrouter] Astra 6.3")
+    assert app.footer_parts()[0].startswith("[openai] Astra 6.3")
     assert "model_options" not in agent.cfg and agent.cfg["reasoning_effort"] == "xhigh"
     resumed = ui.Interactive(directory, tmp_path)
     assert resumed.footer_parts()[0] == app.footer_parts()[0]
@@ -137,10 +138,10 @@ def test_browser_short_menu_routes_new_and_existing_sessions(page, tmp_path):
     page.eval("runCommand('/credits on')")
     page.wait_for("view.state.openrouter_credits === true")
     page.eval("runCommand('/model')")
-    assert page.eval(labels) == ["[google->openrouter] Neon", "[openai->openrouter] Astra 6.3", *LABELS[2:]]
+    assert page.eval(labels) == LABELS
     page.eval("document.querySelectorAll('#model-list button')[1].click()")
     page.wait_for("view.state.subscription_route === 'astra'")
-    assert page.eval("$('model').textContent").startswith("[openai->openrouter] Astra 6.3")
+    assert page.eval("$('model').textContent").startswith("[openai] Astra 6.3")
     assert page.eval("view.state.model_calls") == 0
     direct = dict(session.read_settings()["connections"]["neon"]["config"], subscription_route=None)
     d = session.create(tmp_path, interactive=True, overrides=dict(direct, connection_id="neon"))
@@ -149,3 +150,63 @@ def test_browser_short_menu_routes_new_and_existing_sessions(page, tmp_path):
     page.eval("runCommand('/model'); document.querySelector('#model-list button').click()")
     page.wait_for("view.state.subscription_route === 'neon'")
     assert page.eval("$('model').textContent").startswith("[google] Neon")
+
+
+def test_live_route_and_cumulative_spend_are_separate(tmp_path):
+    setup_menu()
+    data = session.read_settings()
+    data["agy_profile_names"] = {"three": "Third plan"}
+    session.write_settings(data)
+    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path)
+    app.command("/model neon")
+    a = app.agent
+    a.meta["fallback_usd"] = a.meta["cost_usd"] = 11.45
+    a.agy_home = "three"
+    a.agy_balances["one"] = ("exhausted", None)
+    head, _, tail = app.footer_parts()
+    assert "[google] Neon" in head and "Third plan (3/4)" in head and not tail
+    assert app.renderer.server == "Antigravity"
+    assert ui.profile_rows(a)[2] == "3  Third plan · active"
+    assert "exhausted" in ui.profile_rows(a)[0]
+    app.command("/credits on")
+    assert "[google]" in app.footer_parts()[0]
+    a.agy_home = None
+    assert a.wait_or_fallback("Gemini", None)
+    a.account({"usage": {"cost_usd": 0.14}})
+    head, _, tail = app.footer_parts()
+    assert head.startswith("[openrouter] Neon") and "$0.14 this turn" in head and not tail
+    assert ui.cost_text(a) == "$11.59 OpenRouter total"
+    assert app.renderer.server == "OpenRouter"
+
+
+def test_browser_live_profile_tools_and_paid_route(page, tmp_path):
+    setup_menu()
+    session.set_trust(tmp_path, True)
+    d = session.create(tmp_path, interactive=True)
+    page.eval("loadOverview()")
+    page.eval(f"openSession({json.dumps(d.name)})")
+    page.wait_for("view.state?.subscription_route === 'astra'")
+    page.eval("""show({type:'route', state:{...view.state, model:'google/gemini-4-neon', connection:'neon',
+      busy:true, subscription_route:'neon', service:'Antigravity', openrouter_credits:true,
+      route_detail:'Third plan (3/4) · subscription', profiles:['3  Third plan · active'],
+      account:'Antigravity',cost:'$11.45 OpenRouter total'}})""")
+    label = page.eval("$('model').textContent")
+    assert "Third plan" in label and "OpenRouter" not in label
+    page.set_viewport(390, 760)
+    assert page.eval("document.documentElement.scrollWidth <= innerWidth")
+    assert page.eval("$('model').getBoundingClientRect().right <= innerWidth")
+    page.eval("""show({type:'agy_tool',id:'a',first:true,status:'in_progress',title:'Read file',paths:[],output:''});
+      show({type:'agy_tool',id:'b',first:true,status:'completed',title:'Edit file',paths:['new.py'],output:''});
+      show({type:'agy_tool',id:'a',first:false,status:'completed',title:'Read file',paths:[],output:'<b>ok</b>'})""")
+    assert page.eval("log.querySelectorAll('.step[data-kind=tool]').length") == 2
+    assert page.eval("log.querySelector('.tool-output').textContent") == "<b>ok</b>"
+    assert page.eval("log.textContent.includes('new.py') && !log.querySelector('.tool-output b')")
+    page.eval("runCommand('/status')")
+    page.wait_for("document.querySelector('.route-status')?.textContent.includes('Third plan · active')")
+    assert "OpenRouter total" in page.eval("document.querySelector('.route-status').textContent")
+    assert page.eval("document.querySelector('.route-status').getBoundingClientRect().left >= 0")
+    page.eval("document.querySelector('.route-status button').click()")
+    page.eval("show({type:'route',state:{...view.state,paid_turn:true,route_detail:'$0.14 this turn'}})")
+    assert page.eval("$('model').textContent").startswith("[openrouter] Neon")
+    assert "$0.14 this turn" in page.eval("$('model').textContent")
+    page.eval("show({type:'turn_end',status:'replied',summary:''})")

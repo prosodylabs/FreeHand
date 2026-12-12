@@ -86,7 +86,7 @@ const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl+";
 const view = {
   cwd: undefined, overview: null, session: null, state: null, stream: null, text: null, tool: null,
   group: null, working: null, pendingRender: false, paced: new Set(), waiting: [], images: [], turnStart: 0,
-  label: "", workDescription: "", filter: "",
+  label: "", workDescription: "", filter: "", agyTools: new Map(),
   editing: null, popupItems: [], popupAt: 0, popupPick: null, drawer: null,
   userMessages: new Set(), sending: false, diag: [], sent: [], files: [], commands: [], projectsShown: 0,
   busyIds: null, changes: null, retry: null, retryTimer: null, callNodes: new Set(), assetTicket: "",
@@ -880,7 +880,7 @@ function addTool(name, args) {
     run.open = true;
   }
   const summary = el("summary");
-  const description = name === "bash" ? toolDescription(args) : "";
+  const description = name === "bash" || name === "agy" ? toolDescription(args) : "";
   const cmd = el("span", description ? "cmd description" : "cmd");
   if (description) cmd.textContent = description;
   else if (name === "bash") cmd.append(icon("prompt"), String(args.command ?? ""));
@@ -891,6 +891,8 @@ function addTool(name, args) {
   if (description) {
     box.dataset.description = description;
     summary.title = description;
+  }
+  if (description && name === "bash") {
     // Keep the executed source separate from its human-facing title, never replace or abbreviate it.
     const source = el("pre", "raw-command", String(args.command ?? ""));
     source.tabIndex = 0;
@@ -1598,7 +1600,7 @@ function contextLine(what, note, cls = "") {
 // Whether the model works on this session: here, or in another Freehand process (the terminal, another window).
 const atWork = (state) => Boolean(state && (state.busy || state.elsewhere));
 
-const FOLDS_LIVE = new Set(["model_call", "tool_start", "tool_end", "context_edit"]);
+const FOLDS_LIVE = new Set(["model_call", "agy_tool", "tool_start", "tool_end", "context_edit"]);
 
 const CALL_THROUGH = new Set(["reasoning", "text", "tool_start", "assistant", "context_edit", "turn_end", "interrupt",
   "retry_end", "transport_fallback"]);
@@ -1770,6 +1772,34 @@ function showEvent(ev) {
         closePaced(view.text);
       }
       break;
+    case "route":
+      if (!view.replaying) setState(ev.state);
+      break;
+    case "agy_permission":
+      notice(ev.message);
+      break;
+    case "agy_tool": {
+      let tool = view.agyTools.get(ev.id);
+      const label = [ev.title, ...ev.paths].join(" · ");
+      if (!tool) {
+        view.callNodes = new Set();
+        closeBlocks();
+        tool = addTool("agy", { description: label });
+        view.agyTools.set(ev.id, tool);
+      }
+      tool.box.querySelector(".cmd").textContent = label;
+      tool.box.querySelector("summary").title = label;
+      view.workDescription = ev.title;
+      if (["pending", "in_progress"].includes(ev.status)) {
+        tool.output.textContent = ev.output;
+      } else {
+        endTool(tool, { output: ev.output, status: ev.status, ok: ev.status === "completed" });
+        view.agyTools.delete(ev.id);
+        if (!view.replaying) refreshChangedSoon();
+      }
+      working(view.agyTools.size ? ev.title : "thinking");
+      break;
+    }
     case "tool_start":
       view.callNodes = new Set();
       closeBlocks();
@@ -1884,6 +1914,8 @@ function showEvent(ev) {
       working("thinking");
       break;
     case "turn_end": {
+      for (const tool of view.agyTools.values()) endTool(tool, { status: "stopped", ok: false });
+      view.agyTools.clear();
       if (ev.state && !view.replaying) setState(ev.state);
       if (["error", "stopped_usage_limit", "stopped_refusal", "context_full"].includes(ev.status)) rollbackCall();
       view.callNodes = new Set();
@@ -1986,6 +2018,7 @@ function drawHistory(history, busy = false) {
   view.retry = null;
   view.callNodes = new Set();
   view.text = view.tool = view.group = view.editing = null;
+  view.agyTools.clear();
   view.workDescription = "";
   view.paced = new Set();
   view.waiting = [];
@@ -2756,8 +2789,7 @@ async function drawService(name, fresh = false) {
 }
 
 function menuLabel(item) {
-  const paid = item.subscription && view.state?.openrouter_credits;
-  return `[${item.route}${paid ? "->openrouter" : ""}] ${item.label}`;
+  return `[${item.route}] ${item.label}`;
 }
 
 function onMenuRoute(item) {
@@ -2776,10 +2808,12 @@ function drawModel() {
   const routed = item && (next.model || onMenuRoute(item));
   const direct = !next.model && from.service === "OpenRouter API"
     && Object.keys(view.overview?.model_menu || {}).length;
-  const label = routed ? menuLabel(item) : modelLabel(model);
+  const label = !next.model && from.paid_turn ? `[openrouter] ${item?.label || modelLabel(model)}`
+    : routed ? menuLabel(item) : modelLabel(model);
   chip.replaceChildren(modelName(model, direct ? `[openrouter] ${label}` : label));
   const offered = effortsFor(model);
   if (effort && offered.length) chip.append(el("span", "effort", effortName(effort, offered)));
+  if (!next.model && from.route_detail) chip.append(el("span", "route-detail", from.route_detail));
   chip.title = [model, !(next.model || next.reasoning_effort) ? "Model and reasoning effort"
     : view.state ? "Set when the model is done, for your next message" : "For the session your message starts",
   view.state?.account || ""].filter(Boolean).join("\n");          // which key and endpoint: asked, not always said
@@ -4235,6 +4269,12 @@ async function sessionCredits(arg = "") {
 const COMMANDS = [
   ["/new", "start a new session in this folder", () => clearSession()],
   ["/model", "switch the model", (query) => pickModelAndEffort(query)],
+  ["/status", "current route, profiles and session cost", () => {
+    const st = view.state;
+    if (!st) return toast("Open a conversation to check its status.");
+    const lines = [st.model, st.account, ...(st.profiles || []), st.cost].filter(Boolean);
+    popMenu($("more"), [...lines, "-", ["Close", () => {}]], "route-status");
+  }],
   ["/credits", "paid OpenRouter fallback for this session (on or off)", sessionCredits],
   ["/effort", "reasoning effort", () => pickEffort($("model"))],
   ["/diff", "what the files changed since your last message", () => showChanges()],

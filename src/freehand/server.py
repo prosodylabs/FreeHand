@@ -671,6 +671,7 @@ class Hub:
             self.workbench.terminals.pop(terminal.id, None)
         c.emit({"type": "deleted"})                     # a page open on it elsewhere moves on, and says why
         c.closed = True
+        c.agent.close_neon()
         c.suggestions.cancel()
         with self.lock:
             self.controllers.pop(sid, None)
@@ -1276,6 +1277,11 @@ def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
     def close_workbench() -> None:
         for controller in list(hub.controllers.values()):
             controller.closed = True
+            if controller.agent._neon_client:
+                if controller.busy:
+                    controller.agent.cancel()
+                else:
+                    controller.agent.close_neon()
             controller.suggestions.cancel()
         hub.workbench.close()
         hub.html_previews.close()

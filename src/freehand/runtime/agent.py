@@ -753,6 +753,11 @@ class Agent:
         self._summary = ""                              # the reasoning summary part being streamed
         self.quota_wake = threading.Event()
         self._profile_keys: dict[str, Path | None] = {}
+        self._neon_client = None
+        self.agy_checking = False
+        self.agy_home: str | None = None
+        self.agy_balances: dict[str, tuple[str, float | None]] = {}
+        self.paid_turn_usd: float | None = None
         self._openrouter = False  # paid fallback for the remainder of one user turn
         self._compacting = False
         self._summary_request: Any = None
@@ -789,6 +794,16 @@ class Agent:
                 pass
 
     # ---- control from another thread (interactive UI) ------------------------------------------------------------ #
+    def notify_route(self) -> None:
+        homes = self.cfg.get("agy_homes") or [""]
+        profile = homes.index(self.agy_home) + 1 if isinstance(homes, list) and self.agy_home in homes else None
+        service = "Antigravity" if _subs.route(self.cfg) == "neon" else "ChatGPT"
+        self.observe("route", service="OpenRouter" if self._openrouter else service, profile=profile,
+                     paid=self._openrouter, cost_usd=self.paid_turn_usd if self._openrouter else None)
+
+    def close_neon(self) -> None:
+        _subs.neon_acp.close(self)
+
     def reset_cancel(self) -> None:
         with self._cancel_lock:
             self._cancel.clear()
@@ -1282,6 +1297,7 @@ class Agent:
             label = time.strftime("%d %b %H:%M:%S %Z", time.localtime(when))
             reason = f"{plan} quota exhausted. Paused until {label}."
             self.meta["quota_resume_at"] = when
+            self.notify_route()
             self.journal("subscription_wait", plan=plan, retry_at=when)
             self.save_transcript()
             self.save_meta()
@@ -1293,12 +1309,15 @@ class Agent:
             finally:
                 self._set_abort(None)
                 self.meta.pop("quota_resume_at", None)
+                self.notify_route()
                 self.save_meta()
             self._check_cancel()
             if now() >= when or self.cfg.get("openrouter_credits") is not True:
                 self.observe("model_call", turn=self.meta["turn"])
                 return False
         self._openrouter = True
+        self.paid_turn_usd = 0.0
+        self.notify_route()
         message = f"{plan} quota exhausted. Using paid OpenRouter for this turn."
         self.journal("subscription_fallback", plan=plan, model=self.cfg["model"], reset=reset)
         self.observe("transport_fallback", message=message)
@@ -1458,6 +1477,9 @@ class Agent:
             m["fallback_usd"] = round(m.get("fallback_usd", 0.0) + cost, 6)
             if not has_cost:
                 m["fallback_unknown"] = True
+                self.paid_turn_usd = None
+            elif self.paid_turn_usd is not None:
+                self.paid_turn_usd += cost
         m["model_calls"] += 1
         m["input_tokens"] += inp
         m["cached_tokens"] += cached
@@ -1468,6 +1490,8 @@ class Agent:
         m["last_context_tokens"] = inp
         self.context_est = None
         m["model_latency_s"] = round(m["model_latency_s"] + float(resp.get("_latency_s") or 0), 1)
+        if self._openrouter:
+            self.notify_route()
         self.journal("model_call", request=self._req, model=resp.get("model"), request_model=priced,
                      billing="openrouter" if self._openrouter else m.get("auth"),
                      **({"purpose": "compaction"} if self._compacting else {}),
@@ -1785,10 +1809,18 @@ class Agent:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
         condition is reached."""
+        self.agy_home = None
+        self.paid_turn_usd = None
+        if _subs.route(self.cfg) != "neon":
+            self.close_neon()
         try:
             return self._run_turn(interactive)
         finally:
             self._openrouter = False
+            self.agy_home = None
+            self.agy_checking = False
+            if _subs.route(self.cfg):
+                self.notify_route()
 
     def _run_turn(self, interactive: bool) -> tuple[str, str]:
         if self.cfg.get("max_cost_usd") and self.meta["cost_usd"] >= float(self.cfg["max_cost_usd"]):
@@ -1802,7 +1834,8 @@ class Agent:
             except _subs.AntigravityError as exc:
                 return "error", str(exc)
             if reply is not None:
-                self._on_stream("response.output_text.delta", {"delta": reply})
+                if self.cfg.get("agy_transport") == "print":
+                    self._on_stream("response.output_text.delta", {"delta": reply})
                 self._on_stream("response.completed", {})
                 return ("replied" if interactive else "done"), reply
         # Keep session-wide turn numbers while giving each run its own loop budget.

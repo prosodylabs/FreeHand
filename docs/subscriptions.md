@@ -57,12 +57,42 @@ Only configure accounts authorised to see that history and the workspace.
 ```json
 {
   "subscription_route": "neon",
+  "agy_transport": "acp",
   "provider": "openai-chat",
   "auth": "api_key",
   "api_base": "https://openrouter.ai/api/v1",
   "api_key_env": "OPENROUTER_API_KEY",
   "model": "google/gemini-4-neon",
   "reasoning_effort": "high"
+}
+```
+
+FreeHand starts `agy acp --sandbox` when a Neon task first needs it. This is
+separate from `freehand acp`, which lets an editor drive FreeHand. The terminal
+and browser show replies as they arrive, along with tool activity, file paths
+and output previews. FreeHand keeps raw tool events and private thinking out
+of the transcript. Cancelling stops the active ACP turn and closes its worker.
+FreeHand never grants a tool permission on your behalf. If a tool needs
+interactive approval, review the workspace in Antigravity before continuing.
+
+A matching follow-up reuses the worker. After a restart FreeHand resumes the
+saved conversation if the account and history still match. A profile change
+starts a new worker. ACP requires Google AI credits to be off in the selected
+profile's `agy` settings. FreeHand checks this before it opens a worker.
+For a CLI without ACP support, set `"agy_transport": "print"` on the Neon
+connection. Print mode returns only the final reply. FreeHand never switches
+transports automatically after an error.
+
+`/status` shows the last known balance state of each profile and any recorded
+reset times. Unchecked profiles are labelled as such. Give profiles optional
+display names in the top level of `~/.freehand/config.json`, keyed by the
+absolute directory in `agy_homes`:
+
+```json
+{
+  "agy_profile_names": {
+    "/home/me/.local/share/freehand-agy/3": "Research"
+  }
 }
 ```
 

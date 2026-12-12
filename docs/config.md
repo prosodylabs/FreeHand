@@ -73,9 +73,11 @@ Picking a model switches the current conversation and the default for new ones. 
 visible conversation text and drops provider-specific reasoning. A busy browser session applies its pick after
 the turn ends.
 
-With `/credits on`, `[google->openrouter]` and `[openai->openrouter]` mean paid fallback is allowed for this
-session. FreeHand announces an actual fallback separately. A direct `[openrouter]` session bills independently
-of the switch. Select Neon or Astra from the menu to move an older direct session to its subscription.
+`/credits on` permits paid fallback but does not switch the route. During a subscription turn, the live
+label changes from `[google]` or `[openai]` to `[openrouter]` only when FreeHand switches to paid fallback.
+The amount beside it is for this turn. `/status` shows cumulative fallback spend and the Gemini profiles.
+A direct `[openrouter]` connection bills independently of this switch. Select Neon or Astra from the menu
+to move an older direct session to its subscription.
 
 ### Models settings (web and desktop)
 

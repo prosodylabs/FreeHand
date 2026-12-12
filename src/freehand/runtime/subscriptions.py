@@ -12,10 +12,11 @@ from pathlib import Path
 from typing import Any, Iterator
 
 try:
-    from . import compaction, cooldowns, providers, shellenv
+    from . import compaction, cooldowns, neon_acp, providers, shellenv
 except ImportError:  # standalone runtime
     import compaction
     import cooldowns
+    import neon_acp
     import providers
     import shellenv
 
@@ -224,13 +225,16 @@ def select_profile(agent: Any) -> tuple[str | None, float | None]:
     for home, key, cached in _profiles(agent, homes):
         # A plan can regain quota early. Don't pause or spend credits on the strength of an old zero.
         if cached and cooldowns.recent(key, 1800):
+            agent.agy_balances[home] = ("exhausted", cached)
             resets.append(cached)
             continue
         try:
             empty, until = gemini_quota(_run(agent, ["usage", "--json"], home=home))
         except AntigravityError as exc:
+            agent.agy_balances[home] = ("unknown", None)
             unknown = exc
             continue
+        agent.agy_balances[home] = ("exhausted" if empty else "available", until)
         if cached and not until:
             cooldowns.clear(key)
         if not empty:
@@ -243,21 +247,63 @@ def select_profile(agent: Any) -> tuple[str | None, float | None]:
     return None, min((t or time.time() + 1800 for t in resets), default=None)
 
 
+def _acp(agent: Any, home: str, model: str, resume: str | None, message: str) -> dict:
+    # ACP has no per-prompt --settings override. Verify the effective setting before opening a worker.
+    settings = (Path(home) if home else Path.home()) / ".gemini/antigravity-cli/settings.json"
+    try:
+        stamp = settings.stat().st_mtime_ns
+    except FileNotFoundError:
+        stamp = None
+    except OSError:
+        raise AntigravityError("Cannot verify Antigravity settings. No prompt sent.") from None
+    identity = neon_acp.WorkerKey(home, agent._profile_keys.get(home), model, agent.cfg["workdir"], stamp)
+    client = agent._neon_client
+    if not client or client.identity != identity or client.proc.poll() is not None or client.session != resume:
+        neon_acp.close(agent)
+        try:
+            config = _run(agent, ["--output-format", "json", "-p", "/config"], home=home)
+            disabled = config["command"]["data"]["config"]["useG1Credits"] is False
+        except (AntigravityError, KeyError, TypeError):
+            disabled = False
+        if not disabled:
+            raise AntigravityError("ACP requires Google AI credits off in this profile. No prompt sent. "
+                                   "Disable them in agy /config or set agy_transport to print.")
+    try:
+        env = profile_env(home, agent.cfg.get("shell_environment_policy"))
+        return neon_acp.run(agent, env, identity, resume, message)
+    except neon_acp.ProtocolError as exc:
+        raise AntigravityError(f"Antigravity {exc} Check the workspace before retrying. "
+                               "No task was replayed.") from None
+
+
 def neon(agent: Any) -> str | None:
     """Delegate a complete text turn to Antigravity. Only a preflight zero selects OpenRouter."""
     if agent.cfg.get("project_instructions") is False:
         raise AntigravityError("Use a trusted project to run Antigravity's own agent and tools.")
     if not agent.items or agent.items[-1].get("role") != "user":
         raise AntigravityError("Antigravity needs a new user message.")
+    transport = agent.cfg.get("agy_transport", "acp")
+    if transport not in ("acp", "print"):
+        raise AntigravityError("Choose acp or print for agy_transport.")
+    if transport == "acp":
+        agent._profile_keys.clear()  # A reused worker must still belong to the same sign-in.
+    else:
+        neon_acp.close(agent)
     previous = agent.meta.get("antigravity", {})
     while True:
+        agent.agy_checking = True
+        agent.notify_route()
         home, reset = select_profile(agent)
+        agent.agy_checking = False
         if home is not None:
             break
+        neon_acp.close(agent)
         if agent.wait_or_fallback("Antigravity Gemini", reset):
             agent.meta.pop("antigravity", None)
             return None
         agent._profile_keys.clear()  # A sign-in could have changed during a multi-day wait.
+    agent.agy_home = home
+    agent.notify_route()
     effort = agent.cfg.get("reasoning_effort") or "high"
     if effort not in ("low", "medium", "high", "xhigh"):
         raise AntigravityError("Choose low, medium, high or xhigh for Antigravity Neon.")
@@ -267,9 +313,11 @@ def neon(agent: Any) -> str | None:
     history = agent.items[:-1]
     if not isinstance(message, str) or any(isinstance(item.get("content"), list) for item in history):
         raise AntigravityError("Antigravity headless accepts text only. Select direct OpenRouter for images.")
+    resume = None
     if (previous.get("home") == home and previous.get("id")
             and previous.get("prefix") == _fingerprint(agent, home, history)):
-        args.extend(["--conversation", previous["id"]])
+        resume = previous["id"]
+        args.extend(["--conversation", resume])
     elif history:
         # Hand off visible conversation, not Freehand's system prompt, tools or a model request.
         visible = [{"role": i["role"], "text": i["content"]} for i in history
@@ -281,7 +329,10 @@ def neon(agent: Any) -> str | None:
     while agent.tools_gate is not None and not agent.tools_gate.wait(0.2):
         agent._check_cancel()
     start = time.monotonic()
-    result = _run(agent, args, message, home=home)
+    if transport == "acp":
+        result = _acp(agent, home, "gemini-4-neon-" + effort, resume, message)
+    else:
+        result = _run(agent, args, message, home=home)
     reply = result.get("response")
     if not isinstance(reply, str) or not reply.strip():
         # Print mode can report SUCCESS with no text when a tool needs interactive approval.

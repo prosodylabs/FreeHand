@@ -129,6 +129,11 @@ class Conversation:
             elif kind in ("retry", "transport_fallback"):
                 # ACP chunks cannot be retracted; separate a restarted response from its partial predecessor.
                 self.text("agent_message_chunk", "\n\n[Retrying the model request; partial output may repeat.]\n\n")
+            elif kind == "agy_tool":
+                self.update(sessionUpdate="tool_call" if event["first"] else "tool_call_update",
+                            toolCallId=event["id"], title=event["title"], status=event["status"], kind="other",
+                            locations=[{"path": path} for path in event["paths"]],
+                            content=[{"type": "content", "content": {"type": "text", "text": event["output"]}}])
             elif kind == "tool_start":
                 self.start_tool(event)
             elif kind == "tool_output" and self.tool:
@@ -223,6 +228,7 @@ class Conversation:
             self.ctl.tail.set()
         if self.finished:
             self.finished.join(10)
+        self.ctl.agent.close_neon()
         self.broker.close()
         self.ctl.listeners.remove(self.event)
 

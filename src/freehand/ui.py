@@ -232,18 +232,70 @@ def menu_label(cfg: dict, menu: dict, model: str | None = None) -> str:
             return f"[openrouter] {name}"
     if not item or (not model and not on_menu_route(cfg, item)):
         return name
-    paid = item["subscription"] and cfg.get("openrouter_credits") is True
-    route = item["route"] + ("->openrouter" if paid else "")
-    return f"[{route}] {item['label']}"
+    return f"[{item['route']}] {item['label']}"
+
+
+def profile_name(agent: Agent, home: str) -> str:
+    # These are local display names, never login identifiers or addresses from agy.
+    if not hasattr(agent, "agy_names"):
+        names = session.load_settings().get("agy_profile_names")
+        agent.agy_names = names if isinstance(names, dict) else {}
+    label = agent.agy_names.get(home)
+    return " ".join(clean(label).split())[:48] if isinstance(label, str) else ""
+
+
+def profile_rows(agent: Agent) -> list[str]:
+    if subscriptions.route(agent.cfg) != "neon":
+        return []
+    rows = []
+    for i, home in enumerate(agent.cfg.get("agy_homes") or [""], 1):
+        name = profile_name(agent, home) or f"Profile {i}"
+        state, reset = agent.agy_balances.get(home, ("not checked", None))
+        if home == agent.agy_home:
+            state = "active"
+        elif reset:
+            when = time.strftime("%d %b %H:%M %Z", time.localtime(reset))
+            state = f"exhausted until {when}" if reset > time.time() else "due for recheck"
+        elif state == "not checked" and home == agent.meta.get("antigravity", {}).get("home"):
+            state = "last used"
+        rows.append(f"{i}  {name} · {state}")
+    return rows
+
+
+def route_detail(agent: Agent) -> str:
+    if agent._openrouter:
+        cost = agent.paid_turn_usd
+        return f"${cost:.2f} this turn" if cost is not None else "cost unknown this turn"
+    if agent.meta.get("quota_resume_at"):
+        return "waiting for quota"
+    if subscriptions.route(agent.cfg) == "neon":
+        homes = agent.cfg.get("agy_homes") or [""]
+        if agent.agy_checking:
+            return "checking profiles"
+        active = agent.agy_home is not None
+        home = agent.agy_home if active else agent.meta.get("antigravity", {}).get("home")
+        if home in homes:
+            label = profile_name(agent, home) or "Profile"
+            prefix = "" if active else "last: "
+            return f"{prefix}{label} ({homes.index(home) + 1}/{len(homes)}) · subscription"
+    return "subscription"
+
+
+def route_label(agent: Agent, menu: dict) -> str:
+    if agent._openrouter:
+        model = agent.cfg.get("model")
+        return "[openrouter] " + menu.get(model, {}).get("label", model)
+    return menu_label(agent.cfg, menu)
 
 
 def footer_parts(agent: Agent, menu: dict | None = None) -> tuple[str, str]:
-    """The footer around its context bar: model and effort before it, cost after."""
+    """The live route is distinct from permission to pay, and from historical spend."""
     m, cfg = agent.meta, agent.cfg
-    after = []
-    if cost_text(agent, long=False) and m.get("cost_usd", 0) >= 0.01:
-        after.append(cost_text(agent, long=False))
-    return f"{menu_label(cfg, menu or {})} · {cfg.get('reasoning_effort')}", " · ".join(after)
+    head = f"{route_label(agent, menu or {})} · {cfg.get('reasoning_effort')}"
+    if subscriptions.route(cfg):
+        return f"{head} · {route_detail(agent)}", ""
+    cost = cost_text(agent, long=False) if "fallback_usd" not in m and m.get("cost_usd", 0) >= 0.01 else ""
+    return head, cost
 
 
 def key_text(env: str) -> str:
@@ -289,20 +341,21 @@ def service_text(cfg: dict[str, Any], kind: str = "") -> str:
 NAME_A_KEY = "--api-key-env names one"     # ends what plan_text says of another address that is sent no key
 
 
+def server_name(cfg: dict) -> str:
+    return "Antigravity" if subscriptions.route(cfg) == "neon" else urlparse_host(cfg.get("api_base"))
+
+
 def plan_text(agent: Agent) -> str:
     """How this session signs its requests: which credential, and the service when it is not the provider's own
     (a gateway). Its words match /status's list of credentials, so the two never seem to disagree."""
     route = subscriptions.route(agent.cfg)
     if route:
-        plan = "ChatGPT" if route == "astra" else "Antigravity"
-        if route == "neon":
-            homes = agent.cfg.get("agy_homes") or [""]
-            home = agent.meta.get("antigravity", {}).get("home")
-            if home in homes:
-                plan += f" profile {homes.index(home) + 1}/{len(homes)}"
+        if agent._openrouter:
+            return "Using paid OpenRouter · " + route_detail(agent)
+        plan = "ChatGPT" if route == "astra" else "Antigravity · " + route_detail(agent)
         if agent.cfg.get("openrouter_credits") is True:
             return f"{plan} · paid OpenRouter fallback on"
-        return f"{plan} · OpenRouter credits off · wait for reset"
+        return f"{plan} · OpenRouter credits off"
     provider = str(agent.cfg.get("provider") or "openai-responses")
     env = str(agent.cfg.get("api_key_env") or "")
     base = str(agent.cfg.get("api_base") or "").rstrip("/")
@@ -678,6 +731,7 @@ class Renderer:
         self.retrying: str | None = None     # why the model call is being tried again, for the activity line
         self.retry_until = 0.0               # when it is tried again, for the line's countdown
         self.heard = False                   # a byte of this model call has come back
+        self.agy_tasks: dict[str, str] = {}
         self.server = "the server"           # who is waited for, by its host name
         self.tool_file: str | None = None    # where the running command's output is being written
         self._tail: tuple[Any, list[str]] = (None, [])
@@ -695,6 +749,8 @@ class Renderer:
         """What the model is doing right now, for the activity line: the reasoning step under way by its title,
         else writing, running a command, or thinking. A call tried again counts down to its next attempt and says
         why; a call nothing has come back for yet says it waits for the server (no model thinks without a byte)."""
+        if self.agy_tasks:
+            return next(reversed(self.agy_tasks.values()))
         if self.tool and self.tool[0] == "bash":
             return "Running"
         if self.retrying:
@@ -894,6 +950,7 @@ class Renderer:
 
     def __call__(self, kind: str, data: dict[str, Any]) -> None:
         if kind == "model_call":
+            self.agy_tasks.clear()
             self.settle()
             self.in_reply = False
             self.retrying, self.heard = None, False
@@ -929,6 +986,28 @@ class Renderer:
                     self.close_line()
                     if event != "response.completed":
                         self.spinner.start("thinking")
+        elif kind == "agy_tool":
+            self.heard = True
+            self.close_line()
+            label = clean(data["title"])
+            if data["paths"]:
+                label += " · " + ", ".join(self.rel(clean(path)) for path in data["paths"])
+            if data["status"] in ("pending", "in_progress"):
+                self.agy_tasks[data["id"]] = label
+                if not self.live and data["first"]:
+                    self.notice(label)
+            else:
+                self.agy_tasks.pop(data["id"], None)
+                ok = data["status"] == "completed"
+                self.notice(("✓ " if ok else data["status"] + " · ") + label, "dim" if ok else "err")
+                if data["output"]:
+                    self.output_lines(clean(data["output"]), keep=4)
+            self.phase = "thinking"
+            self.spinner.start("working" if self.agy_tasks else "thinking")
+        elif kind == "agy_permission":
+            self.notice(data["message"], "warn")
+        elif kind == "route":
+            self.server = data["service"]
         elif kind == "tool_start":
             self.settle()
             self.tool_file, self._tail = data.get("output"), (None, [])
@@ -1380,6 +1459,8 @@ class Interactive:
             self.prefill = first
 
     def open(self, session_dir: Path) -> None:
+        if hasattr(self, "agent"):
+            self.agent.close_neon()
         self.dir = session_dir
         self.agent = Agent(session_dir)
         self.agent.log_to_stderr = False
@@ -1391,7 +1472,7 @@ class Interactive:
         self.model_menu = connections.model_menu()
         self.fresh = not self.resumed or not self.agent.items
         self.renderer.workdir = Path(self.agent.cfg.get("workdir") or self.cwd)
-        self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
+        self.renderer.server = server_name(self.agent.cfg)
         self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or self.cwd))
         self.snap_warned = False
         self._said, self._said_at = "", -1                # the reply being streamed, and the items before it
@@ -1724,6 +1805,7 @@ class Interactive:
                     self.terminal_theme.set_auto(self.theme_setting not in style.PALETTES)
                     return self.loop(patch_stdout)
                 finally:
+                    self.agent.close_neon()
                     self.terminal_theme.close()
                     if self._wake_server is not None:
                         self._wake_server.close()
@@ -2472,15 +2554,20 @@ class Interactive:
         window = cfg.get("context_window")
         used = m["last_context_tokens"]
         cached = f" ({100 * m['cached_tokens'] / m['input_tokens']:.0f}% cached)" if m["input_tokens"] else ""
-        grid.add_row("Model", Text(f"{menu_label(cfg, self.model_menu)} · {cfg.get('reasoning_effort')} · "
+        grid.add_row("Model", Text(f"{route_label(self.agent, self.model_menu)} · {cfg.get('reasoning_effort')} · "
                                    f"{cfg.get('provider') or 'openai-responses'}"))
-        grid.add_row("Account", plan_text(self.agent))
+        grid.add_row("Account", Text(plan_text(self.agent)))
+        if rows := profile_rows(self.agent):
+            grid.add_row("Gemini profiles", Text("\n".join(rows)))
+            grid.add_row("Transport", str(cfg.get("agy_transport", "acp")).upper())
+        if "fallback_usd" in m:
+            grid.add_row("Paid fallback", fallback_cost(m))
         grid.add_row("Credentials", " · ".join(self.credentials()) or Text("none: /login", style="warn"))
         grid.add_row("Context", f"{used:,} tokens" + (f" of {window:,} ({100 * used / window:.0f}%)" if window else ""))
         grid.add_row("This session", f"model calls {m['model_calls']} · tool calls {m['tool_calls']} · context edits "
                                      f"{m['transcript_edits']}")
         grid.add_row("Tokens", f"in {m['input_tokens']:,}{cached} · out {m['output_tokens']:,}" +
-                     (f" · {cost_text(self.agent)}" if cost_text(self.agent) else ""))
+                     (f" · {cost_text(self.agent)}" if "fallback_usd" not in m and cost_text(self.agent) else ""))
         servers = len(mcp.servers(session.load_settings()))
         skills = len(session.skills(self.cwd, cfg.get("project_instructions", True) is not False))
         grid.add_row("Extras", f"{servers} MCP server{'s' * (servers != 1)} (/mcp) · "
@@ -2559,7 +2646,7 @@ class Interactive:
                 self.set_config("model", arg)
                 for key, value in session.model_changes(self.agent.cfg, arg).items():
                     self.set_session_config(key, value)
-                self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
+                self.renderer.server = server_name(self.agent.cfg)
                 self.set_session_config("context_window", self.agent.cfg["context_window"])
                 offered = session.model_efforts(self.agent.cfg)
                 if self.agent.cfg.get("reasoning_effort") != effort and offered:
@@ -3161,7 +3248,7 @@ class Interactive:
             return
         if before != self.agent.provider.name and self.agent.items:
             self.say("Converted the conversation for the new API. Earlier reasoning was left out.", "dim")
-        self.renderer.server = urlparse_host(cfg.get("api_base"))
+        self.renderer.server = server_name(cfg)
         for key in session.CONNECTION_SETTINGS:
             self.overrides.pop(key, None)
         self.say(f"Model: {menu_label(cfg, menu)}")
@@ -3443,7 +3530,8 @@ class JsonEvents:
             self.emit({"type": "tool_end", "name": data["name"], "result": str(data["result"])})
         elif kind == "transcript_edit":
             self.emit({"type": "context_edit", **{k: v for k, v in data.items()}})
-        elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed"):
+        elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed",
+                      "agy_tool", "agy_permission", "route"):
             self.emit({"type": kind, **data})
 
     def close_line(self) -> None:
@@ -3511,6 +3599,8 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
         if not tidied:
             stopped()
         return 130, ""
+    finally:
+        agent.close_neon()
     renderer.settle()
     renderer.close_line()
     meta = agent.meta

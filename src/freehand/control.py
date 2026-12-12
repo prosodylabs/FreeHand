@@ -49,6 +49,9 @@ def doing(event: dict[str, Any], was: dict[str, Any] | None) -> dict[str, Any] |
         return was if kind == "reasoning" and was and was["kind"] == "thinking" else {"kind": "thinking", **label}
     if kind == "text":
         return was if was and was["kind"] == "writing" else {"kind": "writing", **label}
+    if kind == "agy_tool":
+        active = event["status"] in ("pending", "in_progress")
+        return {"kind": "tool" if active else "thinking", "text": event["title"], "label": event["title"]}
     if kind == "tool_start":
         args = event.get("args") if isinstance(event.get("args"), dict) else {}
         description = args.get("description")
@@ -302,6 +305,9 @@ class Controller:
                 "retry": self.retry, "transport_notice": self.transport_notice,
                 "subscription_route": subscriptions.route(cfg),
                 "openrouter_credits": cfg.get("openrouter_credits") is True,
+                "paid_turn": self.agent._openrouter,
+                "route_detail": ui.route_detail(self.agent) if subscriptions.route(cfg) else "",
+                "profiles": ui.profile_rows(self.agent),
                 "elsewhere": bool(self.elsewhere and not self.busy),
                 "pinned": bool(info.get("pinned")), "archived": bool(info.get("archived")),
                 "model": cfg.get("model"), "reasoning_effort": cfg.get("reasoning_effort"),
@@ -311,7 +317,8 @@ class Controller:
                 "provider": cfg.get("provider") or "openai-responses", "models_scope": ui.models_scope(cfg),
                 # which saved connection it runs on: the picker keeps recent and favorite models per connection
                 "connection": cfg.get("connection_id") or "current",
-                "account": self.account(), "service": ui.service_text(cfg, str(m.get("auth") or "")),
+                "account": self.account(),
+                "service": "OpenRouter" if self.agent._openrouter else ui.service_text(cfg, str(m.get("auth") or "")),
                 "context_tokens": m.get("last_context_tokens") or 0, "context_window": cfg.get("context_window"),
                 "context_share": ui.context_share(self.agent), "cost": ui.cost_text(self.agent, long=False),
                 "model_calls": m.get("model_calls", 0),
@@ -441,6 +448,12 @@ class Controller:
                 self.emit({"type": "reasoning", "delta": d.get("delta", "")})
             elif event in ("response.output_item.done", "response.completed", "response.reasoning_summary_part.done"):
                 self.emit({"type": "block_end"})
+        elif kind == "route":
+            self.emit({"type": kind, "state": self.state()})
+        elif kind in ("agy_tool", "agy_permission"):
+            if data.get("first"):
+                self._turn_tools += 1
+            self.emit({"type": kind, **data})
         elif kind == "tool_start":
             self._turn_tools += 1
             self.emit({"type": "tool_start", "name": data["name"], "args": data["args"]})

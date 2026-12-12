@@ -12,6 +12,7 @@ def routed(tmp_path, monkeypatch, name, **extra):
     monkeypatch.setattr(subs, "login_status", lambda home: (True, None))
     cfg = dict(model=subs.ASTRA, provider=providers.RESPONSES, auth="chatgpt")
     if name == "neon":
+        extra.setdefault("agy_transport", "print")
         cfg = dict(model=subs.NEON, provider=providers.CHAT, auth="api_key",
                    api_base=subs.OPENROUTER, api_key_env=subs.KEY)
     monkeypatch.setattr(session, "load_settings", lambda: dict(cfg, subscription_route=name, **extra))

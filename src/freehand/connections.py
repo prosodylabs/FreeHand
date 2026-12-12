@@ -252,6 +252,8 @@ def choose_model(agent: Any, model: str) -> None:
         path = agent.h / "config.json"
         disk = json.loads(path.read_text(encoding="utf-8"))
         keys = (*session.CONNECTION_SETTINGS, "accounts", "model_defaults", "connection_id")
+        if subscriptions.route(fresh) != "neon":
+            agent.close_neon()
         if agent.provider.name != fresh["provider"]:
             agent.switch_api(model, fresh["provider"])
         for target in (disk, agent.cfg):
