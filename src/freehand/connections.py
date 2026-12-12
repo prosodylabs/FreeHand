@@ -39,7 +39,7 @@ def identity(config: dict) -> tuple:
     if mode == "auto" and (name != providers.RESPONSES or base != prov.api_base.rstrip("/")):
         mode = "api_key"
     return (name, base, providers.key_env(config, prov) or "", mode,
-            config.get("gateway"))
+            config.get("gateway"), config.get("subscription_route"))
 
 
 def materialize(settings: dict) -> dict:

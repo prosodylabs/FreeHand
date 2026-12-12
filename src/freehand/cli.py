@@ -1237,6 +1237,73 @@ def cmd_update(args: argparse.Namespace) -> int:
     return subprocess.call(cmd)
 
 
+def cmd_agy_profiles(args: argparse.Namespace) -> int:
+    """Keep OAuth inside agy and enrol each signed-in home independently."""
+    from freehand import session
+    from freehand.runtime import subscriptions as subs
+
+    def neon_config(data):
+        if data.get("active_connection") == args.connection:
+            return data
+        return data.get("connections", {}).get(args.connection, {}).get("config", {})
+
+    if subs.route(neon_config(session.read_settings())) != "neon":
+        print("Select a saved Neon subscription connection with --connection ID.", file=sys.stderr)
+        return 2
+    if not shutil.which("agy"):
+        print("Install agy and put it on PATH.", file=sys.stderr)
+        return 2
+    for number in range(1, 5):
+        home = Path.home() if number == 1 else Path.home() / ".local/share/freehand-agy" / str(number)
+        env = subs.profile_env(str(home))
+
+        def signed_in():
+            return home.is_dir() and subprocess.run(
+                ["agy", "login", "--status"], env=env, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL).returncode == 0
+
+        ready = signed_in()
+        if args.setup and not ready:
+            home.mkdir(parents=True, mode=0o700, exist_ok=True)
+            print(f"Profile {number}/4 — choose a distinct Google account in the browser.", flush=True)
+            if subprocess.call(["agy", "login", "--no-browser"], env=env) or not signed_in():
+                print("Sign-in incomplete. Run setup again to continue.", file=sys.stderr)
+                return 1
+            ready = True
+        with session._settings_lock():
+            data = session.read_settings()
+            cfg = neon_config(data)
+            if subs.route(cfg) != "neon":
+                return 2
+            homes = cfg.get("agy_homes", [str(Path.home())])
+            if args.setup and ready and ("agy_homes" not in cfg or str(home) not in homes):
+                if str(home) not in homes:
+                    homes = [*homes, str(home)]
+                cfg["agy_homes"] = homes
+                session.sync_connection(data)
+                session.write_settings(data)
+        state = "signed in" if ready else "needs login"
+        print(f"{number}  {state}  {'in rotation' if str(home) in homes else 'inactive'}  {home}")
+    return 0
+
+
+def cmd_connection(args: argparse.Namespace) -> int:
+    """List saved connections or select the default for new sessions."""
+    from freehand import connections, session
+    from freehand.workbench import WorkbenchError
+    try:
+        if args.id:
+            connections.mutate({"operation": "activate", "id": args.id})
+        data = connections.materialize(session.read_settings())
+    except WorkbenchError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    for cid, profile in data["connections"].items():
+        mark = "*" if cid == data["active_connection"] else " "
+        print(f"{mark} {cid}  {profile['name']}  {profile['config'].get('model') or ''}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     raw = sys.argv[1:] if argv is None else list(argv)
     if sys.platform == "win32" and not any(a in ("-h", "--help", "--version") for a in raw):
@@ -1272,6 +1339,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--api-base", help="API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat")
     parser.add_argument("--api-key-env", help="environment variable that holds the API key")
     sub = parser.add_subparsers(dest="command")
+    p = sub.add_parser("agy-profiles", help="show or set up Antigravity accounts for Neon")
+    p.add_argument("--connection", default="neon", help="Neon connection ID")
+    p.add_argument("--setup", action="store_true", help="sign in to missing profiles and enable rotation")
+    p.set_defaults(func=cmd_agy_profiles)
+    p = sub.add_parser("connection", help="list connections or select the default for new sessions")
+    p.add_argument("id", nargs="?", help="saved connection ID")
+    p.set_defaults(func=cmd_connection)
     p = sub.add_parser("login", help="Continue with ChatGPT (your ChatGPT plan), or save an API key: "
                                      "`login openai`, `login anthropic`, or sign in with `login copilot`")
     p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", *KEY_SERVICES,

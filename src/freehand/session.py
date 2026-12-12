@@ -563,6 +563,12 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     model = str((overrides or {}).get("model") or config.get("model") or "")
     config.update(model_changes(config, model))
     config.update(overrides or {})
+    if config.get("subscription_route") and (overrides or {}).get("api_base"):
+        if str(config["api_base"]).rstrip("/") != str(settings.get("api_base")).rstrip("/"):
+            # A one-off endpoint override must not inherit either subscription credentials or the fallback key.
+            config.pop("subscription_route", None)
+            config["auth"] = overrides.get("auth", "auto")
+            config["api_key_env"] = overrides.get("api_key_env")
     config.setdefault("context_window", context_window(str(config["model"])) if config.get("model") else None)
     config["reasoning_effort"] = fit_effort(config.get("reasoning_effort"), model_efforts(config))
     # Last, once the address is settled: the provider's own key only goes to the provider's own address.

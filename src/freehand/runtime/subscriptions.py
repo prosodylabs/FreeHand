@@ -79,14 +79,20 @@ def exhausted(data: dict) -> bool:
     raise AntigravityError("Cannot verify Gemini quota. Check `agy usage --json`; no paid request sent.")
 
 
-def _run(agent: Any, args: list[str], message: str | None = None, *, home: str = "") -> dict:
-    """Run the official CLI. No prompt in argv, no auth files or raw tool events in Freehand's logs."""
-    env = shellenv.filter_env(dict(os.environ), agent.cfg.get("shell_environment_policy"))
+def profile_env(home: str, policy: dict | None = None) -> dict:
+    """Use the same CLI profile for sign-in, quota checks and task execution."""
+    env = shellenv.filter_env(dict(os.environ), policy)
     env = shellenv.filter_env(env, {"ignore_default_excludes": False, "exclude": ["AGY_ADC_AUTH"]})
     if home:
         env["HOME"] = home
         for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
             env.pop(key, None)
+    return env
+
+
+def _run(agent: Any, args: list[str], message: str | None = None, *, home: str = "") -> dict:
+    """Run the official CLI. No prompt in argv, no auth files or raw tool events in Freehand's logs."""
+    env = profile_env(home, agent.cfg.get("shell_environment_policy"))
     agent._check_cancel()
     try:
         with subprocess.Popen(["agy", *args], cwd=agent.cfg["workdir"], env=env, start_new_session=True,

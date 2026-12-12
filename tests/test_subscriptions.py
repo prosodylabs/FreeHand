@@ -136,3 +136,54 @@ else:
     assert a.submit("hello") == ("replied", "done")
     assert a.meta["antigravity"]["id"] == "cid"
     assert "internal" not in json.dumps(a.items)
+
+
+def test_connection_selection(tmp_path, monkeypatch, capsys):
+    from freehand import cli, connections
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path))
+    direct = dict(provider=providers.CHAT, model=subs.NEON, api_key_env=subs.KEY, api_base=subs.OPENROUTER)
+    neon = dict(direct, subscription_route="neon", auth="api_key")
+    assert connections.identity(direct) != connections.identity(neon)
+    session.write_settings(dict(direct, active_connection="direct", connections={
+        "direct": {"name": "Direct", "config": direct}, "neon": {"name": "Neon", "config": neon}}))
+    assert cli.main(["connection", "neon"]) == 0
+    assert "* neon" in capsys.readouterr().out
+    assert subs.route(session.new_config(tmp_path, interactive=True)) == "neon"
+    cfg = session.new_config(tmp_path, interactive=True, overrides={"api_base": "http://localhost"})
+    assert not subs.route(cfg) and not cfg["api_key_env"]
+    assert cli.main(["connection", "missing"]) == 2
+    assert cli.main(["connection", "direct"]) == 0
+    assert not subs.route(session.new_config(tmp_path, interactive=True))
+
+
+def test_profile_setup_resumes_without_changing_default(tmp_path, monkeypatch):
+    from freehand import cli
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / ".freehand"))
+    neon = dict(provider=providers.CHAT, model=subs.NEON, api_key_env=subs.KEY, api_base=subs.OPENROUTER,
+                subscription_route="neon", auth="api_key")
+    session.write_settings(dict(active_connection="astra", connections={
+        "astra": {"name": "Astra", "config": {}}, "neon": {"name": "Neon", "config": neon}}))
+    signed = [str(tmp_path)]
+    monkeypatch.setattr(cli.shutil, "which", lambda _: "agy")
+
+    def check(args, env, **kwargs):
+        assert args == ["agy", "login", "--status"]
+        return cli.subprocess.CompletedProcess(args, int(env["HOME"] not in signed))
+
+    def login(args, env):
+        assert args == ["agy", "login", "--no-browser"]
+        assert env["HOME"] not in signed
+        signed.append(env["HOME"])
+        return 0
+
+    monkeypatch.setattr(cli.subprocess, "run", check)
+    monkeypatch.setattr(cli.subprocess, "call", login)
+    assert cli.main(["agy-profiles"]) == 0
+    assert len(signed) == 1
+    for _ in range(2):
+        assert cli.main(["agy-profiles", "--setup"]) == 0
+    assert len(signed) == 4
+    data = session.read_settings()
+    assert data["active_connection"] == "astra"
+    assert data["connections"]["neon"]["config"]["agy_homes"] == signed

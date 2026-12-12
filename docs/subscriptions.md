@@ -43,33 +43,19 @@ Only configure accounts authorised to see that history and the workspace.
 }
 ```
 
-By default FreeHand uses the current `agy login`. To use four accounts on Linux,
-sign in to each profile once, choosing a different account each time. Use fresh
-private directories outside your projects. Changing HOME also changes which
-personal settings and tools Antigravity can see.
+Run `freehand connection` to list saved connections. Use `freehand connection neon`
+or `freehand connection astra` to set the default for new sessions when those IDs
+are configured. Existing sessions keep their saved settings.
 
-```sh
-for n in 1 2 3 4; do
-  profile="$HOME/.local/share/freehand-agy/$n"
-  mkdir -p -m 700 "$profile"
-  env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME -u XDG_STATE_HOME \
-    HOME="$profile" agy login --no-browser || break
-done
-```
-
-Add the resulting absolute paths as an `agy_homes` array in the Neon config.
-For example, on Athena use the following paths.
-
-```json
-{
-  "agy_homes": [
-    "/home/jordan/.local/share/freehand-agy/1",
-    "/home/jordan/.local/share/freehand-agy/2",
-    "/home/jordan/.local/share/freehand-agy/3",
-    "/home/jordan/.local/share/freehand-agy/4"
-  ]
-}
-```
+Run `freehand agy-profiles` to inspect the four slots. Run
+`freehand agy-profiles --setup` on the machine that runs FreeHand to enrol
+them. Use `--connection ID` if the saved Neon connection has a different ID.
+Slot 1 uses your normal home. Slots 2–4 use private homes under
+`~/.local/share/freehand-agy/`. Their personal settings and tools may differ.
+The official CLI handles each login. Open the printed URL in a browser,
+select a distinct account, and enter the code directly in the terminal.
+Each successful sign-in updates the connection's `agy_homes` list immediately.
+Rerun setup after an interruption. Start a new Neon session after setup.
 
 Keep each directory tied to one account. FreeHand checks the last profile first,
 then the others in order. It resumes by conversation ID only when the profile,
