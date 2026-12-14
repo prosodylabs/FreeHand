@@ -1373,6 +1373,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--setup", action="store_true", help="sign in to missing profiles and enable rotation")
     p.add_argument("--refresh", action="store_true", help="discard cached resets for the next Neon turn")
     p.set_defaults(func=cmd_agy_profiles)
+    from freehand import listen
+    p = sub.add_parser("listen", help="ask Astra about short WAV clips (one paid request, no session history)")
+    p.add_argument("--via", choices=("openai", "openrouter"), required=True,
+                   help="use this service's API key, never a subscription or automatic fallback")
+    p.add_argument("-q", "--question", required=True, help="what to listen for, referring to clips in argument order")
+    p.add_argument("clips", nargs="+", type=Path, metavar="WAV", help="16-bit PCM WAV, 4 MB total")
+    p.set_defaults(func=listen.run)
     p = sub.add_parser("connection", help="list connections or select the default for new sessions")
     p.add_argument("id", nargs="?", help="saved connection ID")
     p.set_defaults(func=cmd_connection)

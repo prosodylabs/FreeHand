@@ -34,6 +34,28 @@ ChatGPT, paste an OpenAI or an Anthropic API key, or how to set up a gateway or 
 until one is there; a pasted key is typed unseen and kept in `~/.freehand/auth.json` only. `/login` brings the same
 list back at any time.
 
+## Comparing recordings
+
+To ask GPT-6.3 Astra about two performances without sending the rest of the conversation, use a separate request:
+
+```bash
+freehand listen --via openrouter -q "At which words does the second reader slow down?" a.wav b.wav
+```
+
+Choose `--via openrouter` or `--via openai` explicitly. **This is a paid API request**, not a use of the ChatGPT
+subscription. It needs the corresponding API key. A ChatGPT sign-in can list audio among the model's capabilities
+while rejecting audio on that route. The command makes no paid fallback, retry or change to your default connection.
+Availability depends on the service and account.
+
+The selected service receives the question and the WAV files in order, including metadata inside those files. Use
+short mono or stereo 16-bit PCM clips, up to 4 MB combined. For example, to extract 12 seconds without copying the
+source's tags: `ffmpeg -ss 20 -i reading.mp3 -t 12 -map_metadata -1 -ac 1 -ar 24000 -c:a pcm_s16le a.wav`.
+
+The command sends no session history, filenames, project instructions or tools. It prints a text answer without
+creating a Freehand session or trace. From inside a running terminal session, `!freehand listen …` shares that
+command line and its text result with the current model as usual, not the audio. Local shell history and the API
+provider's retention policies still apply. Merely mentioning a WAV path in a prompt never attaches the recording.
+
 ## Providers
 
 | Provider | Flag | Credentials |
