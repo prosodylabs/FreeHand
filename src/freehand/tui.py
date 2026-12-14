@@ -9,6 +9,7 @@ moves back.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import textwrap
@@ -56,6 +57,9 @@ SHORTCUTS = [("/", "commands"), ("@", "mention a file"), ("!", "shell command"),
              ("alt+↑ ↓", "your messages"), ("ctrl+l", "redraw"), ("ctrl+d", "quit")]
 MENU_ROWS = 8
 OSC = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+WEB_LINK = re.compile(r"https?://[!-~]{1,2048}")
+_LINK = re.compile(r"\[url:([a-f0-9]+)\]")
+_LINK_END = "\x1b]8;;\x1b\\"
 # Shift-, Ctrl- and Alt-Enter as terminals that tell them apart send them (CSI u, xterm's modifyOtherKeys): insert a
 # new line. prompt_toolkit reads the xterm ones as a plain Enter, which sent a half-written message.
 for _mod in "235":
@@ -130,11 +134,43 @@ def fit(text: str, width: int) -> str:
     return out + "…"
 
 
+class _LinkOutput:
+    """prompt_toolkit can repaint just the middle of a link, without either endpoint. Each painted
+    cell announces its target, but emit OSC 8 only at transitions, and never leave it on at flush."""
+
+    def __init__(self, output: Any) -> None:
+        self.output = output
+        self.active = self.pending = ""
+
+    def __getattr__(self, key: str) -> Any:
+        return getattr(self.output, key)
+
+    def write_raw(self, data: str) -> None:
+        if data.startswith("\x1b]8;id=fh-"):
+            self.pending = data
+        else:
+            self.output.write_raw(data)
+
+    def write(self, data: str) -> None:
+        if self.pending != self.active:
+            self.output.write_raw(self.pending or _LINK_END)
+            self.active = self.pending
+        self.pending = ""
+        self.output.write(data)
+
+    def flush(self) -> None:
+        if self.active:
+            self.output.write_raw(_LINK_END)
+        self.active = self.pending = ""
+        self.output.flush()
+
+
 def hold_screen(app: Application[Any]) -> None:
     """Keep the alternate screen when `app` ends: the session's apps run one after another on one fixed screen,
     and the host leaves it once, at the end. Erasing goes to the top left by absolute position: after a resize the
     terminal may have moved the cursor, and prompt_toolkit's relative moves would then draw everything askew."""
     renderer = app.renderer
+    renderer.output = _LinkOutput(renderer.output)
     reset, render = renderer.reset, renderer.render
 
     def render_unless_done(app: Any, layout: Any, is_done: bool = False) -> None:
@@ -333,8 +369,19 @@ class ScreenLog:
         if line not in self._parsed:
             if len(self._parsed) > 5000:
                 self._parsed.clear()
-            text = OSC.sub("", line.rsplit("\r", 1)[-1])     # prompt_toolkit's ANSI reads no OSC: its words stay
-            frags = [(st, t) for st, t, *_ in to_formatted_text(ANSI(text))]
+            text = line.rsplit("\r", 1)[-1]
+            frags: Fragments = []
+            at, tag = 0, ""
+            # Never pass arbitrary terminal sequences to the renderer. Rich wraps each styled link segment
+            # in its own OSC 8 pair; retain only validated web destinations, not the original parameters.
+            for match in OSC.finditer(text):
+                frags.extend((st + tag, t) for st, t, *_ in to_formatted_text(ANSI(text[at:match.start()])))
+                osc = match[0][2:].removesuffix("\x1b\\").removesuffix("\x07")
+                if osc.startswith("8;"):
+                    url = osc.split(";", 2)[-1]
+                    tag = f" [url:{url.encode().hex()}]" if WEB_LINK.fullmatch(url) else ""
+                at = match.end()
+            frags.extend((st + tag, t) for st, t, *_ in to_formatted_text(ANSI(text[at:])))
             plain = "".join(t for _, t in frags)
             end = plain.rstrip()
             join = " " if end.endswith(WRAP_SPACE) else "" if end.endswith(WRAP_JOIN) else None
@@ -530,6 +577,25 @@ class LogConsole:
             self.log.splice(self.starts[n], "".join(texts), whole=n == 0 and not preserve_view)
 
 
+def _link_cells(line: Fragments) -> Fragments:
+    """Add zero-width markers only at display time, after search, selection and copying."""
+    result: Fragments = []
+    for style, text in line:
+        match = _LINK.search(style)
+        if not match:
+            result.append((style, text))
+            continue
+        url = bytes.fromhex(match[1]).decode()
+        key = hashlib.sha256(url.encode()).hexdigest()[:16]
+        marker = ("[ZeroWidthEscape]", f"\x1b]8;id=fh-{key};{url}\x1b\\")
+        # Include the destination in the cell style: a new URL with the same label must also repaint.
+        for ch in text:
+            if get_cwidth(ch):
+                result.append(marker)
+            result.append((style, ch))
+    return result
+
+
 class LogControl(UIControl):
     def __init__(self, log: ScreenLog) -> None:
         self.log = log
@@ -539,7 +605,7 @@ class LogControl(UIControl):
             self.log.width = width
             self.log.on_width(width)
         lines = self.log.view(height)
-        return UIContent(get_line=lambda i: lines[i], line_count=len(lines))
+        return UIContent(get_line=lambda i: _link_cells(lines[i]), line_count=len(lines))
 
     def mouse_handler(self, mouse_event: MouseEvent) -> Any:
         kind, at = mouse_event.event_type, mouse_event.position

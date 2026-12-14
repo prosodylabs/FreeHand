@@ -713,3 +713,39 @@ def test_a_link_in_a_reply_reads_as_its_words_and_address_not_as_escape_codes():
     c.print("[link=https://x.example]linked[/link] words")                 # a hyperlink from anywhere else
     shown = ["".join(t for _, t in log._parse(line)).rstrip() for line in log.lines if line.strip()]
     assert shown == ["See the docs (https://example.com/docs) now.", "linked words"]
+
+
+def test_clickable_links_survive_partial_screen_paints_and_wraps():
+    from prompt_toolkit.application import Application
+    from prompt_toolkit.layout import Layout
+    from prompt_toolkit.output.vt100 import Vt100_Output
+
+    log = tui.ScreenLog()
+    console = Console(file=log, force_terminal=True, width=26, theme=style.rich_theme(DARK))
+    buf = io.StringIO()
+    output = Vt100_Output(buf, lambda: Size(rows=8, columns=26), term="xterm-256color", enable_cpr=False)
+    with create_pipe_input() as pipe:
+        app = Application(layout=Layout(log.window()), input=pipe, output=output, full_screen=True)
+        tui.hold_screen(app)
+
+        def draw(url):
+            log.splice(0, "")
+            body = ui.Md(f"See [the docs]({url}) now.")
+            console.print(ui.gutter(console, Text("  "), body), no_wrap=True, crop=False)
+            buf.seek(0)
+            buf.truncate()
+            app.renderer.render(app, app.layout)
+            return buf.getvalue()
+
+        url = "https://example.org/library/?review=pr:23&sort=recent"
+        close = "\x1b]8;;\x1b\\"
+        for address in (url, url.replace("23", "24")):
+            out = draw(address)
+            assert f";{address}\x1b\\" in out
+            assert out.count(close) >= 1 and out.rindex(close) > out.rindex(address)
+            assert "the docs" in out                                  # same label, different link must repaint
+            assert all("\x1b" not in log.plain(i) for i in range(len(log.lines)))
+            assert log.search("the docs") == (1, 1)
+            log.end_search()
+        assert "\x1b]8;" not in draw("file:///etc/example.txt")
+        assert "\x1b]8;" not in draw("sandbox:/mnt/data/report.pdf")

@@ -37,6 +37,7 @@ from rich.markdown import (
 )
 from rich.padding import Padding
 from rich.segment import Segment
+from rich.style import Style
 from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
@@ -481,7 +482,7 @@ class Md(Markdown):
                 "list_item_open": _ListItem, "table_open": _Table, "hr": _Rule}
 
     def __init__(self, text: str, code_theme: Any = "ansi_dark") -> None:
-        # show links as text and address: terminal hyperlinks (OSC 8) came out of the full screen as "8;id=…;https://…"
+        # Keep the visible address for copying and terminals without hyperlinks. _wrap links the pair before reflow.
         super().__init__(clean(text), code_theme=code_theme, hyperlinks=False)
 
 
@@ -655,6 +656,17 @@ def _wrap(self: Text, console: Console, width: int, **kwargs: Any) -> Lines:
         return _rich_wrap(self, console, width, **kwargs)
     out = Lines()
     for piece in self.split(allow_blank=True):
+        # Rich renders Markdown links as two styled spans: label (address). Attach the full target before
+        # breaking the address across rows. Leave local paths and custom URI schemes as plain text.
+        if "http" in piece.plain:
+            spans = piece.spans
+            for i, span in enumerate(spans):
+                url = piece.plain[span.start:span.end]
+                if tui.WEB_LINK.fullmatch(url) and span.style == console.get_style("markdown.link_url"):
+                    start = span.start
+                    if i and piece.plain[spans[i - 1].end:start] == " (":
+                        start = spans[i - 1].start
+                    piece.stylize(Style(link=url), start, span.end)
         lines = list(_rich_wrap(piece, console, width, **kwargs))
         if len(lines) > 1:
             source = piece.copy()
