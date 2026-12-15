@@ -141,16 +141,17 @@ class WakeServer:
             pass
 
     def close(self) -> None:
+        if self._sock is None:  # Another terminal may already own the listener for this session.
+            return
         self._stop.set()
-        if self._sock is not None:
-            try:
-                self._sock.close()
-            except OSError:
-                pass
-            self._sock = None
+        try:
+            self._sock.close()
+        except OSError:
+            pass
         if self._thread is not None:
             self._thread.join(timeout=1.5)
             self._thread = None
+        self._sock = None
         try:
             self.path.unlink(missing_ok=True)
         except OSError:

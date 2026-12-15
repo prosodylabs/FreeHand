@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 import pytest
 
-from freehand import tui, wake
+from fakes import FakeResponses, say
+from freehand import session, tui, wake
+from repl_driver import Driver, wait_until
 
 
 def test_wake_server_roundtrip_started_and_queued(tmp_path: Path):
@@ -50,3 +54,63 @@ def test_format_wake_message_tags_provenance():
     assert "not new user authorization" in msg
     assert msg.endswith("Run finished.")
     assert tui.WAKE == "\x00wake"
+
+
+@pytest.fixture
+def short_home(monkeypatch):
+    # Unix socket paths include the session ID and must fit in sockaddr_un.
+    with tempfile.TemporaryDirectory() as directory:
+        monkeypatch.setenv("FREEHAND_HOME", directory)
+        yield
+
+
+def test_idle_wake_resumes_without_a_keypress_and_keeps_draft(tmp_path, short_home):
+    srv = FakeResponses([[say("Received.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        d = session.create(tmp_path, interactive=True)
+        drv = Driver(d, tmp_path)
+        try:
+            drv.send("unfinished draft")
+            wait_until(lambda: drv.app.prompt.buffer.text == "unfinished draft")
+            assert wake.send_wake(d, "job finished", source="worker")["status"] == "started"
+            wait_until(lambda: drv.app.turns_started == 1, 3, "wake without Enter")
+            drv.wait_idle()
+            assert drv.app.prompt.buffer.text == "unfinished draft"
+            assert len(srv.requests) == 1
+            sent = srv.requests[0]["input"][0]["content"][0]["text"]
+            assert sent.endswith(wake.format_wake_message("job finished", source="worker"))
+            assert "unfinished draft" not in sent
+        finally:
+            drv.send("\x15")
+            wait_until(lambda: not drv.app.prompt.buffer.text)
+            drv.quit()
+    finally:
+        srv.close()
+
+
+def test_switch_moves_wake_listener_and_session_id(tmp_path, monkeypatch, short_home):
+    session.save_setting("api_base", "http://127.0.0.1:1")
+    d = session.create(tmp_path, interactive=True)
+    monkeypatch.setenv("FREEHAND_SESSION_ID", d.name)
+    drv = Driver(d, tmp_path)
+    try:
+        drv.send("/new\r")
+        wait_until(lambda: drv.app.dir != d and drv.app.prompt.app.is_running)
+        assert not wake.probe_wake(d)
+        assert wake.probe_wake(drv.app.dir)
+        assert os.environ["FREEHAND_SESSION_ID"] == drv.app.dir.name
+    finally:
+        drv.quit()
+
+
+def test_second_listener_cannot_unlink_first_on_close(tmp_path):
+    owner = wake.WakeServer(tmp_path, lambda _: "started")
+    other = wake.WakeServer(tmp_path, lambda _: "queued")
+    assert owner.start()
+    try:
+        assert not other.start()
+        other.close()
+        assert wake.send_wake(tmp_path, "still live")["status"] == "started"
+    finally:
+        owner.close()

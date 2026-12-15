@@ -1708,6 +1708,13 @@ class Interactive:
             self.prefill = first
 
     def open(self, session_dir: Path) -> None:
+        switching = self._wake_server is not None
+        if switching:
+            with self.queue_lock:
+                if self._wake_pending:
+                    raise OSError("Wake pending in this session; try switching again after delivery.")
+                previous, self._wake_server = self._wake_server, None
+            previous.close()
         if hasattr(self, "agent"):
             self.agent.close_neon()
         self.dir = session_dir
@@ -1726,6 +1733,8 @@ class Interactive:
         self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or self.cwd))
         self.snap_warned = False
         self._said, self._said_at = "", -1                # the reply being streamed, and the items before it
+        if switching:
+            self._listen_for_wakes()
 
     def observe(self, kind: str, data: dict[str, Any]) -> None:
         if kind == "delivered":
@@ -2071,8 +2080,7 @@ class Interactive:
         self.pt_input, self.pt_output = self.prompt.app.input, self.prompt.app.output
         self.terminal_theme = TerminalTheme(self.pt_input, self.pt_output, self.terminal_appearance)
         threading.Thread(target=self.follow_output, name="freehand-follow", daemon=True).start()
-        self._wake_server = wake.WakeServer(self.dir, self._on_wake)
-        self._wake_server.start()
+        self._listen_for_wakes()
         try:
             # Replies can arrive between prompts too; cooked mode would echo them into the conversation.
             with self.pt_input.raw_mode():
@@ -2141,6 +2149,8 @@ class Interactive:
                     self._dispatch_wake(*pending_wake)
                     continue
                 try:
+                    if not self.first:
+                        self.prompt.app.pre_run_callables.append(self._check_interrupts)
                     text, self.first = (self.first, None) if self.first else (self.prompt.read(prefill), None)
                 except KeyboardInterrupt:
                     continue
@@ -2245,6 +2255,28 @@ class Interactive:
         else:
             slot["result"] = {"cancelled": True}
         slot["event"].set()
+
+    def _listen_for_wakes(self) -> None:
+        os.environ["FREEHAND_SESSION_ID"] = self.dir.name
+
+        def receive(payload: dict[str, Any]) -> str:
+            with self.queue_lock:
+                if self._wake_server is not server:
+                    raise wake.WakeUnavailable("The terminal switched sessions.")
+                return self._on_wake(payload)
+
+        server = self._wake_server = wake.WakeServer(self.dir, receive)
+        server.start()
+
+    def _check_interrupts(self) -> None:
+        # A wake or approval may arrive between the idle checks and Application.run() starting.
+        with self._perm_lock:
+            if self._pending_permission is not None:
+                self.prompt.interrupt_for_permission()
+                return
+        with self.queue_lock:
+            if self._wake_pending:
+                self.prompt.interrupt_for_wake()
 
     def _on_wake(self, payload: dict[str, Any]) -> str:
         source = str(payload.get("source") or "external")

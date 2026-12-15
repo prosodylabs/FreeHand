@@ -864,27 +864,28 @@ class InputArea:
             self.log.offset = 0                # back to the newest output
         return self.app.run()
 
-    def interrupt_for_wake(self) -> bool:
-        """Unblock an idle prompt so Interactive.loop() can dispatch a side-chain wake event."""
-        if not self.app.is_running:
-            return False
-        self.left = self.buffer.text
-        try:
-            self.app.call_from_thread(lambda: self.app.exit(result=WAKE) if self.app.is_running else None)
-            return True
-        except Exception:
+    def _interrupt(self, result: str) -> bool:
+        # Only the prompt loop may read the draft and complete the current Application.run().
+        loop = self.app.loop
+        if not self.app.is_running or loop is None:
             return False
 
-    def interrupt_for_permission(self) -> bool:
-        """Unblock the prompt so Interactive.loop() can show a tool approval picker without losing draft text."""
-        if not self.app.is_running:
-            return False
-        self.left = self.buffer.text
+        def finish() -> None:
+            if self.app.loop is loop and self.app.is_running and not self.app.is_done:
+                self.left = self.buffer.text
+                self.app.exit(result=result)
+
         try:
-            self.app.call_from_thread(lambda: self.app.exit(result=PERMISSION) if self.app.is_running else None)
-            return True
-        except Exception:
+            loop.call_soon_threadsafe(finish)
+        except RuntimeError:  # The prompt closed between the check and the callback; loop() drains the queue.
             return False
+        return True
+
+    def interrupt_for_wake(self) -> bool:
+        return self._interrupt(WAKE)
+
+    def interrupt_for_permission(self) -> bool:
+        return self._interrupt(PERMISSION)
 
     @property
     def vim(self) -> bool:
