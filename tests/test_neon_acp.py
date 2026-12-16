@@ -5,6 +5,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -12,8 +13,9 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
-from freehand import control, export, limits, session, ui
+from freehand import control, export, limits, session, ui, wake
 from freehand.runtime import agent, neon_acp, subscriptions as subs
+from repl_driver import Driver, wait_until
 from test_subscriptions import quota, routed
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="executable fixture uses a shebang")
@@ -113,6 +115,20 @@ for line in sys.stdin:
                rawInput={"hidden": "secret_internal", "Path": "notes.txt"})
         if prompt.strip().endswith("reject_cross_resume") and home.name == "second" and sid != "conversation-second":
             send(id=req["id"], error=dict(code=-32000, message="Incompatible trajectory signature"))
+            continue
+        if prompt.strip().endswith("stall-acp"):
+            (home / "stalled").touch()
+            continue
+        if prompt.strip().endswith("quota-discussion"):
+            update("agent_message_chunk", content=text("Individual quota reached. This is a log example."))
+            send(id=req["id"], result=dict(stopReason="end_turn"))
+            continue
+        if prompt.strip().endswith("banner-after-tool"):
+            update("agent_message_chunk", content=text("Inspecting the files."))
+            update("tool_call", toolCallId="mut", kind="execute", title="Run checks", status="completed")
+            update("agent_message_chunk", content=text("⚠ Individual quota reached. Please upgrade your "))
+            update("agent_message_chunk", content=text("subscription to increase your limits. Resets in 2h3m13s."))
+            send(id=req["id"], result=dict(stopReason="end_turn"))
             continue
         if prompt == "hang":
             continue
@@ -912,3 +928,122 @@ def test_tui_busy_placeholder_reflects_queue_after_turn(tmp_path):
     assert proc.text()[0][1] == "Queue a message; it runs after this turn"
     host.queues_after_turn = False
     assert proc.text()[0][1] == "Write to the model; it reads this before its next step"
+
+
+@pytest.fixture
+def neon_terminal(neon, tmp_path, monkeypatch):
+    a, homes, _ = neon
+    monkeypatch.setattr(session, "credentials_problem", lambda cfg: None)
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "terminal"))
+    monkeypatch.setenv("FREEHAND_SESSION_ID", a.h.name)
+    # The pytest tree can exceed sockaddr_un's path limit, especially on macOS.
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        short = Path(directory) / a.h.name
+        short.symlink_to(a.h, target_is_directory=True)
+        drv = Driver(short, tmp_path)
+        try:
+            yield drv, homes[0]
+        finally:
+            if drv.app.busy:
+                drv.app.interrupt()
+                drv.wait_idle()
+            if drv.app.prompt.buffer.text:
+                drv.send("\x03")
+                wait_until(lambda: not drv.app.prompt.buffer.text)
+            drv.quit()
+
+
+def test_neon_timeout_drains_only_unsubmitted_wakes_without_enter(neon_terminal):
+    drv, home = neon_terminal
+    app = drv.app
+    app.agent.cfg["stream_idle_timeout_ms"] = 1500
+    drv.send("initial stall-acp\r")
+    wait_until(lambda: (home / "stalled").exists(), 4, "first ACP prompt")
+    drv.send("follow-up\r")
+    wait_until(lambda: "follow-up" in app.queued)
+    drv.send("unfinished draft")
+    wait_until(lambda: app.prompt.buffer.text == "unfinished draft")
+    notices = [("verse", "part one\n\n" + "α" * 5100), ("lead", "second"), ("lead", "second")]
+    for source, text in notices:
+        assert wake.send_wake(app.dir, text, source=source)["status"] == "queued"
+    wait_until(lambda: (home / "events").read_text().count("session/prompt") == 4, 6, "three fresh prompts")
+    drv.wait_idle()
+    assert "ACP timed out" in drv.out
+    assert app.prompt.buffer.text == "follow-up\n\nunfinished draft"
+    submitted = [item["content"] for item in app.agent.items if item.get("role") == "user"]
+    assert submitted[0].endswith("initial stall-acp")
+    assert submitted[1:] == [wake.format_wake_message(t, source=s) for s, t in notices]
+    assert not list((app.dir / ".state" / "wakes").glob("*.json"))
+
+
+def test_neon_quota_banner_is_not_a_successful_wake(neon_terminal):
+    drv, home = neon_terminal
+    app = drv.app
+    assert wake.send_wake(app.dir, "banner-after-tool", source="worker")["status"] == "started"
+    wait_until(lambda: app.turns_started == 1, 3)
+    drv.wait_idle()
+    assert app.agent.meta["status"] == "error"
+    assert "quota reached" in drv.out and "Worked for" not in drv.out
+    assert (home / "events").read_text().count("session/prompt") == 1
+    assert not (home.parent / "second" / "events").exists()
+    [receipt] = (app.dir / ".state" / "wakes").glob("*.unconfirmed.json")
+    assert json.loads(receipt.read_text()) == {"source": "worker", "text": "banner-after-tool"}
+    assert not app.prompt.buffer.text
+    journal = [json.loads(line) for line in (app.dir / "log/journal.jsonl").read_text().splitlines()]
+    assert any(e["kind"] == "model_call" and e["status"] == "incomplete" for e in journal)
+    assert not any(e["kind"] == "assistant" for e in journal)
+
+
+def test_neon_interrupt_holds_pending_wakes_and_never_replays_the_active_one(neon_terminal):
+    drv, home = neon_terminal
+    app = drv.app
+    receipts = app.dir / ".state" / "wakes"
+    wake.send_wake(app.dir, "active stall-acp", source="coordinator")
+    wait_until(lambda: (home / "stalled").exists(), 4)
+    assert wake.send_wake(app.dir, "never submitted", source="worker")["status"] == "queued"
+    [pending] = receipts.glob("*.pending.json")
+    assert json.loads(pending.read_text()) == {"source": "worker", "text": "never submitted"}
+    assert pending.stat().st_mode & 0o077 == 0
+    assert not app.queued and not app.take_back()
+    app.interrupt()
+    drv.wait_idle()
+    assert pending.exists() and not app.prompt.buffer.text
+    [unconfirmed] = receipts.glob("*.unconfirmed.json")
+    assert json.loads(unconfirmed.read_text())["text"] == "active stall-acp"
+    assert (home / "events").read_text().count("session/prompt") == 1
+    assert "Pending wakes saved" in drv.out
+    drv.send("continue\r")
+    wait_until(lambda: app.turns_started == 3, 4)
+    drv.wait_idle()
+    assert app.agent.items[-2]["content"] == wake.format_wake_message("never submitted", source="worker")
+    assert unconfirmed.exists() and not pending.exists()
+    assert (home / "events").read_text().count("session/prompt") == 3
+
+
+def test_neon_wake_during_successful_turn_does_not_merge_with_user_text(neon_terminal, monkeypatch):
+    drv, home = neon_terminal
+    app = drv.app
+    entered, release = threading.Event(), threading.Event()
+    acp = subs._acp
+
+    def hold(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return acp(*args, **kwargs)
+
+    monkeypatch.setattr(subs, "_acp", hold)
+    drv.send("quota-discussion\r")
+    try:
+        assert entered.wait(4)
+        assert wake.send_wake(app.dir, "notice", source="worker")["status"] == "queued"
+        drv.send("ordinary follow-up\r")
+        wait_until(lambda: "ordinary follow-up" in app.queued)
+    finally:
+        release.set()
+    wait_until(lambda: (home / "events").exists() and (home / "events").read_text().count("session/prompt") == 3, 5)
+    drv.wait_idle()
+    assert app.agent.items[1]["content"] == "Individual quota reached. This is a log example."
+    messages = [item["content"] for item in app.agent.items if item.get("role") == "user"]
+    assert len(messages) == 3
+    assert "ordinary follow-up" in messages and wake.format_wake_message("notice", source="worker") in messages
+    assert not app.prompt.buffer.text

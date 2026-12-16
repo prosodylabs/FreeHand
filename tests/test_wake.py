@@ -114,3 +114,43 @@ def test_second_listener_cannot_unlink_first_on_close(tmp_path):
         assert wake.send_wake(tmp_path, "still live")["status"] == "started"
     finally:
         owner.close()
+
+
+def test_resume_only_dispatches_never_submitted_receipts_in_order(tmp_path, short_home):
+    srv = FakeResponses([[say("one")], [say("two")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        d = session.create(tmp_path, interactive=True)
+        inbox = d / ".state" / "wakes"
+        unconfirmed = wake.Notice("worker", "may have changed files").save(inbox).claim()
+        first = wake.Notice("worker", "first\n\nnotice").save(inbox)
+        bad = inbox / "0.pending.json"
+        bad.write_text("{")
+        second = wake.Notice("worker", "second").save(inbox)
+        drv = Driver(d, tmp_path)
+        try:
+            wait_until(lambda: drv.app.turns_started == 2, 4)
+            drv.wait_idle()
+            assert len(srv.requests) == 2
+            assert srv.requests[0]["input"][-1]["content"][0]["text"].endswith(first.message)
+            assert srv.requests[1]["input"][-1]["content"][0]["text"] == second.message
+            assert "may have changed files" not in json.dumps(srv.requests)
+            assert "Could not recover wake" in drv.out and "Unconfirmed wakes" in drv.out
+            assert set(inbox.iterdir()) == {unconfirmed, bad}
+        finally:
+            drv.quit()
+    finally:
+        srv.close()
+
+
+def test_wake_rejected_before_ack_if_it_cannot_be_saved(tmp_path, short_home):
+    session.save_setting("api_base", "http://127.0.0.1:1")
+    d = session.create(tmp_path, interactive=True)
+    drv = Driver(d, tmp_path)
+    try:
+        (d / ".state" / "wakes").touch()
+        with pytest.raises(wake.WakeUnavailable):
+            wake.send_wake(d, "failed receipt")
+        assert not drv.app._wake_pending and not drv.app.turns_started
+    finally:
+        drv.quit()

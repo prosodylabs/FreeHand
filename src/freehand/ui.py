@@ -1682,7 +1682,8 @@ class Interactive:
         self.turn_t0 = 0.0
         self.queued: list[str] = []
         self.queue_lock = threading.RLock()
-        self._wake_pending: deque[tuple[str, str]] = deque()
+        self._wake_pending: deque[wake.Notice] = deque()
+        self._wake_paused = False
         self._wake_server: wake.WakeServer | None = None
         self._perm_lock = threading.RLock()
         self._pending_permission: dict[str, Any] | None = None
@@ -1711,8 +1712,10 @@ class Interactive:
         switching = self._wake_server is not None
         if switching:
             with self.queue_lock:
-                if self._wake_pending:
+                if self._wake_pending and not self._wake_paused:
                     raise OSError("Wake pending in this session; try switching again after delivery.")
+                self._wake_pending.clear()  # paused receipts stay with the old session
+                self._wake_paused = False
                 previous, self._wake_server = self._wake_server, None
             previous.close()
         if hasattr(self, "agent"):
@@ -1870,6 +1873,11 @@ class Interactive:
                 note += " · ↑ takes it back"
             out += [("class:rule", "\n" + PIPE + "  "), ("class:accent", "↳ "),
                     ("class:dim", tui.fit(first, max(width - 8 - len(note), 12)) + note)]
+        with self.queue_lock:
+            for notice in self._wake_pending:
+                first = notice.display.splitlines()[0]
+                out += [("class:rule", "\n" + PIPE + "  "), ("class:accent", "↳ "),
+                        ("class:dim", tui.fit(first, max(width - 26, 12)) + " · after this turn")]
         return out
 
     @property
@@ -2143,10 +2151,10 @@ class Interactive:
                     self._resolve_permission()
                     continue
                 with self.queue_lock:
-                    pending_wake = self._wake_pending.popleft() if self._wake_pending else None
+                    pending_wake = self._wake_pending.popleft() if self._wake_ready() else None
                 if pending_wake is not None:
                     self.prefill = prefill
-                    self._dispatch_wake(*pending_wake)
+                    self._dispatch_wake(pending_wake)
                     continue
                 try:
                     if not self.first:
@@ -2168,10 +2176,6 @@ class Interactive:
                     continue
                 if text == tui.WAKE:
                     self.prefill = self.prompt.left
-                    with self.queue_lock:
-                        ev = self._wake_pending.popleft() if self._wake_pending else None
-                    if ev is not None:
-                        self._dispatch_wake(*ev)
                     continue
                 if text == tui.PERMISSION:
                     self.prefill = self.prompt.left
@@ -2265,8 +2269,21 @@ class Interactive:
                     raise wake.WakeUnavailable("The terminal switched sessions.")
                 return self._on_wake(payload)
 
-        server = self._wake_server = wake.WakeServer(self.dir, receive)
-        server.start()
+        with self.queue_lock:
+            server = self._wake_server = wake.WakeServer(self.dir, receive)
+            if not server.start():
+                return  # Only the socket owner may recover pending receipts.
+            directory = self.dir / ".state" / "wakes"
+            if any(directory.glob("*.unconfirmed.json")):
+                self.renderer.notice(f"Unconfirmed wakes in {directory}; check before retrying.", "warn")
+            for path in sorted(directory.glob("*.pending.json")):
+                try:
+                    self._wake_pending.append(wake.Notice.load(path))
+                except (OSError, ValueError) as exc:
+                    self.renderer.notice(f"Could not recover wake from {path}: {exc}", "err")
+
+    def _wake_ready(self) -> bool:
+        return bool(self._wake_pending) and not self.busy and not self._wake_paused
 
     def _check_interrupts(self) -> None:
         # A wake or approval may arrive between the idle checks and Application.run() starting.
@@ -2275,37 +2292,34 @@ class Interactive:
                 self.prompt.interrupt_for_permission()
                 return
         with self.queue_lock:
-            if self._wake_pending:
+            if self._wake_ready():
                 self.prompt.interrupt_for_wake()
 
     def _on_wake(self, payload: dict[str, Any]) -> str:
-        source = str(payload.get("source") or "external")
-        text = str(payload.get("text") or "").strip()
-        model_text = wake.format_wake_message(text, source=source)
-        display = f"[wake · {source}] {text}"
+        notice = wake.Notice(str(payload.get("source") or "external"), str(payload.get("text") or "").strip())
         with self.queue_lock:
-            if self.busy:
-                self.queued.append(display)
-                self.sent_as[display] = model_text
-                self.agent.queue_message(model_text)
+            if self.busy and not self.queues_after_turn:
+                self.queued.append(notice.display)
+                self.sent_as[notice.display] = notice.message
+                self.agent.queue_message(notice.message)
                 return "queued"
-            self._wake_pending.append((source, text))
+            # ACP cannot steer. Never mix its wakes into editable drafts when the active turn fails.
+            self._wake_pending.append(notice.save(self.dir / ".state" / "wakes"))
+            if len(self._wake_pending) > 1 or not self._wake_ready():
+                return "queued"
         if self.prompt is not None:
             self.prompt.interrupt_for_wake()
         return "started"
 
-    def _dispatch_wake(self, source: str, text: str) -> None:
-        model_text = wake.format_wake_message(text, source=source)
-        display = f"[wake · {source}] {text}"
-        with self.queue_lock:
-            if self.busy:
-                self.queued.append(display)
-                self.sent_as[display] = model_text
-                self.agent.queue_message(model_text)
-                return
-        self.renderer.notice(f"Wake · {source}", "info")
-        self.renderer.user(display, [])
-        self.start_turn(model_text, [])
+    def _dispatch_wake(self, notice: wake.Notice) -> None:
+        try:
+            receipt = notice.claim()
+        except OSError as exc:
+            self.renderer.notice(f"Wake not sent; check {notice.pending}: {exc}", "err")
+            return
+        self.renderer.notice(f"Wake · {notice.source}", "info")
+        self.renderer.user(notice.display, [])
+        self.start_turn(notice.message, [], receipt=receipt)
 
     def handle(self, text: str) -> str | None:
         stripped = text.strip()
@@ -2423,20 +2437,30 @@ class Interactive:
                 for c in usercommands.available(self.cwd, project=self.trusted(), taken=COMMANDS)}
         return {**COMMANDS, **mine}
 
-    def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None) -> None:
+    def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None, *,
+                   receipt: Path | None = None) -> None:
         self.agent.reset_cancel()
-        self.busy, self.stopping, self.quit_requested = True, False, False
+        with self.queue_lock:
+            self._wake_paused = False
+            self.busy, self.stopping, self.quit_requested = True, False, False
         self.turns_started += 1
         self.turn_t0 = time.time()
         self.renderer.stream_chars = 0
 
         def work() -> None:
+            unconfirmed = receipt
             try:
                 message: str | None = text
                 attached = images or []
                 while message:
                     if not self.send(message, attached):
                         break
+                    if unconfirmed is not None:
+                        try:
+                            unconfirmed.unlink()
+                        except OSError as exc:
+                            self.renderer.notice(f"Wake delivered but receipt remains: {exc}", "warn")
+                        unconfirmed = None
                     attached = []
                     with self.queue_lock:
                         leftovers = self.agent.take_inbox()   # sent after the model's last step: the next message
@@ -2448,10 +2472,19 @@ class Interactive:
             finally:
                 with self.queue_lock:
                     self.return_pending()
+                    if unconfirmed is not None:
+                        self.renderer.notice(f"Wake unconfirmed; check {unconfirmed} before retrying.", "warn")
+                    if self.stopping and self._wake_pending:
+                        self._wake_paused = True
+                        self.renderer.notice("Pending wakes saved until your next turn or session resume.", "warn")
                     self.stopping = False
                     self.renderer.close_line()
                     self.busy = False
-                self.refresh()
+                    if self._wake_ready() and self.prompt is not None:
+                        # The next read will redraw. Invalidating the closing prompt races its event loop.
+                        self.prompt.interrupt_for_wake()
+                    else:
+                        self.refresh()
 
         self.worker = threading.Thread(target=work, name="freehand-turn", daemon=True)
         self.worker.start()

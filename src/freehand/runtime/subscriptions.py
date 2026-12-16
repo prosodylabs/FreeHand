@@ -1054,7 +1054,14 @@ def neon(agent: Any) -> str | None:
     cached = usage.get("cache_read_tokens") or 0
     # Antigravity turnUsage reports uncached inputTokens separately from cachedReadTokens; Freehand expects total input.
     total_in = (raw_in + cached) if isinstance(raw_in, int) else (cached or None)
-    agent.account({"model": model_id, "status": "completed", "_latency_s": time.monotonic() - start,
+    # ACP sometimes sends a terminal quota banner followed by end_turn. It is not a successful reply,
+    # nor is streamed text a trusted RPC error authorising a retry or a paid fallback.
+    quota_banner = transport == "acp" and re.search(
+        r"(?:^|\n)⚠\ufe0f? Individual quota reached\. Please upgrade your subscription to increase your limits\. "
+        r"Resets in (?:[0-9]+[hms] *)+\.\s*\Z", reply
+    )
+    agent.account({"model": model_id, "status": "incomplete" if quota_banner else "completed",
+                   "_latency_s": time.monotonic() - start,
                    "usage": {"input_tokens": total_in, "output_tokens": usage.get("output_tokens"),
                              "context_tokens": usage.get("context_used"),
                              "input_tokens_details": {"cached_tokens": cached if cached else None},
@@ -1066,6 +1073,10 @@ def neon(agent: Any) -> str | None:
                       status=tool.get("status", "completed"), paths=tool.get("paths") or [],
                       **({"command": tool["command"]} if tool.get("command") else {}),
                       **({"diff": tool["diff"]} if tool.get("diff") else {}))
+    if quota_banner:
+        neon_acp.close(agent)
+        raise AntigravityError(f"{quota_banner.group().strip()} Check the workspace before retrying. "
+                               "No task was replayed.")
     agent.items.append({"role": "assistant", "content": reply})
     agent.journal("assistant", text=reply)
     agent.edited_pending = False

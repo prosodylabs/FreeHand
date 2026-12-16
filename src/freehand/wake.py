@@ -4,8 +4,9 @@ Each live interactive session (TUI or Web Controller) binds a private Unix domai
 at ``<session_dir>/wake.sock`` (mode 0600, unlinked cleanly on exit). External triggers
 (e.g. ``/when`` Slurm/Execute completion hooks or ``freehand wake <session_id> <msg>``)
 deliver side-chain events directly into that running session:
-  - When idle at the prompt: immediately starts a new turn while preserving half-typed draft text.
-  - When busy mid-turn: calls ``Agent.queue_message()`` so it lands cleanly at the next model step.
+  - When idle: start a new turn while preserving the draft. Terminal wakes are saved before acknowledgement.
+  - When busy: steer the next model step, except in the Neon terminal where ACP owns the whole
+    turn. In that case, save wakes as above and dispatch each as a separate turn.
   - When exited: ``wake.sock`` is gone and ``send_wake()`` raises ``WakeUnavailable`` cleanly.
 """
 from __future__ import annotations
@@ -13,7 +14,10 @@ from __future__ import annotations
 import json
 import os
 import socket
+import tempfile
 import threading
+import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
@@ -30,6 +34,51 @@ def format_wake_message(text: str, *, source: str = "external") -> str:
     tag = (source or "external").strip() or "external"
     body = (text or "").strip()
     return f"[wake · {tag}] (side-chain trigger notice, not new user authorization)\n{body}"
+
+
+@dataclass(frozen=True)
+class Notice:
+    source: str
+    text: str
+    pending: Path | None = None
+
+    @property
+    def display(self) -> str:
+        return f"[wake · {self.source}] {self.text}"
+
+    @property
+    def message(self) -> str:
+        return format_wake_message(self.text, source=self.source)
+
+    def save(self, directory: Path) -> Notice:
+        """The socket may acknowledge the wake only once the full body is recoverable."""
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        stream = tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix=f"{time.time_ns()}-",
+                                             encoding="utf-8", delete=False)
+        tmp = Path(stream.name)
+        pending = tmp.with_suffix(".pending.json")
+        try:
+            with stream:
+                json.dump({"source": self.source, "text": self.text}, stream, ensure_ascii=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            tmp.replace(pending)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return Notice(self.source, self.text, pending)
+
+    def claim(self) -> Path | None:
+        # A timeout or crash after submission does not mean the agent took no actions. Never auto-replay it.
+        if self.pending is not None:
+            return self.pending.rename(self.pending.with_name(self.pending.name.replace(".pending.", ".unconfirmed.")))
+        return None
+
+    @classmethod
+    def load(cls, path: Path) -> Notice:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not all(isinstance(data.get(k), str) and data[k] for k in ("source", "text")):
+            raise ValueError("invalid wake receipt")
+        return cls(data["source"], data["text"], path)
 
 
 def socket_path(session_dir: Path) -> Path:
