@@ -1882,6 +1882,7 @@ function showEvent(ev) {
     case "route":
       if (!view.replaying) setState(ev.state);
       break;
+    case "agy_wake_unconfirmed":
     case "agy_permission":
       notice(ev.message);
       break;

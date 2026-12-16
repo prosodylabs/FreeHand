@@ -5,8 +5,8 @@ at ``<session_dir>/wake.sock`` (mode 0600, unlinked cleanly on exit). External t
 (e.g. ``/when`` Slurm/Execute completion hooks or ``freehand wake <session_id> <msg>``)
 deliver side-chain events directly into that running session:
   - When idle: start a new turn while preserving the draft. Terminal wakes are saved before acknowledgement.
-  - When busy: steer the next model step, except in the Neon terminal where ACP owns the whole
-    turn. In that case, save wakes as above and dispatch each as a separate turn.
+  - When busy: steer the running response. Neon uses a second prompt on the same ACP session;
+    notices not claimed by that transport remain pending for a separate turn.
   - When exited: ``wake.sock`` is gone and ``send_wake()`` raises ``WakeUnavailable`` cleanly.
 """
 from __future__ import annotations
@@ -17,6 +17,7 @@ import socket
 import tempfile
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -79,6 +80,21 @@ class Notice:
         if not isinstance(data, dict) or not all(isinstance(data.get(k), str) and data[k] for k in ("source", "text")):
             raise ValueError("invalid wake receipt")
         return cls(data["source"], data["text"], path)
+
+
+def claim_for_acp(pending: deque[Notice]) -> tuple[str, Path] | None:
+    """The caller holds the UI queue lock. Mark uncertain before the first byte can reach agy."""
+    if not pending:
+        return None
+    notice = pending[0]
+    try:
+        receipt = notice.claim()
+    except OSError:
+        return None  # idle dispatch handles a missing/unwritable receipt separately
+    if receipt is None:
+        return None
+    pending.popleft()
+    return notice.message, receipt
 
 
 def socket_path(session_dir: Path) -> Path:

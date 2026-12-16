@@ -1135,6 +1135,10 @@ class Renderer:
         elif kind == "agy_plan":
             self.heard = True
             self.agy_plan = list(data.get("entries") or [])
+        elif kind == "agy_wake":
+            self.user(data["text"])
+        elif kind == "agy_wake_unconfirmed":
+            self.notice(data["message"], "warn")
         elif kind == "agy_permission":
             self.notice(data["message"], "warn")
         elif kind == "agy_permission_resolved":
@@ -1726,6 +1730,7 @@ class Interactive:
         self.agent.login_hint = "/login"           # a failed sign-in is fixed from here, without leaving
         self.agent.observer = self.observe
         self.agent.permission_handler = self._request_permission
+        self.agent.take_acp_wake = self._take_acp_wake
         self.agent.steerable = True                # someone types here: a message can steer a running response
         hooks.attach(self.agent, session_dir, self.cwd)
         self.resumed = bool(self.agent.start())
@@ -1877,7 +1882,7 @@ class Interactive:
             for notice in self._wake_pending:
                 first = notice.display.splitlines()[0]
                 out += [("class:rule", "\n" + PIPE + "  "), ("class:accent", "↳ "),
-                        ("class:dim", tui.fit(first, max(width - 26, 12)) + " · after this turn")]
+                        ("class:dim", tui.fit(first, max(width - 26, 12)) + " · wake pending")]
         return out
 
     @property
@@ -2303,13 +2308,19 @@ class Interactive:
                 self.sent_as[notice.display] = notice.message
                 self.agent.queue_message(notice.message)
                 return "queued"
-            # ACP cannot steer. Never mix its wakes into editable drafts when the active turn fails.
+            # Only the ACP prompt loop can claim a live wake. Never put it in an editable draft.
             self._wake_pending.append(notice.save(self.dir / ".state" / "wakes"))
             if len(self._wake_pending) > 1 or not self._wake_ready():
                 return "queued"
         if self.prompt is not None:
             self.prompt.interrupt_for_wake()
         return "started"
+
+    def _take_acp_wake(self) -> tuple[str, Path] | None:
+        with self.queue_lock:
+            if self.stopping or self._wake_paused:
+                return None
+            return wake.claim_for_acp(self._wake_pending)
 
     def _dispatch_wake(self, notice: wake.Notice) -> None:
         try:

@@ -221,6 +221,8 @@ class Controller:
         self.agent.log_to_stderr = False
         self.agent.observer = self.observe
         self.agent.permission_handler = self._request_permission
+        self.agent.take_acp_wake = self._take_acp_wake
+        self._wake_pending: deque[wake.Notice] = deque()
         self.agent.steerable = True                # someone types here: a message can steer a running response
         self._pending_permission: dict[str, Any] | None = None
         hooks.attach(self.agent, session_dir, cwd)
@@ -259,7 +261,6 @@ class Controller:
         self.mcp_names: list[str] | None = None
         self.mcp_refresh: str | None = None
         self._wake_server = wake.WakeServer(self.dir, self._on_wake)
-        self._wake_server.start()
         self.suggestions = Suggestions(self.dir / ".state" / "suggestion.json", self.publish_suggestion)
         try:
             marker = json.loads((self.dir / ".state" / "workbench.json").read_text(encoding="utf-8"))
@@ -267,6 +268,15 @@ class Controller:
             marker = {}
         self.suggestion_turn = (marker.get("turn_id") if isinstance(marker, dict)
                                 and marker.get("outcome") in ("replied", "done") else None)
+        with self.lock:
+            if self._wake_server.start():
+                # Opening a browser tab alone must not run a model. Recover on the next active turn.
+                directory = self.dir / ".state" / "wakes"
+                for path in sorted(directory.glob("*.pending.json")):
+                    try:
+                        self._wake_pending.append(wake.Notice.load(path))
+                    except (OSError, ValueError):
+                        self.emit({"type": "agy_wake_unconfirmed", "message": f"Cannot recover wake: {path}"})
         threading.Thread(target=self.watch, name="freehand-watch", daemon=True).start()
 
     # ---- what listeners get --------------------------------------------------------------------------------------- #
@@ -499,6 +509,10 @@ class Controller:
             self.emit({"type": "compaction", "note": ui.compaction_note(data), "state": self.state()})
         elif kind == "transcript_edit":
             self.emit({**edit_event(data, data.get("when") == "between turns"), "state": self.state()})
+        elif kind == "agy_wake":
+            self.emit({"type": "user", "text": data["text"], "images": 0, "queued": True})
+        elif kind == "agy_wake_unconfirmed":
+            self.emit({"type": kind, **data})
         elif kind == "delivered":
             text = str(data.get("text", ""))
             with self.lock:
@@ -558,11 +572,26 @@ class Controller:
         threading.Thread(target=read, name="freehand-tail", daemon=True).start()
 
     # ---- turns ---------------------------------------------------------------------------------------------------- #
-    def _on_wake(self, payload: dict[str, Any]) -> str:
-        msg = wake.format_wake_message(str(payload.get("text") or ""), source=str(payload.get("source") or "external"))
-        return self.send(msg, mode="steer")
+    def _take_acp_wake(self) -> tuple[str, Path] | None:
+        with self.lock:
+            if self.stopping or self.closed:
+                return None
+            return wake.claim_for_acp(self._wake_pending)
 
-    def send(self, text: str, images: list[tuple[str, bytes]] | None = None, mode: str = "steer") -> str:
+    def _on_wake(self, payload: dict[str, Any]) -> str:
+        notice = wake.Notice(str(payload.get("source") or "external"), str(payload.get("text") or "").strip())
+        with self.lock:
+            if self.closed:
+                raise wake.WakeUnavailable("Session closed.")
+            if subscriptions.route(self.agent.cfg) == "neon" and not self.agent._openrouter:
+                if self.busy:
+                    self._wake_pending.append(notice.save(self.dir / ".state" / "wakes"))
+                    return "queued"
+                return self.send(notice.message, notice=notice)
+            return self.send(notice.message)
+
+    def send(self, text: str, images: list[tuple[str, bytes]] | None = None, mode: str = "steer", *,
+             notice: wake.Notice | None = None) -> str:
         """Start a turn, steer the running one, or defer a separate turn until it finishes.
         Returns "started" or "queued". Raises ControlError when there is nothing to sign a request with."""
         if mode not in ("steer", "queue"):
@@ -591,13 +620,22 @@ class Controller:
             problem = session.credentials_problem(self.agent.cfg)
             if problem:
                 raise ControlError(problem)
+            # A rejected socket request must not leave a pending receipt that could run on resume.
+            if notice and notice.pending is None:
+                notice = notice.save(self.dir / ".state" / "wakes")
+                if self._wake_pending:
+                    self._wake_pending.append(notice)
+                    notice = self._wake_pending.popleft()
+                    text = notice.message
+            receipt = notice.claim() if notice else None
             self.invalidate_suggestion()
             self.agent.reset_cancel()
             self.stopping = False
             self.busy = True
             self.asked_at = time.time()
         self.emit({"type": "user", "text": text, "images": len(images or []), "n": len(self.asked())})
-        self.worker = threading.Thread(target=self.work, args=(text, images or []), name="freehand-turn", daemon=True)
+        self.worker = threading.Thread(target=self.work, args=(text, images or [], receipt),
+                                       name="freehand-turn", daemon=True)
         self.worker.start()
         return "started"
 
@@ -651,12 +689,19 @@ class Controller:
         """The messages the person sent as turns (not the ones delivered mid-turn), oldest first."""
         return [e for e in export.timeline(self.dir) if e["kind"] == "user" and not e.get("queued")]
 
-    def work(self, text: str, images: list[tuple[str, bytes]]) -> None:
+    def work(self, text: str, images: list[tuple[str, bytes]], receipt: Path | None = None) -> None:
         try:
             message: str | None = text
             while message:
                 if not self.turn(message, images):
                     break
+                if receipt is not None:
+                    try:
+                        receipt.unlink()
+                    except OSError:
+                        pass  # the surviving receipt is reported in finally
+                    else:
+                        receipt = None
                 with self.lock:
                     leftovers = self.agent.take_pending(limit=1)
                     message, parts = leftovers[0] if leftovers else (None, [])
@@ -679,6 +724,9 @@ class Controller:
                 self.tail.set()
             with self.lock:
                 self.mine()
+                if receipt is not None:
+                    self.emit({"type": "agy_wake_unconfirmed", "message": f"Check {receipt} before retrying."})
+                resume_wakes = not self.stopping and not self.closed
                 self.busy = False
                 self.stopping = False
                 if self.deferred:
@@ -697,6 +745,15 @@ class Controller:
                 if stopped is not None:
                     self.emit({**stopped, "state": state})
                 self.emit({"type": "idle", "state": state, **({"problem": problem} if problem else {})})
+                if resume_wakes and self._wake_pending and not self.busy:
+                    # No live prompt claimed it (late arrival, print transport or steering opted out).
+                    notice = self._wake_pending.popleft()
+                    try:
+                        self.send(notice.message, notice=notice)
+                    except (ControlError, OSError) as exc:
+                        if notice.pending and notice.pending.exists():
+                            self._wake_pending.appendleft(notice)
+                        self.emit({"type": "agy_wake_unconfirmed", "message": f"Wake not sent: {exc}"})
 
     def apply_pending(self) -> str | None:
         """The model or effort chosen while the turn ran, set now that it is over (what could not be, said)."""

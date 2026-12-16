@@ -381,9 +381,16 @@ class Client:
         self.close()
 
     def _call(self, agent: Any, method: str, params: dict, update: Any = None,
-              children: _ChildProgress | None = None) -> dict:
+              children: _ChildProgress | None = None, wakes: dict[int, tuple[str, Path]] | None = None) -> dict:
         self.sequence += 1
-        self._send(id=self.sequence, method=method, params=params)
+        primary = self.sequence
+        outstanding = {primary}
+        latest_id = 0
+        latest: dict | None = None
+        take_wake = agent.take_acp_wake if wakes is not None else None
+        if agent.cfg.get("mid_turn_steering") in (False, "off"):
+            take_wake = None
+        self._send(id=primary, method=method, params=params)
         timeout = float(agent.cfg.get("stream_idle_timeout_ms") or 300000) / 1000 if update else 35
         deadline = time.monotonic() + timeout
         while True:
@@ -394,6 +401,21 @@ class Client:
                     raise ProtocolError(f"ACP timed out during {method}.")
                 agent.journal("agy_subagent_progress", remaining_s=round(remaining, 3))
                 deadline = time.monotonic() + remaining
+            # The prompt thread is the only writer. Drain buffered replies first: an already finished
+            # turn must leave the notice for normal idle dispatch. Never steer during session setup.
+            if take_wake and wakes is not None and self.inbox.empty():
+                wake = take_wake()
+                if wake is not None:
+                    text, receipt = wake
+                    agent.acp_receipts.add(receipt)
+                    self.sequence += 1
+                    outstanding.add(self.sequence)
+                    wakes[self.sequence] = wake
+                    agent._check_cancel()
+                    self._send(id=self.sequence, method=method, params={
+                        "sessionId": self.session, "prompt": [{"type": "text", "text": text}],
+                    })
+                    agent.observe("agy_wake", text=text)
             try:
                 msg = self.inbox.get(timeout=0.15)
             except queue.Empty:
@@ -443,17 +465,39 @@ class Client:
                         deadline = time.monotonic() + timeout
                         update(item)
                 continue
-            if msg.get("id") != self.sequence:
+            key = msg.get("id")
+            if type(key) is not int or key not in outstanding:
                 continue
+            outstanding.remove(key)
             if "error" in msg:
                 err = msg.get("error") if isinstance(msg.get("error"), dict) else {}
                 code = err.get("code") if isinstance(err.get("code"), int) else None
+                if key != primary and code in (-32601, -32602) and wakes is not None:
+                    # A peer rejecting the extra prompt must not cancel the original request. Leave
+                    # the receipt for review, and defer later notices to the next turn.
+                    wakes.pop(key)
+                    take_wake = None
+                    if outstanding:
+                        continue
+                    if latest is not None:
+                        return latest
                 detail = _sanitize_error(err.get("message"))
                 suffix = f": {detail}" if detail else "."
                 raise ProtocolError(f"ACP failed during {method}{suffix}", code=code, detail=detail)
             if not isinstance(msg.get("result"), dict):
                 raise ProtocolError(f"ACP returned an invalid result during {method}.")
-            return msg["result"]
+            # agy replies end_turn to the previous ID as soon as the next prompt takes over the
+            # same stream. Wait for *all* IDs, and keep the newest prompt's usage even out of order.
+            result = msg["result"]
+            if method == "session/prompt" and result.get("stopReason") != "end_turn":
+                return result
+            if key > latest_id:
+                latest_id, latest = key, result
+            if not outstanding:
+                if latest is None:
+                    raise ProtocolError(f"ACP returned no final result during {method}.")
+                return latest
+            deadline = time.monotonic() + timeout
 
     def connect(self, agent: Any, resume: str | None, *, fork_from: str | None = None, model: str,
                 mode: str = "auto", mcp_servers: list[dict[str, Any]] | None = None,
@@ -606,12 +650,13 @@ class Client:
 
         children = _ChildProgress(self.identity.home, self.session)
         params = {"sessionId": self.session, "prompt": blocks}
+        wakes: dict[int, tuple[str, Path]] = {}
         try:
-            result = self._call(agent, "session/prompt", params, update, children)
+            result = self._call(agent, "session/prompt", params, update, children, wakes)
         except ProtocolError as exc:
             close_thought()
-            # Native children can have changed the workspace without a parent tool update.
-            exc.mutated = exc.mutated or mutated or bool(children.steps)
+            # Neither child actions nor a concurrent prompt may be replayed on another profile.
+            exc.mutated = exc.mutated or mutated or bool(children.steps) or bool(agent.acp_receipts)
             exc.quota_exhausted = exc.quota_exhausted or _is_quota_error(
                 exc.code, exc.detail, str(exc), self.stderr_tail
             )
@@ -628,7 +673,7 @@ class Client:
                 pass
             raise
         close_thought()
-        mutated = mutated or bool(children.steps)
+        mutated = mutated or bool(children.steps) or bool(agent.acp_receipts)
         if blocked_title is not None:
             raise ProtocolError(f"Tool approval required for {blocked_title}. Freehand did not grant it.",
                                 mutated=mutated)
@@ -641,6 +686,7 @@ class Client:
         usage.update(_usage(result))
         return {
             "response": "".join(parts),
+            "wakes": list(wakes.values()),
             "conversation_id": self.session,
             "usage": usage,
             "tools": [tools[k] for k in tool_order if k in tools],

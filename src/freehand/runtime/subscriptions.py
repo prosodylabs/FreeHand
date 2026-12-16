@@ -1088,6 +1088,10 @@ def neon(agent: Any) -> str | None:
         neon_acp.close(agent)
         raise AntigravityError(f"{quota_banner.group().strip()} Check the workspace before retrying. "
                                "No task was replayed.")
+    wakes = result.get("wakes", []) if transport == "acp" else []
+    for text, _ in wakes:
+        agent.items.append({"role": "user", "content": text})
+        agent.journal("user", text=text, queued=True, steered=True)
     agent.items.append({"role": "assistant", "content": reply})
     agent.journal("assistant", text=reply)
     agent.edited_pending = False
@@ -1104,4 +1108,10 @@ def neon(agent: Any) -> str | None:
         }
     agent.save_transcript()
     agent.save_meta()
+    for _, receipt in wakes:
+        try:
+            receipt.unlink()
+        except OSError:
+            continue  # run_turn reports the surviving receipt, including after interruption or disconnect
+        agent.acp_receipts.discard(receipt)
     return reply

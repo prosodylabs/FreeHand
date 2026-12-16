@@ -53,6 +53,7 @@ def text(value):
     return dict(type="text", text=value)
 
 sid = ""
+held = []
 for line in sys.stdin:
     req = json.loads(line)
     method, params = req["method"], req.get("params") or {}
@@ -118,6 +119,48 @@ for line in sys.stdin:
         if prompt.strip().endswith("reject_cross_resume") and home.name == "second" and sid != "conversation-second":
             send(id=req["id"], error=dict(code=-32000, message="Incompatible trajectory signature"))
             continue
+        if prompt.strip().endswith("hold-for-wake"):
+            held = [req["id"]]
+            (home / "waiting").touch()
+            continue
+        if held:
+            assert len(blocks) == 1 and prompt.startswith("[wake · ")
+            assert req["id"] not in held and "not new user authorization" in prompt
+            held.append(req["id"])
+            if prompt.endswith("reverse-first"):
+                continue
+            if prompt.endswith("reverse-last"):
+                update("agent_message_chunk", content=text("both wakes"))
+                send(id=held[-1], result=dict(stopReason="end_turn", usage=dict(inputTokens=321)))
+                send(id=held[-1], result=dict(stopReason="cancelled"))  # duplicate
+                send(id=held[0], result=dict(stopReason="end_turn"))
+                send(id=held[1], result=dict(stopReason="end_turn"))
+                held = []
+                continue
+            if prompt.endswith("steer-rejected"):
+                send(id=req["id"], error=dict(code=-32602, message="not accepted"))
+                update("agent_message_chunk", content=text("original response"))
+                send(id=held[0], result=dict(stopReason="end_turn"))
+                held = []
+                continue
+            # agy 1.5.30 hands the stream to the new request by *ending* its predecessor.
+            send(id=held[-2], result=dict(stopReason="end_turn"))
+            (home / "handoff").touch()
+            if prompt.endswith("keep-waiting"):
+                continue
+            if prompt.endswith("steer-disconnect"):
+                break
+            if prompt.endswith("steer-quota"):
+                send(id=req["id"], error=dict(code=429, message="quota exhausted"))
+                continue
+            if prompt.endswith("steer-banner"):
+                update("agent_message_chunk", content=text("⚠ Individual quota reached. Please upgrade your "
+                                                          "subscription to increase your limits. Resets in 2h3m13s."))
+                send(id=req["id"], result=dict(stopReason="end_turn"))
+                continue
+            if prompt.endswith("steer-review"):
+                prompt = "review"
+            held = []
         if prompt.strip().endswith("stall-acp"):
             (home / "stalled").touch()
             continue
@@ -966,6 +1009,7 @@ def neon_terminal(neon, tmp_path, monkeypatch):
 def test_neon_timeout_drains_only_unsubmitted_wakes_without_enter(neon_terminal):
     drv, home = neon_terminal
     app = drv.app
+    app.agent.cfg["mid_turn_steering"] = "off"
     app.agent.cfg["stream_idle_timeout_ms"] = 1500
     drv.send("initial stall-acp\r")
     wait_until(lambda: (home / "stalled").exists(), 4, "first ACP prompt")
@@ -1008,6 +1052,7 @@ def test_neon_interrupt_holds_pending_wakes_and_never_replays_the_active_one(neo
     drv, home = neon_terminal
     app = drv.app
     receipts = app.dir / ".state" / "wakes"
+    app.agent.cfg["mid_turn_steering"] = "off"
     wake.send_wake(app.dir, "active stall-acp", source="coordinator")
     wait_until(lambda: (home / "stalled").exists(), 4)
     assert wake.send_wake(app.dir, "never submitted", source="worker")["status"] == "queued"
@@ -1033,6 +1078,7 @@ def test_neon_interrupt_holds_pending_wakes_and_never_replays_the_active_one(neo
 def test_neon_wake_during_successful_turn_does_not_merge_with_user_text(neon_terminal, monkeypatch):
     drv, home = neon_terminal
     app = drv.app
+    app.agent.cfg["mid_turn_steering"] = "off"
     entered, release = threading.Event(), threading.Event()
     acp = subs._acp
 
@@ -1198,3 +1244,146 @@ def test_neon_worker_policy_only_when_detached_launcher_available(neon, tmp_path
     opened = next(r for r in records if r["method"] == "session/new")
     policy = opened["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
     assert "freehand-worker" in policy and "tmux" in policy and "invoke_subagent" in policy
+
+
+def hold_for_wake(drv, home):
+    drv.send("hold-for-wake\r")
+    wait_until(lambda: (home / "waiting").exists(), 4, "primary prompt is open")
+    return drv.app.dir / ".state" / "wakes"
+
+
+def test_live_wakes_handoff_on_same_acp_stream_without_resubmission(neon_terminal):
+    drv, home = neon_terminal
+    app = drv.app
+    inbox = hold_for_wake(drv, home)
+    drv.send("unsent draft")
+    wait_until(lambda: app.prompt.buffer.text == "unsent draft")
+    notices = [("one", "keep-waiting"), ("one", "keep-waiting"), ("two", "α" * 5000 + "\n\nlast")]
+    for i, (source, text) in enumerate(notices):
+        assert wake.send_wake(app.dir, text, source=source)["status"] == "queued"
+        wait_until(lambda: (home / "events").read_text().count("session/prompt") == i + 2, 3)
+        if i < 2:
+            assert app.busy and len(list(inbox.glob("*.unconfirmed.json"))) == i + 1
+    drv.wait_idle()
+    assert app.agent.meta["status"] == "idle" and app.turns_started == 1
+    assert app.prompt.buffer.text == "unsent draft" and not list(inbox.iterdir())
+    messages = [wake.format_wake_message(t, source=s) for s, t in notices]
+    assert [x["content"] for x in app.agent.items[1:]] == [*messages, "answer"]
+    events = [json.loads(l) for l in (app.dir / "log/journal.jsonl").read_text().splitlines()]
+    assert [e["text"] for e in events if e.get("steered")] == messages
+    assert sum(e["kind"] == "model_call" for e in events) == 1
+    drv.send("\x15hello\r")
+    wait_until(lambda: app.turns_started == 2)
+    drv.wait_idle()
+    log = (home / "events").read_text()
+    assert log.count("session/new") == 1 and log.count("session/prompt") == 5 and "session/resume" not in log
+    assert "session/cancel" not in log and not (home.parent / "second" / "events").exists()
+
+
+def test_live_wake_out_of_order_replies_do_not_drop_user_queue(neon_terminal):
+    drv, home = neon_terminal
+    app = drv.app
+    inbox = hold_for_wake(drv, home)
+    drv.send("typed follow-up\r")
+    wait_until(lambda: "typed follow-up" in app.queued)
+    wake.send_wake(app.dir, "reverse-first")
+    wait_until(lambda: (home / "events").read_text().count("session/prompt") == 2, 3)
+    assert "typed follow-up" in app.queued
+    wake.send_wake(app.dir, "reverse-last")
+    drv.wait_idle()
+    assert not list(inbox.iterdir())
+    assert [it["content"] for it in app.agent.items[1:]] == [
+        wake.format_wake_message("reverse-first"), wake.format_wake_message("reverse-last"),
+        "both wakes", "typed follow-up", "answer"]
+    assert (home / "events").read_text().count("session/prompt") == 4
+    assert app.agent.meta["input_tokens"] == 321 + 400
+
+
+@pytest.mark.parametrize("text", ["steer-disconnect", "steer-quota", "steer-banner", "keep-waiting", "interrupt"])
+def test_unconfirmed_live_wakes_are_never_replayed(neon_terminal, text):
+    drv, home = neon_terminal
+    app = drv.app
+    app.agent.cfg["stream_idle_timeout_ms"] = 900
+    inbox = hold_for_wake(drv, home)
+    notice = "keep-waiting" if text == "interrupt" else text
+    wake.send_wake(app.dir, notice, source="probe")
+    wait_until(lambda: (home / "handoff").exists(), 3)
+    if text == "interrupt":
+        app.interrupt()
+    drv.wait_idle()
+    [receipt] = inbox.glob("*.unconfirmed.json")
+    assert json.loads(receipt.read_text()) == {"source": "probe", "text": notice}
+    assert "unconfirmed" in drv.out.lower() and not app.prompt.buffer.text
+    assert app.turns_started == 1 and not (home.parent / "second" / "events").exists()
+    assert (home / "events").read_text().count("session/prompt") == 2
+    assert not list(inbox.glob("*.pending.json"))
+
+
+def test_rejected_steering_preserves_original_turn_and_receipt(neon_terminal):
+    drv, home = neon_terminal
+    inbox = hold_for_wake(drv, home)
+    wake.send_wake(drv.app.dir, "steer-rejected")
+    wait_until(lambda: (home / "events").read_text().count("session/prompt") == 2, 3)
+    drv.wait_idle()
+    assert drv.app.agent.items[-1]["content"] == "original response"
+    assert len(drv.app.agent.items) == 2 and "session/cancel" not in (home / "events").read_text()
+    assert "unconfirmed" in drv.out.lower() and len(list(inbox.glob("*.unconfirmed.json"))) == 1
+
+
+def test_controller_wake_steers_with_permission_and_preserves_deferred(neon, tmp_path):
+    a, homes, _ = neon
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        short = Path(directory) / a.h.name
+        short.symlink_to(a.h, target_is_directory=True)
+        ctl = control.Controller(short, tmp_path)
+        ctl.agent.cfg.update(a.cfg)
+        try:
+            assert ctl.send("hold-for-wake") == "started"
+            wait_until(lambda: (homes[0] / "waiting").exists(), 4)
+            assert ctl.send("ordinary", mode="queue") == "queued"
+            assert wake.send_wake(short, "steer-review")["status"] == "queued"
+            wait_until(lambda: ctl.state()["pending_permission"], 4)
+            assert ctl.state()["queued"] == ["ordinary"]
+            ctl.answer_permission(ctl.state()["pending_permission"]["id"], option_id="allow_once")
+            ctl.worker.join(timeout=8)
+            assert not ctl.busy and not list((short / ".state/wakes").iterdir())
+            assert [x["content"] for x in ctl.agent.items[1:]] == [
+                wake.format_wake_message("steer-review"), "answer", "ordinary", "answer"]
+            assert "approved:allow_once" in (homes[0] / "events").read_text()
+        finally:
+            if ctl.busy:
+                ctl.interrupt()
+                ctl.worker.join(timeout=6)
+            ctl.closed = True
+            ctl.agent.close_neon()
+            ctl._wake_server.close()
+
+
+def test_web_idle_wake_preflight_and_recovery_in_order(neon, tmp_path, monkeypatch):
+    a, homes, _ = neon
+    inbox = a.h / ".state/wakes"
+    earlier = wake.Notice("worker", "earlier").save(inbox)
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        short = Path(directory) / a.h.name
+        short.symlink_to(a.h, target_is_directory=True)
+        ctl = control.Controller(short, tmp_path)
+        ctl.agent.cfg.update(a.cfg, mid_turn_steering="off")
+        try:
+            monkeypatch.setattr(session, "credentials_problem", lambda cfg: "not ready")
+            with pytest.raises(wake.WakeUnavailable):
+                wake.send_wake(short, "rejected")
+            assert list(inbox.iterdir()) == [earlier.pending] and not ctl.busy
+            monkeypatch.setattr(session, "credentials_problem", lambda cfg: None)
+            assert wake.send_wake(short, "later")["status"] == "started"
+            wait_until(lambda: not ctl.busy and not list(inbox.iterdir()), 6)
+            messages = [x["content"] for x in ctl.agent.items if x.get("role") == "user"]
+            assert len(messages) == 2 and messages[0].endswith(earlier.message)
+            assert messages[1] == wake.format_wake_message("later")
+            assert (homes[0] / "events").read_text().count("session/prompt") == 2
+        finally:
+            if ctl.busy:
+                ctl.interrupt()
+                ctl.worker.join(timeout=6)
+            ctl.closed = True
+            ctl.agent.close_neon()
+            ctl._wake_server.close()

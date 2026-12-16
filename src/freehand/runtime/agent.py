@@ -760,6 +760,8 @@ class Agent:
         self.quota_wake = threading.Event()
         self._profile_keys: dict[str, Path | None] = {}
         self._neon_client = None
+        self.take_acp_wake: Callable[[], tuple[str, Path] | None] | None = None
+        self.acp_receipts: set[Path] = set()  # claimed by this turn until a successful transcript commit
         self.agy_checking = False
         self.agy_home: str | None = None
         self.agy_balances: dict[str, tuple[str, float | None]] = {}
@@ -1860,6 +1862,9 @@ class Agent:
         try:
             return self._run_turn(interactive)
         finally:
+            for path in self.acp_receipts:
+                self.observe("agy_wake_unconfirmed", message=f"Wake unconfirmed; check {path} before retrying.")
+            self.acp_receipts.clear()
             if self._openrouter:
                 self._consume_once_credits()
             self._openrouter = False
