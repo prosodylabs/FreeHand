@@ -4,9 +4,11 @@ from __future__ import annotations
 import io
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -130,6 +132,14 @@ for line in sys.stdin:
             update("agent_message_chunk", content=text("subscription to increase your limits. Resets in 2h3m13s."))
             send(id=req["id"], result=dict(stopReason="end_turn"))
             continue
+        if prompt in ("native-wait", "native-quota"):
+            import time
+            (home / "waiting").touch()
+            while not (home / "release").exists():
+                time.sleep(0.02)
+            if prompt == "native-quota":
+                send(id=req["id"], error=dict(code=429, message="RESOURCE_EXHAUSTED: quota exceeded"))
+                continue
         if prompt == "hang":
             continue
         if prompt == "disconnect":
@@ -1047,3 +1057,144 @@ def test_neon_wake_during_successful_turn_does_not_merge_with_user_text(neon_ter
     assert len(messages) == 3
     assert "ordinary follow-up" in messages and wake.format_wake_message("notice", source="worker") in messages
     assert not app.prompt.buffer.text
+
+
+class NativeWorker:
+    """A native child can keep appending steps while its parent emits no ACP traffic."""
+
+    def __init__(self, home, parent="conversation-first", state="RUNNING"):
+        root = home / ".gemini" / "antigravity-cli"
+        cid = "aaacccee-1111-4111-8111-ccccccccc001"
+        self.log = root / "brain" / cid / ".system_generated/logs/transcript.jsonl"
+        self.log.parent.mkdir(parents=True)
+        db = sqlite3.connect(root / "conversation_summaries.db")
+        try:
+            db.execute("CREATE TABLE conversation_summaries (conversation_id, parent_conversation_id, status, killed)")
+            db.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?, 0)",
+                       (cid, parent, "CASCADE_RUN_STATUS_" + state))
+            db.commit()
+        finally:
+            db.close()
+
+    def step(self, index, status="DONE"):
+        with self.log.open("a") as f:
+            print(json.dumps(dict(step_index=index, type="GENERIC", status=status,
+                                  created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                  content="private child output")), file=f)
+
+
+@pytest.mark.parametrize("prompt", ["native-wait", "native-quota"])
+def test_native_child_progress_keeps_silent_acp_parent_alive_without_replay(neon, prompt):
+    a, homes, _ = neon
+    a.cfg["stream_idle_timeout_ms"] = 500
+    worker = NativeWorker(homes[0])
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(a.submit, prompt)
+        try:
+            wait_until(lambda: (homes[0] / "waiting").exists(), 3)
+            for i in range(1, 15):
+                worker.step(i)
+                time.sleep(0.1)
+        finally:
+            (homes[0] / "release").touch()
+        status, answer = result.result(timeout=4)
+    events = (homes[0] / "events").read_text()
+    assert events.count("session/prompt") == 1 and not (homes[1] / "events").exists()
+    if prompt == "native-quota":
+        assert status == "error" and "no task was replayed" in answer
+    else:
+        assert (status, answer) == ("replied", "answer") and "session/cancel" not in events
+    journal = (a.h / "log/journal.jsonl").read_text()
+    assert "agy_subagent_progress" in journal and "private child output" not in journal
+    assert "private child output" not in (a.h / "transcript.json").read_text()
+
+
+def test_silent_child_still_times_out_without_replay(neon):
+    a, homes, _ = neon
+    worker = NativeWorker(homes[0])
+    a.cfg["stream_idle_timeout_ms"] = 500
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(a.submit, "hang")
+        try:
+            wait_until(lambda: (homes[0] / "events").exists() and
+                       "session/prompt" in (homes[0] / "events").read_text(), 3)
+            time.sleep(0.25)
+            worker.step(8)
+            status, error = result.result(timeout=3)
+        finally:
+            a.cancel()
+    assert status == "error" and "timed out during session/prompt" in error
+    assert (homes[0] / "events").read_text().count("session/prompt") == 1
+    assert not (homes[1] / "events").exists()
+    assert (a.h / "log/journal.jsonl").read_text().count("agy_subagent_progress") == 1
+
+
+@pytest.mark.parametrize("parent,state,status", [
+    ("other-parent", "RUNNING", "DONE"),
+    ("parent", "IDLE", "DONE"),
+    ("parent", "RUNNING", "CANCELED"),
+    ("parent", "RUNNING", "ERROR"),
+])
+def test_unrelated_or_terminal_native_child_cannot_extend_timeout(tmp_path, parent, state, status):
+    watch = neon_acp._ChildProgress(str(tmp_path), "parent")
+    worker = NativeWorker(tmp_path, parent, state)
+    worker.step(3, status)
+    assert watch.remaining(300) == 0
+
+
+def test_native_wait_uses_step_age_and_rejects_stale_or_unreadable_evidence(tmp_path, monkeypatch):
+    worker = NativeWorker(tmp_path, "parent")
+    clock = int(time.time())
+    monkeypatch.setattr(neon_acp.time, "time", lambda: clock)
+    watch = neon_acp._ChildProgress(str(tmp_path), "parent")
+    worker.step(3)
+    os.utime(worker.log, (clock - 30, clock - 30))
+    assert watch.remaining(300) == 0
+    worker.step(4)
+    os.utime(worker.log, (clock + 120, clock + 120))
+    clock += 300
+    assert watch.remaining(300) == pytest.approx(120)
+    os.utime(worker.log, (clock, clock))
+    assert watch.remaining(300) == 0
+    new_prompt = neon_acp._ChildProgress(str(tmp_path), "parent")
+    os.utime(worker.log, (clock + 1, clock + 1))
+    assert new_prompt.remaining(300) == 0  # copied stale log
+    worker.log.write_text("invalid json\n")
+    assert watch.remaining(300) == 0
+    worker.log.unlink()
+    assert watch.remaining(300) == 0
+    (watch.root / "conversation_summaries.db").write_bytes(b"invalid database")
+    assert watch.remaining(300) == 0
+
+
+def test_native_child_progress_does_not_prevent_manual_cancel(neon):
+    a, homes, _ = neon
+    a.cfg["stream_idle_timeout_ms"] = 700
+    worker = NativeWorker(homes[0])
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(a.submit, "hang")
+        try:
+            wait_until(lambda: (homes[0] / "events").exists() and
+                       "session/prompt" in (homes[0] / "events").read_text(), 3)
+            time.sleep(0.4)
+            worker.step(3)
+            wait_until(lambda: "agy_subagent_progress" in (a.h / "log/journal.jsonl").read_text(), 3)
+        finally:
+            a.cancel()
+        with pytest.raises(agent.Cancelled):
+            result.result(timeout=3)
+    assert "session/cancel" in (homes[0] / "events").read_text()
+
+
+def test_neon_worker_policy_only_when_detached_launcher_available(neon, tmp_path, monkeypatch):
+    a, homes, _ = neon
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert "freehand-worker" not in subs._system_append(a)
+    launcher = tmp_path / "freehand-worker"
+    launcher.write_text("#!/bin/sh\nexit 1\n")
+    launcher.chmod(0o700)
+    assert a.submit("hello") == ("replied", "answer")
+    records = [json.loads(line) for line in (homes[0] / "meta.jsonl").read_text().splitlines()]
+    opened = next(r for r in records if r["method"] == "session/new")
+    policy = opened["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
+    assert "freehand-worker" in policy and "tmux" in policy and "invoke_subagent" in policy

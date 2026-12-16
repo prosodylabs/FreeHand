@@ -487,6 +487,17 @@ def _system_append(agent: Any) -> str:
     parts: list[str] = []
     if agent.cfg.get("progress_updates") is True:
         parts.append(progress.PROMPT.strip())
+    # Compact Neon sessions omit the normal Freehand user instructions and skill list.
+    if agent.cfg.get("project_instructions") is not False and shutil.which("freehand-worker"):
+        parts.append(
+            "## Delegated research\n"
+            "When delegating substantial research, audits, implementation or long tests, use freehand-worker "
+            "--interactive with an authorised backend, saved brief and separate worktree per worker. Verify and "
+            "report each independent tmux session and Freehand session ID. Native define_subagent / invoke_subagent "
+            "children can be cancelled with this coordinator; reserve them for short, disposable read-only checks. "
+            "If the launcher fails, report it rather than substituting native children. Workers must not delegate "
+            "further unless explicitly authorised."
+        )
     if "## Displaying images" in (getattr(agent, "prompt", "") or ""):
         parts.append(
             "## Displaying images\n\n"

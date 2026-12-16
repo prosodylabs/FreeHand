@@ -8,10 +8,12 @@ import os
 import queue
 import re
 import signal
+import sqlite3
 import subprocess
 import threading
 import time
 import weakref
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
@@ -269,6 +271,74 @@ def _usage(data: dict) -> dict[str, int]:
     return out
 
 
+class _ChildProgress:
+    """ACP streams the parent only. Check native children locally when that stream falls silent."""
+
+    def __init__(self, home: str, parent: str) -> None:
+        self.root = (Path(home) if home else Path.home()) / ".gemini" / "antigravity-cli"
+        self.parent = parent
+        self.started = time.time()
+        self.steps: dict[str, int] = {}
+
+    def _children(self) -> list[str]:
+        # The summary index can lag or stay RUNNING after cancellation. Use it only to establish ownership.
+        index = self.root / "conversation_summaries.db"
+        if index.is_symlink() or not index.is_file():
+            return []
+        db = sqlite3.connect(index.as_uri() + "?mode=ro", uri=True, timeout=0.02)
+        try:
+            rows = db.execute("SELECT conversation_id FROM conversation_summaries WHERE parent_conversation_id=? "
+                              "AND status='CASCADE_RUN_STATUS_RUNNING' AND killed=0 ORDER BY rowid DESC LIMIT 64",
+                              (self.parent,))
+            return [cid for cid, in rows if isinstance(cid, str) and re.fullmatch(r"[0-9a-f-]{36}", cid)]
+        finally:
+            db.close()
+
+    def _advanced_at(self, cid: str) -> float | None:
+        path = self.root.resolve() / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        if not path.is_file() or path.resolve() != path:
+            return None
+        stamp = path.stat()
+        if stamp.st_mtime <= self.started:
+            return None
+        # Never copy child text into the parent's events or transcript. Skip a partial append at EOF.
+        with path.open("rb") as stream:
+            stream.seek(max(0, stamp.st_size - 65536))
+            lines = stream.read(65536).split(b"\n")
+        if len(lines) < 2:
+            return None
+        step = json.loads(lines[-2])
+        if not isinstance(step, dict) or step.get("status") not in ("DONE", "RUNNING", "IN_PROGRESS"):
+            return None
+        index = step.get("step_index")
+        if type(index) is not int or index <= self.steps.get(cid, 0):
+            return None
+        # Profile handoff may have copied a previous turn's log with a fresh mtime. Native timestamps
+        # give the step start (whole seconds); the file write records when the step actually finished.
+        created = datetime.fromisoformat(_text(step.get("created_at")).replace("Z", "+00:00"))
+        if created.tzinfo is None or created.timestamp() < int(self.started):
+            return None
+        self.steps[cid] = index
+        return stamp.st_mtime
+
+    def remaining(self, timeout: float) -> float:
+        try:
+            children = self._children()
+        except (OSError, ValueError, sqlite3.Error):
+            return 0
+        latest = 0.0
+        for cid in children:
+            try:
+                latest = max(latest, self._advanced_at(cid) or 0.0)
+            except (OSError, RuntimeError, ValueError, OverflowError):
+                continue
+        # Only the unused part of the normal idle period, never another full interval for an old step.
+        if not latest:
+            return 0.0
+        age = max(0.0, time.time() - latest)
+        return max(0.0, timeout - age)
+
+
 class Client:
     def __init__(self, env: dict, identity: WorkerKey) -> None:
         self.identity = identity
@@ -310,7 +380,8 @@ class Client:
                 pass
         self.close()
 
-    def _call(self, agent: Any, method: str, params: dict, update: Any = None) -> dict:
+    def _call(self, agent: Any, method: str, params: dict, update: Any = None,
+              children: _ChildProgress | None = None) -> dict:
         self.sequence += 1
         self._send(id=self.sequence, method=method, params=params)
         timeout = float(agent.cfg.get("stream_idle_timeout_ms") or 300000) / 1000 if update else 35
@@ -318,7 +389,11 @@ class Client:
         while True:
             agent._check_cancel()
             if time.monotonic() > deadline:
-                raise ProtocolError(f"ACP timed out during {method}.")
+                remaining = children.remaining(timeout) if children and self.proc.poll() is None else 0
+                if remaining <= 0:
+                    raise ProtocolError(f"ACP timed out during {method}.")
+                agent.journal("agy_subagent_progress", remaining_s=round(remaining, 3))
+                deadline = time.monotonic() + remaining
             try:
                 msg = self.inbox.get(timeout=0.15)
             except queue.Empty:
@@ -529,11 +604,14 @@ class Client:
                             agent.cfg["context_window"] = got["context_size"]
                         agent.notify_route()
 
+        children = _ChildProgress(self.identity.home, self.session)
+        params = {"sessionId": self.session, "prompt": blocks}
         try:
-            result = self._call(agent, "session/prompt", {"sessionId": self.session, "prompt": blocks}, update)
+            result = self._call(agent, "session/prompt", params, update, children)
         except ProtocolError as exc:
             close_thought()
-            exc.mutated = mutated
+            # Native children can have changed the workspace without a parent tool update.
+            exc.mutated = exc.mutated or mutated or bool(children.steps)
             exc.quota_exhausted = exc.quota_exhausted or _is_quota_error(
                 exc.code, exc.detail, str(exc), self.stderr_tail
             )
@@ -550,6 +628,7 @@ class Client:
                 pass
             raise
         close_thought()
+        mutated = mutated or bool(children.steps)
         if blocked_title is not None:
             raise ProtocolError(f"Tool approval required for {blocked_title}. Freehand did not grant it.",
                                 mutated=mutated)
