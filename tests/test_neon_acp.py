@@ -77,7 +77,7 @@ for line in sys.stdin:
         result = dict(sessionId=sid)
     elif method == "session/resume":
         sid = params["sessionId"]
-        if sid == "stale-session":
+        if sid == "stale-session" or (home / "reject_resume").exists():
             send(id=req["id"], error=dict(code=-32002, message="Session not found"))
             continue
         synced_db = home / ".gemini" / "antigravity-cli" / "conversations" / f"{sid}.db"
@@ -196,6 +196,47 @@ for line in sys.stdin:
         if prompt.strip().endswith("quota_after_edit") and home.name == "first":
             update("tool_call", toolCallId="mut", kind="edit", title="Edit file", status="completed",
                    content=[dict(type="diff", path="test.py", oldText="a\\n", newText="b\\n")])
+            send(id=req["id"], error=dict(code=429, message="RESOURCE_EXHAUSTED: quota exceeded"))
+            continue
+        if prompt.strip().endswith("banner_before_edit") and home.name == "first":
+            update("agent_message_chunk", content=text("⚠ Individual quota reached. Please upgrade your "
+                                                      "subscription to increase your limits. Resets in 2h3m13s."))
+            send(id=req["id"], result=dict(stopReason="end_turn"))
+            continue
+        if prompt.strip().endswith("banner_before_edit_all"):
+            update("agent_message_chunk", content=text("⚠ Individual quota reached. Please upgrade your "
+                                                      "subscription to increase your limits. Resets in 2h3m13s."))
+            send(id=req["id"], result=dict(stopReason="end_turn"))
+            continue
+        if (prompt.strip().endswith("banner_after_edit_db") and home.name == "first") or (
+                home.name == "second" and (home / "banner_on_continue").exists()
+                and "Continue from where" in prompt):
+            import sqlite3
+            update("agent_message_chunk", content=text(f"Progress on {home.name}."))
+            update("tool_call", toolCallId=f"mut-{home.name}", kind="edit",
+                   title=f"Edit on {home.name}", status="completed",
+                   content=[dict(type="diff", path="work.py", oldText="a\\n", newText=f"{home.name}\\n")])
+            conv_dir = home / ".gemini" / "antigravity-cli" / "conversations"
+            conv_dir.mkdir(parents=True, exist_ok=True)
+            with sqlite3.connect(str(conv_dir / f"{sid}.db")) as con:
+                con.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, label TEXT)")
+                con.execute("INSERT INTO steps (label) VALUES (?)", (f"step-{home.name}",))
+            brain = home / ".gemini" / "antigravity-cli" / "brain" / sid
+            brain.mkdir(parents=True, exist_ok=True)
+            (brain / "plan.md").write_text(f"# {home.name}\\n", encoding="utf-8")
+            update("agent_message_chunk", content=text("⚠ Individual quota reached. Please upgrade your "
+                                                      "subscription to increase your limits. Resets in 98h50m47s."))
+            send(id=req["id"], result=dict(stopReason="end_turn"))
+            continue
+        if prompt.strip().endswith("rpc_after_edit_db") and home.name == "first":
+            import sqlite3
+            update("tool_call", toolCallId="mut-rpc", kind="edit", title="Edit before 429", status="completed",
+                   content=[dict(type="diff", path="work.py", oldText="a\\n", newText="b\\n")])
+            conv_dir = home / ".gemini" / "antigravity-cli" / "conversations"
+            conv_dir.mkdir(parents=True, exist_ok=True)
+            with sqlite3.connect(str(conv_dir / f"{sid}.db")) as con:
+                con.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, label TEXT)")
+                con.execute("INSERT INTO steps (label) VALUES (?)", ("rpc-step-first",))
             send(id=req["id"], error=dict(code=429, message="RESOURCE_EXHAUSTED: quota exceeded"))
             continue
         if prompt.strip().endswith("review"):
@@ -1387,3 +1428,176 @@ def test_web_idle_wake_preflight_and_recovery_in_order(neon, tmp_path, monkeypat
             ctl.closed = True
             ctl.agent.close_neon()
             ctl._wake_server.close()
+
+
+def test_quota_banner_before_mutation_rotates_profiles_without_paid_fallback(neon, monkeypatch):
+    a, homes, _ = neon
+    monkeypatch.setattr(subs, "login_status", lambda h: (True, subs.cooldowns.account_key("neon", h)))
+
+    # Pre-mutation quota banner on Profile 1 records cooldown and seamlessly switches to Profile 2.
+    assert a.submit("banner_before_edit") == ("replied", "answer")
+    assert a.meta["antigravity"]["home"] == str(homes[1])
+    assert a.agy_balances[str(homes[0])][0] == "exhausted"
+    assert subs.cooldowns.read(a._profile_keys[str(homes[0])]) is not None
+    assert (homes[1] / "events").exists()
+
+    # If every profile emits an unconfirmed banner (usage still >0%), never authorize paid OpenRouter fallback.
+    a.close_neon()
+    a.meta.pop("antigravity", None)
+    a.agy_balances.clear()
+    for h in homes:
+        key = a._profile_keys.get(str(h))
+        if key:
+            subs.cooldowns.clear(key)
+    status, err = a.submit("banner_before_edit_all")
+    assert status == "error" and "quota reached" in err.lower()
+
+
+def test_quota_banner_after_mutation_syncs_db_and_continues_on_second_profile(neon, monkeypatch):
+    a, homes, remaining = neon
+    monkeypatch.setattr(subs, "login_status", lambda h: (True, subs.cooldowns.account_key("neon", h)))
+    observed = []
+    a.observer = lambda kind, data: observed.append((kind, data))
+
+    # Even when usage API lags (>0%), a mid-turn banner rotates cleanly to another free subscription profile.
+    status, reply = a.submit("banner_after_edit_db")
+    assert status == "replied" and reply == "Progress on first.\n\nanswer"
+    assert a.meta["turn"] == 1
+    assert a.meta["antigravity"]["id"] == "conversation-first"
+    assert a.meta["antigravity"]["home"] == str(homes[1])
+    assert a.agy_balances[str(homes[0])][0] == "exhausted"
+
+    # Profile 2 received synced DB + brain and resumed natively with a continuation prompt (never session/new).
+    p2_db = homes[1] / ".gemini/antigravity-cli/conversations/conversation-first.db"
+    assert p2_db.is_file()
+    with sqlite3.connect(str(p2_db)) as con:
+        assert [r[0] for r in con.execute("SELECT label FROM steps ORDER BY idx")] == ["step-first"]
+    assert (homes[1] / ".gemini/antigravity-cli/brain/conversation-first/plan.md").read_text() == "# first\n"
+    p2_records = [json.loads(ln) for ln in (homes[1] / "meta.jsonl").read_text().splitlines()]
+    assert any(r["method"] == "session/resume" and r["params"]["sessionId"] == "conversation-first"
+               for r in p2_records)
+    assert not any(r["method"] == "session/new" for r in p2_records)
+    p2_prompt = [r for r in p2_records if r["method"] == "session/prompt"][-1]["params"]["prompt"][0]["text"]
+    assert "Continue from where" in p2_prompt and "banner_after_edit_db" not in p2_prompt
+    assert any(k == "transport_fallback" and d.get("preserve_output") for k, d in observed)
+    journal = [json.loads(ln) for ln in (a.h / "log/journal.jsonl").read_text().splitlines()]
+    assert any(e["kind"] == "agy_profile_switch" and e.get("midturn") and e.get("resumed") for e in journal)
+    assert any(e["kind"] == "agy_tool" and e.get("title") == "Edit on first" for e in journal)
+    assert any(e["kind"] == "agy_tool" and e.get("title") == "Edit file" for e in journal)
+
+
+def test_rpc_quota_after_mutation_syncs_db_and_continues_on_second_profile(neon, monkeypatch):
+    a, homes, _ = neon
+    monkeypatch.setattr(subs, "login_status", lambda h: (True, subs.cooldowns.account_key("neon", h)))
+
+    assert a.submit("rpc_after_edit_db") == ("replied", "answer")
+    assert a.meta["antigravity"]["id"] == "conversation-first"
+    assert a.meta["antigravity"]["home"] == str(homes[1])
+    p2_records = [json.loads(ln) for ln in (homes[1] / "meta.jsonl").read_text().splitlines()]
+    assert any(r["method"] == "session/resume" for r in p2_records)
+    assert not any(r["method"] == "session/new" for r in p2_records)
+    journal = [json.loads(ln) for ln in (a.h / "log/journal.jsonl").read_text().splitlines()]
+    assert any(e["kind"] == "agy_tool" and e.get("title") == "Edit before 429" for e in journal)
+
+
+def test_midturn_continuation_fails_closed_when_second_profile_rejects_resume(neon, monkeypatch):
+    a, homes, _ = neon
+    monkeypatch.setattr(subs, "login_status", lambda h: (True, subs.cooldowns.account_key("neon", h)))
+    (homes[1] / "reject_resume").touch()
+
+    status, err = a.submit("banner_after_edit_db")
+    assert status == "error" and "could not resume" in err.lower()
+    p2_records = [json.loads(ln) for ln in (homes[1] / "meta.jsonl").read_text().splitlines()]
+    assert any(r["method"] == "session/resume" for r in p2_records)
+    assert not any(r["method"] == "session/new" for r in p2_records)
+
+
+def test_midturn_all_exhausted_waits_with_credits_off_and_preserves_cid_with_credits_on(neon, tmp_path, monkeypatch):
+    a, homes, remaining = neon
+    monkeypatch.setattr(subs, "login_status", lambda h: (True, subs.cooldowns.account_key("neon", h)))
+
+    # 1. With /credits on and every profile exhausted mid-turn: never calls OpenRouter, preserves cid for manual resume.
+    remaining[homes[1]] = 0
+    orig_run = subs._run
+
+    def run_depleting(owner, args, *, home):
+        if args == ["usage", "--json"] and Path(home) == homes[0] and (homes[0] / "events").exists():
+            return quota(0)
+        return orig_run(owner, args, home=home)
+
+    monkeypatch.setattr(subs, "_run", run_depleting)
+    status, err = a.submit("banner_after_edit_db")
+    assert status == "error" and "quota reached" in err.lower()
+    assert a.meta["antigravity"]["id"] == "conversation-first"
+    assert a.meta["antigravity"]["home"] == str(homes[0])
+    # Once Profile 2 regains quota, a follow-up "continue" resumes the saved trajectory natively on Profile 2.
+    remaining[homes[1]] = 50
+    subs.cooldowns.clear(a._profile_keys[str(homes[1])])
+    a.agy_balances.clear()
+    assert a.submit("continue") == ("replied", "answer")
+    assert a.meta["antigravity"]["id"] == "conversation-first"
+    assert a.meta["antigravity"]["home"] == str(homes[1])
+
+    # 2. With /credits off and every profile confirmed exhausted mid-turn: waits until refresh, then resumes seamlessly.
+    a.close_neon()
+    a.meta.pop("antigravity", None)
+    a.agy_balances.clear()
+    for h in homes:
+        for fname in ("events", "meta.jsonl"):
+            p = h / fname
+            if p.exists():
+                p.unlink()
+        subs.cooldowns.clear(a._profile_keys[str(h)])
+    remaining[homes[0]] = 25
+    remaining[homes[1]] = 0
+    c = control.Controller(a.h, tmp_path)
+    c.agent.cfg.update(a.cfg)
+    session.set_credits(c.agent, False)
+    paused = threading.Event()
+    orig_observe = c.observe
+
+    def spy_observe(kind, data):
+        orig_observe(kind, data)
+        if kind == "retry" and data.get("layer") == "subscription":
+            paused.set()
+
+    c.agent.observer = spy_observe
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(c.agent.submit, "banner_after_edit_db")
+            assert paused.wait(5), "mid-turn wait did not trigger when all profiles exhausted"
+            remaining[homes[1]] = 50
+            c.refresh_quotas()
+            st, rep = fut.result(timeout=10)
+            assert st == "replied" and rep == "Progress on first.\n\nanswer"
+            assert c.agent.meta["antigravity"]["home"] == str(homes[1])
+            assert c.agent.meta["antigravity"]["id"] == "conversation-first"
+    finally:
+        c.closed = True
+        c.agent.close_neon()
+        c._wake_server.close()
+
+
+def test_midturn_banner_chains_across_three_profiles(neon, tmp_path, monkeypatch):
+    a, homes, remaining = neon
+    third = tmp_path / "third"
+    third.mkdir()
+    homes.append(third)
+    remaining[third] = 25
+    a.cfg["agy_homes"] = list(map(str, homes))
+    monkeypatch.setattr(subs, "login_status", lambda h: (True, subs.cooldowns.account_key("neon", h)))
+    (homes[1] / "banner_on_continue").touch()
+
+    status, reply = a.submit("banner_after_edit_db")
+    assert status == "replied" and reply == "Progress on first.\n\nProgress on second.\n\nanswer"
+    assert a.meta["turn"] == 1
+    assert a.meta["antigravity"]["id"] == "conversation-first"
+    assert a.meta["antigravity"]["home"] == str(third)
+    p3_db = third / ".gemini/antigravity-cli/conversations/conversation-first.db"
+    assert p3_db.is_file()
+    with sqlite3.connect(str(p3_db)) as con:
+        assert [r[0] for r in con.execute("SELECT label FROM steps ORDER BY idx")] == ["step-first", "step-second"]
+    p3_records = [json.loads(ln) for ln in (third / "meta.jsonl").read_text().splitlines()]
+    assert any(r["method"] == "session/resume" and r["params"]["sessionId"] == "conversation-first"
+               for r in p3_records)
+    assert not any(r["method"] == "session/new" for r in p3_records)

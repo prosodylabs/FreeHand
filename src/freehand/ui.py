@@ -1048,7 +1048,13 @@ class Renderer:
         elif kind == "retry":
             self.retry(data)
         elif kind == "transport_fallback":
-            self.retry({"reason": data["message"], "detail": data.get("detail", ""), "wait_s": 0}, fallback=True)
+            if data.get("preserve_output"):
+                self.settle()
+                self.retrying = data["message"]
+                self.notice(data["message"], "warn")
+                self.spinner.start("thinking")
+            else:
+                self.retry({"reason": data["message"], "detail": data.get("detail", ""), "wait_s": 0}, fallback=True)
         elif kind == "stream":
             self.retrying, self.heard = None, True
             event, d = data["event"], data["data"]
@@ -1754,7 +1760,8 @@ class Interactive:
         elif kind == "stream" and data.get("event") == "response.output_text.delta":
             self._said += (data.get("data") or {}).get("delta", "")
         elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed"):
-            self._said = ""                               # the call streams the whole reply again
+            if not (kind == "transport_fallback" and data.get("preserve_output")):
+                self._said = ""                               # the call streams the whole reply again
         with self.hold_lock:
             if kind == "transcript_edit" and self.held is None and self.context_edited(data):
                 return

@@ -34,6 +34,11 @@ VALID_AGY_MODES = ("auto", "accept-edits", "plan", "default")
 _credits_cache: dict[tuple[str, int], bool] = {}
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _SAFE_CID = re.compile(r"[A-Za-z0-9._-]{1,128}")
+_QUOTA_BANNER_RE = re.compile(
+    r"(?:^|\n)⚠\ufe0f? Individual quota reached\. Please upgrade your subscription to increase your limits\. "
+    r"Resets in ((?:[0-9]+[dhms] *)+)\.\s*\Z"
+)
+_BANNER_UNIT_S = {"d": 86400, "h": 3600, "m": 60, "s": 1}
 _UNSET = object()
 
 
@@ -858,22 +863,81 @@ def _acp(agent: Any, home: str, model: str, mode: str, resume: str | None, fork_
                             mcp_servers=mcp_servers, system_append=sys_append)
 
 
-def _record_midturn_exhaustion(agent: Any, home: str) -> None:
-    """Re-verify a profile after a pre-mutation quota error and record a cooldown so select_profile moves on."""
+def _has_agy_conversation_db(home: str, cid: Any) -> bool:
+    if not isinstance(cid, str) or cid in (".", "..") or not _SAFE_CID.fullmatch(cid):
+        return False
+    db = _agy_data_dir(home) / "conversations" / f"{cid}.db"
+    return not db.is_symlink() and db.is_file()
+
+
+def _parse_banner_reset(match: re.Match[str] | None) -> float | None:
+    if not match:
+        return None
+    total = 0
+    for amount, unit in re.findall(r"(\d+)([dhms])", match.group(1)):
+        total += int(amount) * _BANNER_UNIT_S[unit]
+    return cooldowns.deadline(time.time() + total) if total > 0 else None
+
+
+def _midturn_continue_blocks() -> list[dict[str, Any]]:
+    return [{
+        "type": "text",
+        "text": (
+            "Continue from where the previous Antigravity subscription profile reached its quota limit mid-turn. "
+            "Your earlier steps and tool results are in the conversation above; do not repeat already-completed "
+            "workspace changes."
+        ),
+    }]
+
+
+def _record_agy_tools(agent: Any, tools: list[dict[str, Any]] | None) -> None:
+    for tool in tools or []:
+        # Persist lightweight human-facing step metadata (never raw tool output) so reloads/exports retain turn work.
+        agent.journal("agy_tool", title=tool.get("title", "Tool"), tool_kind=tool.get("tool_kind", "other"),
+                      status=tool.get("status", "completed"), paths=tool.get("paths") or [],
+                      **({"command": tool["command"]} if tool.get("command") else {}),
+                      **({"diff": tool["diff"]} if tool.get("diff") else {}))
+
+
+def _save_agy_conversation(agent: Any, home: str, cid: str) -> None:
+    if not _has_agy_conversation_db(home, cid):
+        return
+    key = agent._profile_keys.get(home)
+    agent.meta["antigravity"] = {
+        "id": cid,
+        "home": home,
+        "account": key.name if key else None,
+        "prefix": _fingerprint(agent, home, agent.items),
+        "len": len(agent.items),
+    }
+    agent.save_meta()
+
+
+def _record_midturn_exhaustion(agent: Any, home: str, *, reset_hint: float | None = None) -> bool:
+    """Re-verify a profile after a quota error and record a cooldown so select_profile moves on."""
     key = agent._profile_keys.get(home)
     until: float | None = None
+    confirmed = False
     try:
         details = gemini_quota_details(_run(agent, ["usage", "--json"], home=home))
         if hasattr(agent, "agy_windows"):
             agent.agy_windows[home] = details["windows"]
         if details["empty"]:
+            confirmed = True
             until = details["reset"]
     except AntigravityError:
         pass
     if until is None:
-        until = time.time() + 300
+        if confirmed and reset_hint:
+            until = reset_hint
+        elif reset_hint:
+            # Cap unconfirmed banner hints so an API lag does not lock out a profile for days.
+            until = min(reset_hint, time.time() + 1800)
+        else:
+            until = time.time() + 300
     agent.agy_balances[home] = ("exhausted", until)
     cooldowns.save(key, until)
+    return confirmed
 
 
 def neon(agent: Any) -> str | None:
@@ -916,28 +980,60 @@ def neon(agent: Any) -> str | None:
     previous = agent.meta.get("antigravity", {})
     prev_saved = agent.meta.get("antigravity_prev", {})
     rolled_homes: set[str] = set()
+    banner_unconfirmed_homes: set[str] = set()
+    continue_from: tuple[str, str] | None = None
+    pending_home: str | None = None
+    prior_reply_parts: list[str] = []
     turn_counted = False
     model_id = "gemini-4-neon-" + effort
 
+    def _peek_profile() -> str | None:
+        try:
+            nxt, _ = select_profile(agent, skip_homes=rolled_homes)
+            return nxt
+        except AntigravityError:
+            return None
+
     while True:
-        while True:
-            agent.agy_checking = True
-            agent.notify_route()
-            home, reset = select_profile(agent, skip_homes=rolled_homes)
-            agent.agy_checking = False
-            if home is not None:
-                break
-            neon_acp.close(agent)
-            if agent.wait_or_fallback("Antigravity Gemini", reset):
-                if previous.get("id") and previous.get("home") is not None and not prev_saved:
-                    agent.meta["antigravity_prev"] = dict(previous)
-                agent.meta.pop("antigravity", None)
-                agent.save_meta()
-                return None
-            rolled_homes.clear()
-            agent._profile_keys.clear()  # A sign-in could have changed during a multi-day wait.
-            if hasattr(agent, "_profile_stamps"):
-                agent._profile_stamps.clear()
+        if pending_home is not None:
+            home, pending_home = pending_home, None
+        else:
+            while True:
+                agent.agy_checking = True
+                agent.notify_route()
+                home, reset = select_profile(agent, skip_homes=rolled_homes)
+                agent.agy_checking = False
+                if home is not None:
+                    break
+                neon_acp.close(agent)
+                if continue_from is not None:
+                    if not banner_unconfirmed_homes and not credits_enabled(agent.cfg):
+                        if not agent.wait_or_fallback("Antigravity Gemini", reset):
+                            rolled_homes.clear()
+                            agent._profile_keys.clear()
+                            if hasattr(agent, "_profile_stamps"):
+                                agent._profile_stamps.clear()
+                            continue
+                    _save_agy_conversation(agent, continue_from[0], continue_from[1])
+                    raise AntigravityError(
+                        "All Antigravity profiles reached quota mid-turn after workspace actions had already "
+                        "started. Check the workspace before continuing; no task was replayed on OpenRouter."
+                    )
+                if banner_unconfirmed_homes:
+                    raise AntigravityError(
+                        "Antigravity reported quota reached, but exhaustion could not be verified across all "
+                        "profiles. Check `agy usage --json` before retrying; no paid request was sent."
+                    )
+                if agent.wait_or_fallback("Antigravity Gemini", reset):
+                    if previous.get("id") and previous.get("home") is not None and not prev_saved:
+                        agent.meta["antigravity_prev"] = dict(previous)
+                    agent.meta.pop("antigravity", None)
+                    agent.save_meta()
+                    return None
+                rolled_homes.clear()
+                agent._profile_keys.clear()  # A sign-in could have changed during a multi-day wait.
+                if hasattr(agent, "_profile_stamps"):
+                    agent._profile_stamps.clear()
 
         agent.agy_home = home
         agent.notify_route()
@@ -946,60 +1042,76 @@ def neon(agent: Any) -> str | None:
         extra_prefix = ""
         cross_profile = False
 
-        def _matches_record(rec: dict, slice_items: list, *, session_dir: str | None = None) -> bool:
-            rec_home = rec.get("home")
-            if rec_home == home:
-                return rec.get("prefix") == _fingerprint(agent, home, slice_items, session_dir=session_dir)
-            acct = rec["account"] if "account" in rec else _UNSET
-            return rec.get("prefix") == _fingerprint(agent, str(rec_home or ""), slice_items,
-                                                     session_dir=session_dir, account_name=acct)
-
-        def _adopt_state(rec: dict, cid: str) -> bool:
-            nonlocal cross_profile
-            rec_home = rec.get("home")
-            if rec_home == home:
-                return True
-            if transport != "acp" or rec_home is None:
-                return False
-            # Flush the source profile's worker before snapshotting its conversation SQLite DB.
-            neon_acp.close(agent)
-            if _sync_agy_conversation(str(rec_home), home, cid):
+        if continue_from is not None:
+            src_home, cid = continue_from
+            if src_home != home:
+                neon_acp.close(agent)
+                if not _sync_agy_conversation(src_home, home, cid):
+                    _save_agy_conversation(agent, src_home, cid)
+                    raise AntigravityError(
+                        "Antigravity hit quota mid-turn and could not sync the conversation to another profile. "
+                        "Check the workspace before retrying. No task was replayed."
+                    )
                 cross_profile = True
-                return True
-            return False
+            resume = cid
+            if cross_profile:
+                agent.journal("agy_profile_switch", resumed=True, midturn=True)
+        else:
+            def _matches_record(rec: dict, slice_items: list, *, session_dir: str | None = None) -> bool:
+                rec_home = rec.get("home")
+                if rec_home == home:
+                    return rec.get("prefix") == _fingerprint(agent, home, slice_items, session_dir=session_dir)
+                acct = rec["account"] if "account" in rec else _UNSET
+                return rec.get("prefix") == _fingerprint(agent, str(rec_home or ""), slice_items,
+                                                         session_dir=session_dir, account_name=acct)
 
-        if previous.get("id") and (previous.get("home") == home or transport == "acp"):
-            saved_len = previous.get("len")
-            if _matches_record(previous, history) and _adopt_state(previous, previous["id"]):
-                resume = previous["id"]
-            elif (isinstance(saved_len, int) and 0 <= saved_len < len(history)
-                  and _matches_record(previous, history[:saved_len])
-                  and all(isinstance(it, dict) and it.get("role") == "user" and isinstance(it.get("content"), str)
-                          for it in history[saved_len:])
-                  and _adopt_state(previous, previous["id"])):
-                # Preserve the live ACP session across !command shared outputs and /undo [harness] notes.
-                resume = previous["id"]
-                extra_prefix = "\n\n".join(it["content"] for it in history[saved_len:])
-        elif (transport == "acp" and prev_saved.get("id")
-              and isinstance(prev_saved.get("len"), int) and 0 <= prev_saved["len"] < len(history)
-              and _matches_record(prev_saved, history[:prev_saved["len"]])
-              and _adopt_state(prev_saved, prev_saved["id"])):
-            # Warm return after one or more intervening OpenRouter turns (same or cycled agy profile).
-            resume = prev_saved["id"]
-            extra_prefix = _openrouter_delta_prefix(history[prev_saved["len"]:])
-        if (resume is None and transport == "acp"
-                and previous.get("fork_from") and previous.get("fork_prefix")
-                and _matches_record({"home": previous.get("home"), "prefix": previous.get("fork_prefix"),
-                                     **({"account": previous["account"]} if "account" in previous else {})},
-                                    history, session_dir=previous.get("fork_dir"))
-                and _adopt_state(previous, previous["fork_from"])):
-            fork_from = previous["fork_from"]
+            def _adopt_state(rec: dict, cid: str) -> bool:
+                nonlocal cross_profile
+                rec_home = rec.get("home")
+                if rec_home == home:
+                    return True
+                if transport != "acp" or rec_home is None:
+                    return False
+                # Flush the source profile's worker before snapshotting its conversation SQLite DB.
+                neon_acp.close(agent)
+                if _sync_agy_conversation(str(rec_home), home, cid):
+                    cross_profile = True
+                    return True
+                return False
 
-        if cross_profile:
-            agent.journal("agy_profile_switch", resumed=bool(resume or fork_from))
+            if previous.get("id") and (previous.get("home") == home or transport == "acp"):
+                saved_len = previous.get("len")
+                if _matches_record(previous, history) and _adopt_state(previous, previous["id"]):
+                    resume = previous["id"]
+                elif (isinstance(saved_len, int) and 0 <= saved_len < len(history)
+                      and _matches_record(previous, history[:saved_len])
+                      and all(isinstance(it, dict) and it.get("role") == "user" and isinstance(it.get("content"), str)
+                              for it in history[saved_len:])
+                      and _adopt_state(previous, previous["id"])):
+                    # Preserve the live ACP session across !command shared outputs and /undo [harness] notes.
+                    resume = previous["id"]
+                    extra_prefix = "\n\n".join(it["content"] for it in history[saved_len:])
+            elif (transport == "acp" and prev_saved.get("id")
+                  and isinstance(prev_saved.get("len"), int) and 0 <= prev_saved["len"] < len(history)
+                  and _matches_record(prev_saved, history[:prev_saved["len"]])
+                  and _adopt_state(prev_saved, prev_saved["id"])):
+                # Warm return after one or more intervening OpenRouter turns (same or cycled agy profile).
+                resume = prev_saved["id"]
+                extra_prefix = _openrouter_delta_prefix(history[prev_saved["len"]:])
+            if (resume is None and transport == "acp"
+                    and previous.get("fork_from") and previous.get("fork_prefix")
+                    and _matches_record({"home": previous.get("home"), "prefix": previous.get("fork_prefix"),
+                                         **({"account": previous["account"]} if "account" in previous else {})},
+                                        history, session_dir=previous.get("fork_dir"))
+                    and _adopt_state(previous, previous["fork_from"])):
+                fork_from = previous["fork_from"]
 
-        handoff = _handoff_prefix(history, session_dir=getattr(agent, "h", None),
-                                  prev_home=previous.get("home") or prev_saved.get("home"), new_home=home)
+            if cross_profile:
+                agent.journal("agy_profile_switch", resumed=bool(resume or fork_from))
+
+        handoff = ("" if continue_from is not None else
+                   _handoff_prefix(history, session_dir=getattr(agent, "h", None),
+                                   prev_home=previous.get("home") or prev_saved.get("home"), new_home=home))
         args = ["--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands",
                 "--model", model_id, "--settings", '{"useG1Credits":false}']
         if agent.cfg.get("agy_yolo", True) is not False:
@@ -1015,21 +1127,42 @@ def neon(agent: Any) -> str | None:
             agent._check_cancel()
         start = time.monotonic()
         if transport == "acp":
-            prefix = extra_prefix if (resume or fork_from) else handoff
-            blocks = _acp_blocks(last_item, prefix=prefix)
-            fallback_blocks = _acp_blocks(last_item, prefix=handoff) if (resume or fork_from) else None
+            if continue_from is not None:
+                blocks = _midturn_continue_blocks()
+                fallback_blocks = None  # Never fall back to session/new after workspace actions started.
+            else:
+                prefix = extra_prefix if (resume or fork_from) else handoff
+                blocks = _acp_blocks(last_item, prefix=prefix)
+                fallback_blocks = _acp_blocks(last_item, prefix=handoff) if (resume or fork_from) else None
             try:
                 result = _acp(agent, home, model_id, mode, resume, fork_from, blocks, fallback_blocks=fallback_blocks)
             except neon_acp.ProtocolError as exc:
-                if exc.quota_exhausted and not exc.mutated and home not in rolled_homes:
+                if exc.quota_exhausted and home not in rolled_homes:
                     neon_acp.close(agent)
                     rolled_homes.add(home)
                     _record_midturn_exhaustion(agent, home)
-                    agent.observe("transport_fallback",
-                                  message="Antigravity profile hit quota before making workspace changes; "
-                                          "checking remaining profiles.")
-                    continue
-                if cross_profile and not exc.mutated and fallback_blocks is not None:
+                    if not exc.mutated and continue_from is None:
+                        agent.observe("transport_fallback",
+                                      message="Antigravity profile hit quota before making workspace changes; "
+                                              "checking remaining profiles.")
+                        continue
+                    cid = exc.conversation_id or (continue_from[1] if continue_from else "")
+                    if not exc.has_children and not exc.has_wakes and _has_agy_conversation_db(home, cid):
+                        _record_agy_tools(agent, exc.tools)
+                        nxt = _peek_profile()
+                        if nxt is not None:
+                            continue_from = (home, cid)
+                            pending_home = nxt
+                            agent.observe("transport_fallback",
+                                          message="Antigravity profile hit quota mid-turn; switching to another "
+                                                  "profile to continue.",
+                                          preserve_output=True)
+                            continue
+                        if not banner_unconfirmed_homes and not credits_enabled(agent.cfg):
+                            continue_from = (home, cid)
+                            continue
+                        _save_agy_conversation(agent, home, cid)
+                if cross_profile and not exc.mutated and continue_from is None and fallback_blocks is not None:
                     # Cross-profile trajectory rejected before any workspace mutation: start fresh with handoff.
                     neon_acp.close(agent)
                     agent.observe("transport_fallback",
@@ -1049,45 +1182,83 @@ def neon(agent: Any) -> str | None:
             elif handoff:
                 message = handoff + "\n" + message
             result = _run(agent, args, message, home=home)
+
+        # Keep streamed Antigravity thought summaries transient; never persist them into Freehand's transcript/journal.
+        agent._summary = ""
+        agent._pending_summaries.clear()
+        reply = result.get("response")
+        if not isinstance(reply, str) or not reply.strip():
+            # Print mode can report SUCCESS with no text when a tool needs interactive approval.
+            homes = agent.cfg.get("agy_homes") or [""]
+            profile = f" profile {homes.index(home) + 1}" if home and home in homes else ""
+            raise AntigravityError(f"Antigravity{profile} returned no reply. A tool may need interactive approval. "
+                                   "Check the workspace before retrying. No task was replayed on OpenRouter.")
+        usage = result["usage"] if isinstance(result.get("usage"), dict) else {}
+        raw_in = usage.get("input_tokens")
+        cached = usage.get("cache_read_tokens") or 0
+        # Antigravity turnUsage reports uncached inputTokens separately from cachedReadTokens; Freehand expects total.
+        total_in = (raw_in + cached) if isinstance(raw_in, int) else (cached or None)
+        # ACP sometimes sends a terminal quota banner followed by end_turn. It is not a successful reply;
+        # record exhaustion and continue on another subscription profile when safe, never spending paid credits
+        # without an authoritative zero from `agy usage --json`.
+        quota_banner = _QUOTA_BANNER_RE.search(reply) if transport in ("acp", "print") else None
+        agent.account({"model": model_id, "status": "incomplete" if quota_banner else "completed",
+                       "_latency_s": time.monotonic() - start,
+                       "usage": {"input_tokens": total_in, "output_tokens": usage.get("output_tokens"),
+                                 "context_tokens": usage.get("context_used"),
+                                 "input_tokens_details": {"cached_tokens": cached if cached else None},
+                                 "output_tokens_details": {"reasoning_tokens": usage.get("thinking_tokens")},
+                                 "cost_usd": 0.0}})
+        _record_agy_tools(agent, result.get("tools"))
+        if quota_banner:
+            neon_acp.close(agent)
+            banner_reset = _parse_banner_reset(quota_banner)
+            pre_text = reply[:quota_banner.start()].strip()
+            rolled_homes.add(home)
+            confirmed = _record_midturn_exhaustion(agent, home, reset_hint=banner_reset)
+            if not confirmed:
+                banner_unconfirmed_homes.add(home)
+            cid = result.get("conversation_id") or (continue_from[1] if continue_from else "")
+            mutated = bool(result.get("mutated"))
+            has_children = bool(result.get("has_children"))
+            has_wakes = bool(result.get("has_wakes") or result.get("wakes"))
+            if transport == "acp" and not has_children and not has_wakes:
+                if not mutated and continue_from is None:
+                    nxt = _peek_profile()
+                    if nxt is not None:
+                        pending_home = nxt
+                        agent.observe("transport_fallback",
+                                      message="Antigravity profile hit quota before making workspace changes; "
+                                              "switching to another profile.")
+                        continue
+                    if not banner_unconfirmed_homes:
+                        agent.observe("transport_fallback",
+                                      message="Antigravity profile hit quota before making workspace changes; "
+                                              "checking remaining profiles.")
+                        continue
+                elif _has_agy_conversation_db(home, cid):
+                    nxt = _peek_profile()
+                    if nxt is not None:
+                        if pre_text:
+                            prior_reply_parts.append(pre_text)
+                        continue_from = (home, cid)
+                        pending_home = nxt
+                        agent.observe("transport_fallback",
+                                      message="Antigravity profile hit quota mid-turn; switching to another "
+                                              "profile to continue.",
+                                      preserve_output=True)
+                        continue
+                    if not banner_unconfirmed_homes and not credits_enabled(agent.cfg):
+                        if pre_text:
+                            prior_reply_parts.append(pre_text)
+                        continue_from = (home, cid)
+                        continue
+                    _save_agy_conversation(agent, home, cid)
+            raise AntigravityError(f"{quota_banner.group().strip()} Check the workspace before retrying. "
+                                   "No task was replayed.")
         break
-    # Keep streamed Antigravity thought summaries transient; never persist them into Freehand's transcript/journal.
-    agent._summary = ""
-    agent._pending_summaries.clear()
-    reply = result.get("response")
-    if not isinstance(reply, str) or not reply.strip():
-        # Print mode can report SUCCESS with no text when a tool needs interactive approval.
-        homes = agent.cfg.get("agy_homes") or [""]
-        profile = f" profile {homes.index(home) + 1}" if home and home in homes else ""
-        raise AntigravityError(f"Antigravity{profile} returned no reply. A tool may need interactive approval. "
-                               "Check the workspace before retrying. No task was replayed on OpenRouter.")
-    usage = result["usage"] if isinstance(result.get("usage"), dict) else {}
-    raw_in = usage.get("input_tokens")
-    cached = usage.get("cache_read_tokens") or 0
-    # Antigravity turnUsage reports uncached inputTokens separately from cachedReadTokens; Freehand expects total input.
-    total_in = (raw_in + cached) if isinstance(raw_in, int) else (cached or None)
-    # ACP sometimes sends a terminal quota banner followed by end_turn. It is not a successful reply,
-    # nor is streamed text a trusted RPC error authorising a retry or a paid fallback.
-    quota_banner = transport == "acp" and re.search(
-        r"(?:^|\n)⚠\ufe0f? Individual quota reached\. Please upgrade your subscription to increase your limits\. "
-        r"Resets in (?:[0-9]+[hms] *)+\.\s*\Z", reply
-    )
-    agent.account({"model": model_id, "status": "incomplete" if quota_banner else "completed",
-                   "_latency_s": time.monotonic() - start,
-                   "usage": {"input_tokens": total_in, "output_tokens": usage.get("output_tokens"),
-                             "context_tokens": usage.get("context_used"),
-                             "input_tokens_details": {"cached_tokens": cached if cached else None},
-                             "output_tokens_details": {"reasoning_tokens": usage.get("thinking_tokens")},
-                             "cost_usd": 0.0}})
-    for tool in result.get("tools") or []:
-        # Persist lightweight human-facing step metadata (never raw tool output) so reloads/exports retain turn work.
-        agent.journal("agy_tool", title=tool.get("title", "Tool"), tool_kind=tool.get("tool_kind", "other"),
-                      status=tool.get("status", "completed"), paths=tool.get("paths") or [],
-                      **({"command": tool["command"]} if tool.get("command") else {}),
-                      **({"diff": tool["diff"]} if tool.get("diff") else {}))
-    if quota_banner:
-        neon_acp.close(agent)
-        raise AntigravityError(f"{quota_banner.group().strip()} Check the workspace before retrying. "
-                               "No task was replayed.")
+    if prior_reply_parts:
+        reply = "\n\n".join([*prior_reply_parts, reply])
     wakes = result.get("wakes", []) if transport == "acp" else []
     for text, _ in wakes:
         agent.items.append({"role": "user", "content": text})

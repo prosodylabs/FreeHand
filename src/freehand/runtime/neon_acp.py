@@ -42,12 +42,18 @@ class ProtocolError(Exception):
     """Only local diagnostics, never the server's raw JSON or credentials."""
 
     def __init__(self, message: str, *, code: int | None = None, detail: str = "",
-                 mutated: bool = False, quota_exhausted: bool = False) -> None:
+                 mutated: bool = False, quota_exhausted: bool = False,
+                 conversation_id: str = "", tools: list[dict] | None = None,
+                 has_children: bool = False, has_wakes: bool = False) -> None:
         super().__init__(message)
         self.code = code
         self.detail = detail
         self.mutated = mutated
         self.quota_exhausted = quota_exhausted
+        self.conversation_id = conversation_id
+        self.tools = list(tools) if tools else []
+        self.has_children = has_children
+        self.has_wakes = has_wakes
 
 
 def _is_quota_error(code: int | None, detail: str, message: str, stderr_tail: collections.deque) -> bool:
@@ -656,7 +662,12 @@ class Client:
         except ProtocolError as exc:
             close_thought()
             # Neither child actions nor a concurrent prompt may be replayed on another profile.
-            exc.mutated = exc.mutated or mutated or bool(children.steps) or bool(agent.acp_receipts)
+            exc.has_children = exc.has_children or bool(children.steps)
+            exc.has_wakes = exc.has_wakes or bool(agent.acp_receipts)
+            exc.mutated = exc.mutated or mutated or exc.has_children or exc.has_wakes
+            exc.conversation_id = exc.conversation_id or self.session
+            if not exc.tools:
+                exc.tools = [tools[k] for k in tool_order if k in tools]
             exc.quota_exhausted = exc.quota_exhausted or _is_quota_error(
                 exc.code, exc.detail, str(exc), self.stderr_tail
             )
@@ -673,16 +684,23 @@ class Client:
                 pass
             raise
         close_thought()
-        mutated = mutated or bool(children.steps) or bool(agent.acp_receipts)
+        has_children = bool(children.steps)
+        has_wakes = bool(agent.acp_receipts)
+        mutated = mutated or has_children or has_wakes
         if blocked_title is not None:
             raise ProtocolError(f"Tool approval required for {blocked_title}. Freehand did not grant it.",
-                                mutated=mutated)
+                                mutated=mutated, conversation_id=self.session,
+                                tools=[tools[k] for k in tool_order if k in tools],
+                                has_children=has_children, has_wakes=has_wakes)
         if result.get("stopReason") != "end_turn":
             reason = _text(result.get("stopReason"))
             extra = f" ({reason})" if reason else ""
             raise ProtocolError(f"Antigravity stopped before completing the turn{extra}.",
                                 mutated=mutated,
-                                quota_exhausted=_is_quota_error(None, reason, reason, self.stderr_tail))
+                                quota_exhausted=_is_quota_error(None, reason, reason, self.stderr_tail),
+                                conversation_id=self.session,
+                                tools=[tools[k] for k in tool_order if k in tools],
+                                has_children=has_children, has_wakes=has_wakes)
         usage.update(_usage(result))
         return {
             "response": "".join(parts),
@@ -690,6 +708,9 @@ class Client:
             "conversation_id": self.session,
             "usage": usage,
             "tools": [tools[k] for k in tool_order if k in tools],
+            "mutated": mutated,
+            "has_children": has_children,
+            "has_wakes": has_wakes,
         }
 
 

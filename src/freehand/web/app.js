@@ -2046,7 +2046,7 @@ function showEvent(ev) {
     case "retry_end":
       break;
     case "transport_fallback":
-      rollbackCall();
+      if (!ev.preserve_output) rollbackCall();
       transportNotice(ev);
       working("thinking");
       break;

@@ -95,9 +95,15 @@ crosses into OpenRouter fallback, FreeHand restores your user `AGENTS.md`, skill
 OpenRouter's system prompt, summarizes recent Antigravity file/command actions, resets context-size estimates to
 prevent false compaction, and retries once with `high` if OpenRouter rejects `xhigh` effort. Returning from OpenRouter
 to Antigravity (on the same profile or a cycled profile) resumes the warm ACP session with a compact delta of the
-intervening OpenRouter work. If a profile hits quota mid-turn *before* running any mutating tool (`edit`, `delete`,
-`move`, `execute`), FreeHand records its cooldown and safely rolls over to remaining profiles (or waits/falls back);
-if mutating tools already ran, FreeHand stops without replaying. Forking or branching at the tip uses `session/fork`
+intervening OpenRouter work. If a profile hits quota mid-turn (whether via an RPC error or Antigravity's terminal
+quota banner) *before* running any mutating tool (`edit`, `delete`, `move`, `execute`), FreeHand records its cooldown
+and safely rolls over to remaining profiles (or waits/falls back once exhaustion is confirmed by `agy usage --json`).
+If quota is hit mid-turn *after* workspace actions started and no native subagents or live wakes are in flight,
+FreeHand closes the exhausted worker, records its cooldown, syncs its local conversation trajectory DB into the next
+available Antigravity profile, and resumes natively via `session/resume` with a continuation prompt (never replaying
+from scratch or crossing to paid OpenRouter mid-turn); if no other profile is available under `/credits off` and
+exhaustion is verified, it waits for the earliest reset and resumes the saved trajectory. Forking or branching at the
+tip uses `session/fork`
 when supported, and stale saved IDs fall back cleanly to a fresh session with visible history. Attached images travel natively over ACP (`promptCapabilities.image`). Global MCP servers stay behind `freehand mcp`
 in bash by default (matching FreeHand's bash-first MCP model); set `"agy_forward_mcp": true` only if you explicitly
 want FreeHand to forward them as ACP `mcpServers`. Optional connection settings: `"agy_yolo": false` (default `true`),
