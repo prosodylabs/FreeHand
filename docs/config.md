@@ -50,14 +50,15 @@ file; a session started with another `--provider` does not take them.
 
 Set `model_menu` in `~/.freehand/config.json` to choose which models appear in the terminal and browser.
 Each model ID maps to a saved connection ID, a route and a display name. FreeHand keeps the order in the file.
-For example, these entries assume two [subscription connections](subscriptions.md) and a gateway with a saved
-model list.
+For example, these entries assume two [subscription connections](subscriptions.md), a direct OpenRouter connection
+and a gateway. Both OpenRouter and the gateway have saved model lists.
 
 ```json
 {
   "model_menu": {
     "google/gemini-4-neon": {"connection": "neon", "route": "google", "label": "Neon"},
     "google/gemini-4-carbon": {"connection": "neon", "route": "google", "label": "Carbon"},
+    "google/gemini-4-argon": {"connection": "openrouter", "route": "openrouter", "label": "Argon (Normal)"},
     "google/gemini-4-argon:batch": {"connection": "openrouter", "route": "openrouter", "label": "Argon (Batch)"},
     "gpt-6.3-astra": {"connection": "astra", "route": "openai", "label": "Astra 6.3"},
     "inkling-2-mini": {"connection": "athena-gateway", "route": "local", "label": "Inkling 2 Mini"},

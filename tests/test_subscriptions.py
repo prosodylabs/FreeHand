@@ -131,22 +131,40 @@ def test_paid_turn(tmp_path, monkeypatch, name):
     assert not a._openrouter
 
 
-def test_argon_restricted_to_openrouter_batch_only(tmp_path, monkeypatch):
+def test_argon_restricted_to_direct_openrouter(tmp_path, monkeypatch):
     a = routed(tmp_path, monkeypatch, "neon")
-    for bad in ("gemini-pro-orchestrator-argon", "google/gemini-4-argon", subs.ARGON):
+    for bad in ("gemini-pro-orchestrator-argon", *subs.ARGON_MODELS):
         a.cfg["model"] = bad
         assert not subs.route(a.cfg) and not subs.argon_route(a.cfg)
         monkeypatch.setattr(a, "call_model", lambda: pytest.fail("disallowed argon request"))
         status, msg = a.submit("hello")
         assert status == "error" and subs.ARGON in msg
 
-    batch_cfg = dict(provider=providers.CHAT, model=subs.ARGON, api_base=subs.OPENROUTER,
-                     api_key_env=subs.KEY, auth="api_key")
-    assert subs.argon_route(batch_cfg) and not subs.route(batch_cfg)
-    for change in (dict(model="google/gemini-4-argon"), dict(model="gemini-pro-orchestrator-argon"),
-                   dict(subscription_route="neon"), dict(api_base="http://localhost:8010/v1"),
-                   dict(provider=providers.RESPONSES), dict(auth="none"), dict(gateway=True), dict(accounts=True)):
-        assert not subs.argon_route(dict(batch_cfg, **change))
+    for model in subs.ARGON_MODELS:
+        cfg = dict(provider=providers.CHAT, model=model, api_base=subs.OPENROUTER, api_key_env=subs.KEY, auth="api_key")
+        assert subs.argon_route(cfg) and not subs.route(cfg)
+        for change in (dict(model="google/gemini-4-argon:other"), dict(model="gemini-pro-orchestrator-argon"),
+                       dict(subscription_route="neon"), dict(api_base="http://localhost:8010/v1"),
+                       dict(provider=providers.RESPONSES), dict(auth="none"), dict(gateway=True), dict(accounts=True)):
+            assert not subs.argon_route(dict(cfg, **change))
+
+
+def test_openrouter_argon_normal_streams_chat_without_batch(tmp_path, monkeypatch):
+    h = make_session(tmp_path, subs.OPENROUTER, provider=providers.CHAT, model=subs.ARGON_NORMAL,
+                     api_key_env=subs.KEY, auth="api_key", reasoning_effort="high")
+    monkeypatch.setattr(providers, "api_key", lambda env: "sk-or-test")
+
+    def post(owner, url, headers, body, read):
+        assert url == subs.OPENROUTER + "/chat/completions"
+        assert body["model"] == "google/gemini-4-argon" and body["stream"]
+        assert body["reasoning"] == {"effort": "high"}
+        return {"choices": [{"finish_reason": "stop", "message": {"content": "normal ok"}}]}
+
+    monkeypatch.setattr(providers, "_post", post)
+    monkeypatch.setattr(providers.Chat, "send_openrouter_batch", lambda *args: pytest.fail("unexpected batch"))
+    a = agent.Agent(h)
+    a.start()
+    assert a.submit("hello") == ("replied", "normal ok")
 
 
 def test_openrouter_argon_batch_api_polling_results_and_no_background_jobs(tmp_path, monkeypatch):

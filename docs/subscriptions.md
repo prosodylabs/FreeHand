@@ -79,10 +79,11 @@ With the [model menu](config.md#a-short-model-menu-across-connections) configure
 for one new session, or `/model carbon` to switch the current conversation and the default. Carbon accepts `low`,
 `medium` and `high` effort. A connection set to `xhigh` uses `high` for Carbon and keeps `xhigh` for Neon.
 
-**Argon (`google/gemini-4-argon:batch`)** is restricted to OpenRouter's half-price `:batch` endpoint on a direct
-OpenRouter connection (`route: "openrouter"` in `model_menu`, not Antigravity or non-batch `google/gemini-4-argon`).
-Run `freehand --model argon` for one new session, or `/model argon` in the terminal to switch the current
-conversation and the default.
+**Argon** uses a direct, paid OpenRouter connection (`route: "openrouter"`), not Antigravity.
+Run `freehand --model argon-normal` for streaming chat (`google/gemini-4-argon`).
+`freehand --model argon` still uses the half-price batch endpoint (`google/gemini-4-argon:batch`).
+These switches apply to one new session. In the terminal, `/model argon-normal` and `/model argon`
+switch both the current conversation and the default.
 
 FreeHand starts `agy acp --include-default-customizations=false --dangerously-skip-permissions --gemini-dir
 <profile>/.gemini` when either model first needs it, keeping your real `HOME` and `FREEHAND_SESSION` intact for tools

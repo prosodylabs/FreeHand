@@ -3017,6 +3017,12 @@ class Interactive:
             self.say(plan_text(self.agent))
         elif cmd == "/model":
             self.model_menu = connections.model_menu()
+            argon = subscriptions.argon_model(arg)
+            if argon:
+                if self.model_menu and argon not in self.model_menu:
+                    self.say("That Argon model is not in the menu. Use /model to see the choices.", "warn")
+                    return None
+                arg = argon
             if self.model_menu:
                 self.pick_saved_model(arg)
                 return None
@@ -3062,10 +3068,8 @@ class Interactive:
                     if had_items:
                         self.say(f"Switched to the {providers.FORMAT_NAMES[route['provider']]} API; the transcript "
                                  "was converted and earlier reasoning left out.", "dim")
-            if arg and arg.casefold() == "argon":
-                arg = subscriptions.ARGON
             if arg and subscriptions.is_argon(arg) and not subscriptions.argon_route({**self.agent.cfg, "model": arg}):
-                self.say(f"Argon is available only via OpenRouter (batch) as {subscriptions.ARGON}.", "err")
+                self.say(subscriptions.ARGON_ERROR, "err")
                 return None
             if arg:
                 effort = self.agent.cfg.get("reasoning_effort")

@@ -184,8 +184,7 @@ def validate(config: Any) -> dict:
         require("{" not in str(config["api_base"]), "Fill in the region, resource or project in the service's address.")
         config["api_base"] = endpoint(config["api_base"])
     if subscriptions.is_argon(config.get("model")):
-        require(subscriptions.argon_route(config),
-                f"Argon is available only via OpenRouter (batch) as {subscriptions.ARGON}.")
+        require(subscriptions.argon_route(config), subscriptions.ARGON_ERROR)
     return config
 
 

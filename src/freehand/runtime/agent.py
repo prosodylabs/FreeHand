@@ -1904,7 +1904,7 @@ class Agent:
             )
             self.context_est = None
         elif _subs.is_argon(self.cfg.get("model")) and not _subs.argon_route(self.cfg):
-            return "error", f"Argon is available only via OpenRouter (batch) as {_subs.ARGON}."
+            return "error", _subs.ARGON_ERROR
         # Keep session-wide turn numbers while giving each run its own loop budget.
         start_turn = self.meta["turn"]
         empty_replies = 0

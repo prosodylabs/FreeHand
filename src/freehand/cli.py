@@ -1527,16 +1527,17 @@ def main(argv: list[str] | None = None) -> int:
         if subscriptions.route(cfg) != "neon":
             print("Carbon needs a saved Antigravity subscription connection.", file=sys.stderr)
             return 2
-    elif (args.session_model or "").casefold() in ("argon", subscriptions.ARGON):
-        overrides["model"] = subscriptions.ARGON
+    elif subscriptions.is_argon(args.session_model):
+        model = subscriptions.argon_model(args.session_model)
+        if not model:
+            print(subscriptions.ARGON_ERROR, file=sys.stderr)
+            return 2
+        overrides["model"] = model
         if not (args.cont or args.resume is not None):
             cfg = session.new_config(cwd, interactive=False, overrides=overrides)
             if not subscriptions.argon_route(cfg):
-                print(f"Argon is available only via OpenRouter (batch) as {subscriptions.ARGON}.", file=sys.stderr)
+                print(subscriptions.ARGON_ERROR, file=sys.stderr)
                 return 2
-    elif subscriptions.is_argon(args.session_model):
-        print(f"Argon is available only via OpenRouter (batch) as {subscriptions.ARGON}.", file=sys.stderr)
-        return 2
     if args.provider == "openai-chat" and not (args.api_base and args.session_model):
         print("--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 "
               "--model <model id> --api-key-env OPENROUTER_API_KEY).", file=sys.stderr)

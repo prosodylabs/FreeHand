@@ -145,57 +145,74 @@ def setup_argon():
         "name": "OpenRouter",
         "config": {"provider": "openai-chat", "model": subs.ARGON, "api_base": subs.OPENROUTER,
                    "api_key_env": subs.KEY, "reasoning_effort": "xhigh",
-                   "model_options": {subs.ARGON: {"context_window": 1048576, "max_output_tokens": 32768}}},
-        "models": [subs.ARGON],
+                   "model_options": {m: {"context_window": 1048576, "max_output_tokens": 32768}
+                                     for m in subs.ARGON_MODELS}},
+        "models": list(subs.ARGON_MODELS),
     }
     data["model_menu"][subs.ARGON] = {
         "connection": "openrouter", "route": "openrouter", "label": "Argon (Batch)"}
-    # Any stale Antigravity or non-batch Argon entry must be filtered out of model_menu.
+    data["model_menu"][subs.ARGON_NORMAL] = {
+        "connection": "openrouter", "route": "openrouter", "label": "Argon (Normal)"}
     data["model_menu"]["gemini-pro-orchestrator-argon"] = {
         "connection": "neon", "route": "google", "label": "Argon (Orchestrator)"}
-    data["model_menu"]["google/gemini-4-argon"] = {
-        "connection": "openrouter", "route": "openrouter", "label": "Argon (Non-batch)"}
     session.write_settings(data)
     return data
 
 
-def test_argon_picker_uses_openrouter_batch_only(tmp_path):
+@pytest.mark.parametrize("name,model,label", [("argon", subs.ARGON, "Batch"),
+                                              ("argon-normal", subs.ARGON_NORMAL, "Normal")])
+def test_argon_picker_uses_direct_openrouter(tmp_path, name, model, label):
     setup_argon()
     app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path)
     offered = app.models()
     assert subs.ARGON in offered
     assert "gemini-pro-orchestrator-argon" not in offered
-    assert "google/gemini-4-argon" not in offered
-    app.command("/model argon")
+    assert subs.ARGON_NORMAL in offered
+    app.command("/model " + name)
     cfg = app.agent.cfg
-    assert cfg["model"] == subs.ARGON and subs.argon_route(cfg) and not subs.route(cfg)
+    assert cfg["model"] == model and subs.argon_route(cfg) and not subs.route(cfg)
     assert cfg["connection_id"] == "openrouter" and "agy_homes" not in cfg
     assert session.model_efforts(cfg) == ["low", "medium", "high"]
     assert cfg["reasoning_effort"] == "high"
     assert cfg["context_window"] == 1048576 and cfg["max_output_tokens"] == 32768
     head = app.footer_parts()[0]
-    assert head.startswith("[openrouter] Argon (Batch) · high")
+    assert head.startswith(f"[openrouter] Argon ({label}) · high")
     assert "[openrouter] [openrouter]" not in head
-    assert session.new_config(tmp_path, interactive=True)["model"] == subs.ARGON
+    assert session.new_config(tmp_path, interactive=True)["model"] == model
     app.command("/model neon")
     assert cfg["model"] == subs.NEON and subs.route(cfg) == "neon"
 
 
-def test_argon_web_selection_enforces_openrouter_batch_only(tmp_path):
+def test_missing_normal_argon_does_not_select_batch_by_substring(tmp_path):
+    data = setup_argon()
+    data["connections"]["openrouter"]["models"].remove(subs.ARGON_NORMAL)
+    session.write_settings(data)
+    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path)
+    assert subs.ARGON_NORMAL not in app.models()
+    app.command("/model argon-normal")
+    assert app.agent.cfg["model"] == subs.ASTRA
+
+
+def test_argon_web_selection_enforces_direct_openrouter(tmp_path):
     setup_argon()
     ctl = control.Controller(session.create(tmp_path, interactive=True), tmp_path)
-    for disallowed in ("gemini-pro-orchestrator-argon", "google/gemini-4-argon"):
-        with pytest.raises(control.ControlError, match="OpenRouter \\(batch\\)"):
+    for disallowed in ("gemini-pro-orchestrator-argon", "google/gemini-4-argon:other"):
+        with pytest.raises(control.ControlError, match="direct OpenRouter"):
             ctl.configure("model", disallowed)
     ctl.configure("model", "argon")
     state = ctl.state()
     assert server.Hub.current_service(session.read_settings()) == "openrouter"
     assert state["model"] == subs.ARGON and state["service"] == "OpenRouter API"
     assert state["efforts"] == ["low", "medium", "high"] and state["reasoning_effort"] == "high"
+    ctl.configure("model", "argon-normal")
+    assert ctl.state()["model"] == subs.ARGON_NORMAL and subs.argon_route(ctl.agent.cfg)
 
 
-@pytest.mark.parametrize("model", ["argon", subs.ARGON])
-def test_argon_cli_selects_openrouter_batch_only_for_this_session(tmp_path, monkeypatch, model):
+@pytest.mark.parametrize("model,expected", [
+    ("argon", subs.ARGON), ("argon-batch", subs.ARGON), (subs.ARGON, subs.ARGON),
+    ("argon-normal", subs.ARGON_NORMAL), (subs.ARGON_NORMAL, subs.ARGON_NORMAL),
+])
+def test_argon_cli_selects_openrouter_for_this_session_only(tmp_path, monkeypatch, model, expected):
     original = setup_argon()
     monkeypatch.chdir(tmp_path)
     calls = []
@@ -207,11 +224,11 @@ def test_argon_cli_selects_openrouter_batch_only_for_this_session(tmp_path, monk
     monkeypatch.setattr(cli, "run_print", run_print)
     assert cli.main(["--model", model, "-p", "hi"]) == 0
     cfg, = calls
-    assert cfg["model"] == subs.ARGON and subs.argon_route(cfg) and not subs.route(cfg)
+    assert cfg["model"] == expected and subs.argon_route(cfg) and not subs.route(cfg)
     assert cfg["connection_id"] == "openrouter" and cfg["reasoning_effort"] == "high"
     assert session.read_settings() == original
     assert cli.main(["--model", model, "--effort", "xhigh", "-p", "hi"]) == 2
-    assert cli.main(["--model", "google/gemini-4-argon", "-p", "hi"]) == 2
+    assert cli.main(["--model", "google/gemini-4-argon:other", "-p", "hi"]) == 2
     assert cli.main(["--model", "gemini-pro-orchestrator-argon", "-p", "hi"]) == 2
     original["connections"]["openrouter"]["models"] = []
     session.write_settings(original)
@@ -265,17 +282,18 @@ def test_browser_carbon_pick_uses_antigravity_high(page, tmp_path):
     assert subs.route(session.new_config(tmp_path, interactive=True)) == "neon"
 
 
-def test_browser_argon_pick_displays_openrouter_batch_without_double_prefix(page, tmp_path):
+@pytest.mark.parametrize("variant,model", [("Batch", subs.ARGON), ("Normal", subs.ARGON_NORMAL)])
+def test_browser_argon_pick_displays_openrouter_without_double_prefix(page, tmp_path, variant, model):
     setup_argon()
     session.set_trust(tmp_path, True)
     page.eval("loadOverview()")
-    page.eval("runCommand('/model argon')")
+    page.eval(f"runCommand('/model {variant}')")
     label = page.eval("document.querySelector('#model-list button .name').textContent")
-    assert label == "[openrouter] Argon (Batch)"
+    assert label == f"[openrouter] Argon ({variant})"
     page.eval("document.querySelector('#model-list button').click()")
-    page.wait_for(f"view.overview.model === {json.dumps(subs.ARGON)}")
+    page.wait_for(f"view.overview.model === {json.dumps(model)}")
     text = page.eval("$('model').textContent")
-    assert text.startswith("[openrouter] Argon (Batch)")
+    assert text.startswith(label)
     assert not text.startswith("[openrouter] [openrouter]")
     assert page.eval("$('model').querySelector('.effort')?.textContent") == "High"
 

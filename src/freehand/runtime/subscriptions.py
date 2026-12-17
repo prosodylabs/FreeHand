@@ -30,7 +30,10 @@ ASTRA = "gpt-6.3-astra"
 NEON = "google/gemini-4-neon"
 CARBON = "google/gemini-4-carbon"
 AGY_EFFORTS = {NEON: ("low", "medium", "high", "xhigh"), CARBON: ("low", "medium", "high")}
-ARGON = "google/gemini-4-argon:batch"
+ARGON_NORMAL = "google/gemini-4-argon"
+ARGON = ARGON_NORMAL + ":batch"
+ARGON_MODELS = (ARGON, ARGON_NORMAL)
+ARGON_ERROR = f"Argon is available only via direct OpenRouter as {ARGON_NORMAL} or {ARGON}."
 VALID_AGY_MODES = ("auto", "accept-edits", "plan", "default")
 
 # Cache verified useG1Credits=false checks keyed by (home, settings.json mtime_ns) when settings.json exists.
@@ -49,12 +52,20 @@ def is_argon(model: Any) -> bool:
     return "argon" in str(model or "").strip().lower()
 
 
+def argon_model(name: str) -> str | None:
+    """Keep existing `argon` invocations on the cheaper batch endpoint."""
+    name = name.casefold()
+    if name in ARGON_MODELS:
+        return name
+    return {"argon": ARGON, "argon-batch": ARGON, "argon-normal": ARGON_NORMAL}.get(name)
+
+
 def argon_route(cfg: dict) -> bool:
-    """Argon is restricted to OpenRouter's half-price batch endpoint (`google/gemini-4-argon:batch`)."""
+    """Both Argon variants require a direct OpenRouter connection."""
     if cfg.get("gateway") or cfg.get("accounts") or cfg.get("subscription_route"):
         return False
     base = str(cfg.get("api_base") or "").rstrip("/")
-    return (cfg.get("model") == ARGON and cfg.get("provider") == providers.CHAT
+    return (cfg.get("model") in ARGON_MODELS and cfg.get("provider") == providers.CHAT
             and cfg.get("auth") in (None, "auto", "api_key") and base == OPENROUTER)
 
 

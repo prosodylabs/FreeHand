@@ -1301,11 +1301,11 @@ class Controller:
         self.suggestions.cancel()
         changes: dict[str, Any] = {key: value}
         if key == "model":
-            if value.casefold() == "argon":
-                value = subscriptions.ARGON
+            if subscriptions.is_argon(value):
+                value = subscriptions.argon_model(value)
+                if not value:
+                    raise ControlError(subscriptions.ARGON_ERROR)
                 changes[key] = value
-            if subscriptions.is_argon(value) and value != subscriptions.ARGON:
-                raise ControlError(f"Argon is available only via OpenRouter (batch) as {subscriptions.ARGON}.")
             if connections.model_menu():
                 if value.casefold() == "carbon":
                     value = subscriptions.CARBON
@@ -1316,7 +1316,7 @@ class Controller:
                 self.mine()
                 return
             if subscriptions.is_argon(value) and not subscriptions.argon_route({**self.agent.cfg, "model": value}):
-                raise ControlError(f"Argon is available only via OpenRouter (batch) as {subscriptions.ARGON}.")
+                raise ControlError(subscriptions.ARGON_ERROR)
             gw = self.agent.cfg.get("gateway")
             route = session.gateway_route(value, gw) if gw else None
             if route and route["provider"] != self.agent.provider.name:
