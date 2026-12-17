@@ -2973,7 +2973,7 @@ function drawModel() {
   const model = next.model || from.model || "", effort = next.reasoning_effort || from.reasoning_effort;
   const item = view.overview?.model_menu?.[model];
   const routed = item && (next.model || onMenuRoute(item));
-  const direct = !next.model && from.service === "OpenRouter API"
+  const direct = !next.model && !routed && from.service === "OpenRouter API"
     && Object.keys(view.overview?.model_menu || {}).length;
   const label = !next.model && from.paid_turn ? `[openrouter] ${item?.label || modelLabel(model)}`
     : routed ? menuLabel(item) : modelLabel(model);

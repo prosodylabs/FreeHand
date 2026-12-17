@@ -183,6 +183,9 @@ def validate(config: Any) -> dict:
     if config.get("api_base"):
         require("{" not in str(config["api_base"]), "Fill in the region, resource or project in the service's address.")
         config["api_base"] = endpoint(config["api_base"])
+    if subscriptions.is_argon(config.get("model")):
+        require(subscriptions.argon_route(config),
+                f"Argon is available only via OpenRouter (batch) as {subscriptions.ARGON}.")
     return config
 
 
@@ -228,11 +231,19 @@ def model_menu(settings: dict | None = None) -> dict[str, dict]:
         cfg = dict(profile["config"], model=model)
         route = item["route"]
         plan = subscriptions.route(cfg)
-        if route in ("google", "openai"):
+        if subscriptions.is_argon(model):
+            if (route != "openrouter" or not subscriptions.argon_route(cfg)
+                    or not isinstance(profile.get("models"), list) or model not in profile["models"]):
+                continue
+        elif route in ("google", "openai"):
             if plan != {"google": "neon", "openai": "astra"}[route]:
                 continue
         elif plan or not isinstance(profile.get("models"), list) or model not in profile["models"]:
             continue
+        elif route == "openrouter":
+            if (str(cfg.get("api_base") or "").rstrip("/") != subscriptions.OPENROUTER
+                    or cfg.get("provider") != providers.CHAT):
+                continue
         elif route in ("local", "kaya") and str(cfg.get("api_base") or "").rstrip("/") == subscriptions.OPENROUTER:
             continue
         result[model] = {"connection": cid, "label": item["label"], "route": route, "subscription": bool(plan)}

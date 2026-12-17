@@ -28,7 +28,7 @@ OPENROUTER = "https://openrouter.ai/api/v1"
 KEY = "OPENROUTER_API_KEY"
 ASTRA = "gpt-6.3-astra"
 NEON = "google/gemini-4-neon"
-ARGON = "gemini-pro-orchestrator-argon"
+ARGON = "google/gemini-4-argon:batch"
 VALID_AGY_MODES = ("auto", "accept-edits", "plan", "default")
 
 # Cache verified useG1Credits=false checks keyed by (home, settings.json mtime_ns) when settings.json exists.
@@ -43,6 +43,19 @@ _BANNER_UNIT_S = {"d": 86400, "h": 3600, "m": 60, "s": 1}
 _UNSET = object()
 
 
+def is_argon(model: Any) -> bool:
+    return "argon" in str(model or "").strip().lower()
+
+
+def argon_route(cfg: dict) -> bool:
+    """Argon is restricted to OpenRouter's half-price batch endpoint (`google/gemini-4-argon:batch`)."""
+    if cfg.get("gateway") or cfg.get("accounts") or cfg.get("subscription_route"):
+        return False
+    base = str(cfg.get("api_base") or "").rstrip("/")
+    return (cfg.get("model") == ARGON and cfg.get("provider") == providers.CHAT
+            and cfg.get("auth") in (None, "auto", "api_key") and base == OPENROUTER)
+
+
 def credits_enabled(cfg: dict) -> bool:
     """Whether paid OpenRouter fallback is currently permitted for this session ('once' or True)."""
     return credits_mode(cfg) != "off"
@@ -50,8 +63,6 @@ def credits_enabled(cfg: dict) -> bool:
 
 def credits_mode(cfg: dict) -> str:
     """'once', 'on', or 'off'."""
-    if cfg.get("model") == ARGON:
-        return "off"  # The standalone Argon model on OpenRouter is not the Orchestrator.
     val = cfg.get("openrouter_credits")
     if val == "once":
         return "once"
@@ -67,7 +78,7 @@ def route(cfg: dict) -> str:
             and cfg.get("provider") == providers.RESPONSES and cfg.get("auth") == "chatgpt"
             and (not base or base == providers.Responses.api_base)):
         return "astra"
-    if (cfg.get("subscription_route") == "neon" and cfg.get("model") in (NEON, ARGON)
+    if (cfg.get("subscription_route") == "neon" and cfg.get("model") == NEON
             and cfg.get("provider") == providers.CHAT and cfg.get("auth") == "api_key"
             and base == OPENROUTER and cfg.get("api_key_env") == KEY):
         return "neon"
@@ -952,13 +963,10 @@ def neon(agent: Any) -> str | None:
     transport = agent.cfg.get("agy_transport", "acp")
     if transport not in ("acp", "print"):
         raise AntigravityError("Choose acp or print for agy_transport.")
-    if agent.cfg.get("model") == ARGON:
-        model_id = ARGON
-    else:
-        effort = agent.cfg.get("reasoning_effort") or "high"
-        if effort not in ("low", "medium", "high", "xhigh"):
-            raise AntigravityError("Choose low, medium, high or xhigh for Antigravity Neon.")
-        model_id = "gemini-4-neon-" + effort
+    effort = agent.cfg.get("reasoning_effort") or "high"
+    if effort not in ("low", "medium", "high", "xhigh"):
+        raise AntigravityError("Choose low, medium, high or xhigh for Antigravity Neon.")
+    model_id = "gemini-4-neon-" + effort
     raw_mode = agent.cfg.get("agy_mode")
     yolo = agent.cfg.get("agy_yolo", True) is not False
     if raw_mode:
@@ -980,8 +988,8 @@ def neon(agent: Any) -> str | None:
     if transport == "print":
         message = last_item.get("content")
         if not isinstance(message, str) or any(isinstance(item.get("content"), list) for item in history):
-            target = "ACP transport" if model_id == ARGON else "ACP transport or OpenRouter"
-            raise AntigravityError(f"Antigravity print mode accepts text only. Use {target} for images.")
+            raise AntigravityError("Antigravity print mode accepts text only. Use ACP transport or OpenRouter for "
+                                   "images.")
 
     previous = agent.meta.get("antigravity", {})
     prev_saved = agent.meta.get("antigravity_prev", {})

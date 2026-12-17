@@ -258,8 +258,6 @@ def model_efforts(config: dict[str, Any], model: str | None = None) -> list[str]
     """The reasoning efforts to offer for *model* (default: the config's) at the config's service: those the service
     publishes, [] when it cannot be set, and every level but "none" when nothing is known (a gateway, say)."""
     name = str(model if model is not None else config.get("model") or "")
-    if name == subscriptions.ARGON:
-        return []  # agy rejects --effort on the Orchestrator, even when Neon has a saved effort.
     cached = modelmetadata.clean_efforts(models_cache().get("efforts"))
     found = modelmetadata.efforts([cached, modelmetadata.bundled_efforts()], config.get("api_base"), name)
     return list(modelmetadata.DEFAULT_EFFORTS) if found is None else found
@@ -560,12 +558,18 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     settings = load_settings() if settings is None else settings
     if (overrides and overrides.get("model") == subscriptions.ARGON
             and not any(k in overrides for k in ("provider", "api_base", "api_key_env"))):
-        # A one-session Orchestrator pick needs the saved Antigravity profiles, not the current provider.
+        # A one-session Argon pick uses the saved OpenRouter (batch) connection without changing the default.
         from freehand import connections
-        choice = connections.model_menu(settings).get(subscriptions.ARGON)
-        if choice and choice["route"] == "google":
+        if isinstance(settings.get("model_menu"), dict) and settings["model_menu"]:
+            choice = connections.model_menu(settings).get(subscriptions.ARGON)
+            cid = choice["connection"] if choice and choice["route"] == "openrouter" else None
+        else:
+            cid = next((k for k, p in (settings.get("connections") or {}).items()
+                        if isinstance(p, dict) and isinstance(p.get("config"), dict)
+                        and subscriptions.argon_route(dict(p["config"], model=subscriptions.ARGON))), None)
+        if cid:
             settings = connections.materialize(settings)
-            connections.activate(settings, choice["connection"])
+            connections.activate(settings, cid)
     gw = settings.get("gateway")
     gw = gw if isinstance(gw, dict) and gw.get("api_base") else None
     if (overrides or {}).get("provider"):

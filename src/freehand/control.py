@@ -1273,8 +1273,6 @@ class Controller:
                 valid = type(value) is bool or value in ("on", "off", "once")
                 if not subscriptions.route(self.agent.cfg) or not valid:
                     raise ControlError("Use /credits on, once, or off on an Astra or Neon subscription connection.")
-                if value in (True, "on", "once") and self.agent.cfg.get("model") == subscriptions.ARGON:
-                    raise ControlError("Argon (Orchestrator) is subscription-only.")
                 if self.locked_elsewhere():
                     raise ControlError("Change credits in the FreeHand window running this session.")
                 session.set_credits(self.agent, value)
@@ -1303,6 +1301,11 @@ class Controller:
         self.suggestions.cancel()
         changes: dict[str, Any] = {key: value}
         if key == "model":
+            if value.casefold() == "argon":
+                value = subscriptions.ARGON
+                changes[key] = value
+            if subscriptions.is_argon(value) and value != subscriptions.ARGON:
+                raise ControlError(f"Argon is available only via OpenRouter (batch) as {subscriptions.ARGON}.")
             if connections.model_menu():
                 try:
                     connections.choose_model(self.agent, value)
@@ -1310,6 +1313,8 @@ class Controller:
                     raise ControlError(str(exc)) from None
                 self.mine()
                 return
+            if subscriptions.is_argon(value) and not subscriptions.argon_route({**self.agent.cfg, "model": value}):
+                raise ControlError(f"Argon is available only via OpenRouter (batch) as {subscriptions.ARGON}.")
             gw = self.agent.cfg.get("gateway")
             route = session.gateway_route(value, gw) if gw else None
             if route and route["provider"] != self.agent.provider.name:

@@ -131,46 +131,31 @@ def test_paid_turn(tmp_path, monkeypatch, name):
     assert not a._openrouter
 
 
-def test_argon_requires_exact_antigravity_route(tmp_path, monkeypatch):
+def test_argon_restricted_to_openrouter_batch_only(tmp_path, monkeypatch):
     a = routed(tmp_path, monkeypatch, "neon")
-    a.cfg["model"] = subs.ARGON
-    assert subs.route(a.cfg) == "neon"
-    for change in (dict(model="google/gemini-4-argon"), dict(model=subs.ARGON + "-high"),
-                   dict(subscription_route=None), dict(api_base="http://localhost"), dict(api_key_env=None),
-                   dict(provider=providers.RESPONSES), dict(auth="auto"), dict(gateway=True), dict(accounts=True)):
-        assert not subs.route(dict(a.cfg, **change))
-    a.cfg.pop("subscription_route")
-    monkeypatch.setattr(a, "call_model", lambda: pytest.fail("direct request"))
-    assert a.submit("hello")[0] == "error"
+    for bad in ("gemini-pro-orchestrator-argon", "google/gemini-4-argon", subs.ARGON):
+        a.cfg["model"] = bad
+        assert not subs.route(a.cfg) and not subs.argon_route(a.cfg)
+        monkeypatch.setattr(a, "call_model", lambda: pytest.fail("disallowed argon request"))
+        status, msg = a.submit("hello")
+        assert status == "error" and subs.ARGON in msg
+
+    batch_cfg = dict(provider=providers.CHAT, model=subs.ARGON, api_base=subs.OPENROUTER,
+                     api_key_env=subs.KEY, auth="api_key")
+    assert subs.argon_route(batch_cfg) and not subs.route(batch_cfg)
+    for change in (dict(model="google/gemini-4-argon"), dict(model="gemini-pro-orchestrator-argon"),
+                   dict(subscription_route="neon"), dict(api_base="http://localhost:8010/v1"),
+                   dict(provider=providers.RESPONSES), dict(auth="none"), dict(gateway=True), dict(accounts=True)):
+        assert not subs.argon_route(dict(batch_cfg, **change))
 
 
-@pytest.mark.parametrize("credits", ["once", True, "on"])
-def test_argon_waits_without_paid_fallback_or_credit_advice(tmp_path, monkeypatch, credits):
-    a = routed(tmp_path, monkeypatch, "neon", openrouter_credits=credits)
-    a.cfg["model"] = subs.ARGON
-    assert not subs.credits_enabled(a.cfg) and subs.credits_mode(a.cfg) == "off"
-    monkeypatch.setattr(subs, "_run", lambda *args, **kwargs: quota(0))
-    monkeypatch.setattr(a, "call_model", lambda: pytest.fail("paid request"))
-    monkeypatch.setattr(a.quota_wake, "wait", lambda seconds: a.cancel())
-    retries = []
-    a.observer = lambda kind, data: retries.append(data) if kind == "retry" else None
-    with pytest.raises(agent.Cancelled):
-        a.submit("hello")
-    assert len(retries) == 1 and retries[0]["layer"] == "subscription"
-    assert "/credits" not in retries[0]["detail"] and "OpenRouter" not in retries[0]["detail"]
-
-
-@pytest.mark.parametrize("model,effort,expected", [
-    (subs.NEON, "medium", "gemini-4-neon-medium"),
-    (subs.ARGON, "minimal", "gemini-pro-orchestrator-argon"),
-])
-def test_cli_protocol(tmp_path, monkeypatch, model, effort, expected):
+def test_cli_protocol(tmp_path, monkeypatch):
     import os
     import sys
     if os.name != "posix":
         pytest.skip("executable fixture uses a shebang")
     a = routed(tmp_path, monkeypatch, "neon", agy_homes=[str(tmp_path)])
-    a.cfg.update(model=model, reasoning_effort=effort)
+    a.cfg.update(model=subs.NEON, reasoning_effort="medium")
     exe = tmp_path / "agy"
     exe.write_text(f"""#!{sys.executable}
 import json, os, sys
@@ -180,7 +165,7 @@ if sys.argv[1] == 'usage':
     print(json.dumps({quota(20)!r}))
 else:
     assert '--disable-slash-commands' in sys.argv
-    assert sys.argv[sys.argv.index('--model') + 1] == {expected!r}
+    assert sys.argv[sys.argv.index('--model') + 1] == 'gemini-4-neon-medium'
     assert json.loads(sys.stdin.readline())['message']['content'] == 'hello'
     print(json.dumps(dict(event='step_update', step_update=dict(text='internal'))))
     print(json.dumps(dict(event='result', result=dict(status='SUCCESS', response='done', conversation_id='cid'))))
@@ -193,8 +178,7 @@ else:
     assert "internal" not in json.dumps(a.items)
 
     status, advice = a.submit("inspect", [agent.image_part(b"\x89PNG\r\n\x1a\n")])
-    assert status == "error" and "ACP transport" in advice
-    assert ("OpenRouter" in advice) == (model == subs.NEON)
+    assert status == "error" and "ACP transport or OpenRouter" in advice
 
 
 def test_connection_selection(tmp_path, monkeypatch, capsys):

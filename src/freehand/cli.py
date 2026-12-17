@@ -1518,14 +1518,16 @@ def main(argv: list[str] | None = None) -> int:
                                     ("api_key_env", args.api_key_env)) if v}
     if args.credits:
         overrides["openrouter_credits"] = "once" if args.credits == "once" else (args.credits == "on")
-    if (args.session_model or "").casefold() in ("argon", subscriptions.ARGON) and not (
-            args.provider or args.api_base or args.api_key_env):
+    if (args.session_model or "").casefold() in ("argon", subscriptions.ARGON):
         overrides["model"] = subscriptions.ARGON
         if not (args.cont or args.resume is not None):
             cfg = session.new_config(cwd, interactive=False, overrides=overrides)
-            if subscriptions.route(cfg) != "neon":
-                print("Configure Argon (Orchestrator) on an Antigravity subscription in model_menu.", file=sys.stderr)
+            if not subscriptions.argon_route(cfg):
+                print(f"Argon is available only via OpenRouter (batch) as {subscriptions.ARGON}.", file=sys.stderr)
                 return 2
+    elif subscriptions.is_argon(args.session_model):
+        print(f"Argon is available only via OpenRouter (batch) as {subscriptions.ARGON}.", file=sys.stderr)
+        return 2
     if args.provider == "openai-chat" and not (args.api_base and args.session_model):
         print("--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 "
               "--model <model id> --api-key-env OPENROUTER_API_KEY).", file=sys.stderr)

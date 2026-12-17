@@ -1342,10 +1342,8 @@ class Agent:
             self.save_meta()
             self._set_abort(self.quota_wake.set)
             try:
-                detail = ("Argon is subscription-only." if self.cfg.get("model") == _subs.ARGON else
-                          "Use /credits once or /credits on for paid OpenRouter fallback.")
                 self.observe("retry", layer="subscription", reason=reason, retry_at=when, wait_s=max(0, when - now()),
-                             attempt=1, detail=detail)
+                             attempt=1, detail="Use /credits once or /credits on for paid OpenRouter fallback.")
                 self.quota_wake.wait(max(0, when - now()))
             finally:
                 self._set_abort(None)
@@ -1902,8 +1900,8 @@ class Agent:
                 _compaction.estimate(self.prompt) + _compaction.estimate(self.tools) + _compaction.estimate(self.items)
             )
             self.context_est = None
-        elif self.cfg.get("model") == _subs.ARGON:
-            return "error", "Argon requires the Antigravity subscription route."
+        elif _subs.is_argon(self.cfg.get("model")) and not _subs.argon_route(self.cfg):
+            return "error", f"Argon is available only via OpenRouter (batch) as {_subs.ARGON}."
         # Keep session-wide turn numbers while giving each run its own loop budget.
         start_turn = self.meta["turn"]
         empty_replies = 0

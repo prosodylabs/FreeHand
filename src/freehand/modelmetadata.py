@@ -138,7 +138,9 @@ def efforts(tables: list[dict[str, dict[str, str]]], api_base: Any, model: str) 
         return None
     services = [name for suffix, name in HOST_PROVIDERS if host == suffix or host.endswith("." + suffix)] + [host]
     plain = model.split("@", 1)[0]
-    names = list(dict.fromkeys((model, plain, plain.rsplit("/", 1)[-1], plain + "@default")))
+    untagged = plain.split(":", 1)[0]
+    names = list(dict.fromkeys((model, plain, plain.rsplit("/", 1)[-1], plain + "@default",
+                                untagged, untagged.rsplit("/", 1)[-1], untagged + "@default")))
     for table in tables:
         for service in services:
             found = table.get(service) or {}
@@ -169,4 +171,7 @@ def bundled() -> dict[str, dict[str, Any]]:
 
 
 def lookup(model: str) -> dict[str, Any]:
-    return clean(bundled().get(model))
+    found = bundled().get(model)
+    if found is None and ":" in model:
+        found = bundled().get(model.split(":", 1)[0])
+    return clean(found)
