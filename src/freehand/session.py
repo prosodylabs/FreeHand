@@ -258,6 +258,9 @@ def model_efforts(config: dict[str, Any], model: str | None = None) -> list[str]
     """The reasoning efforts to offer for *model* (default: the config's) at the config's service: those the service
     publishes, [] when it cannot be set, and every level but "none" when nothing is known (a gateway, say)."""
     name = str(model if model is not None else config.get("model") or "")
+    # The fallback provider's catalogue need not match the models installed in Antigravity.
+    if subscriptions.route({**config, "model": name}) == "neon":
+        return list(subscriptions.AGY_EFFORTS[name])
     cached = modelmetadata.clean_efforts(models_cache().get("efforts"))
     found = modelmetadata.efforts([cached, modelmetadata.bundled_efforts()], config.get("api_base"), name)
     return list(modelmetadata.DEFAULT_EFFORTS) if found is None else found
@@ -556,17 +559,21 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
                settings: dict[str, Any] | None = None) -> dict[str, Any]:
     """The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides."""
     settings = load_settings() if settings is None else settings
-    if (overrides and overrides.get("model") == subscriptions.ARGON
+    selected = (overrides or {}).get("model")
+    if (selected in (subscriptions.ARGON, subscriptions.CARBON)
             and not any(k in overrides for k in ("provider", "api_base", "api_key_env"))):
-        # A one-session Argon pick uses the saved OpenRouter (batch) connection without changing the default.
+        # A one-session pick uses the saved route without changing the default.
         from freehand import connections
+        batch = selected == subscriptions.ARGON
         if isinstance(settings.get("model_menu"), dict) and settings["model_menu"]:
-            choice = connections.model_menu(settings).get(subscriptions.ARGON)
-            cid = choice["connection"] if choice and choice["route"] == "openrouter" else None
+            choice = connections.model_menu(settings).get(selected)
+            expected = "openrouter" if batch else "google"
+            cid = choice["connection"] if choice and choice["route"] == expected else None
         else:
+            matches = subscriptions.argon_route if batch else subscriptions.route
             cid = next((k for k, p in (settings.get("connections") or {}).items()
                         if isinstance(p, dict) and isinstance(p.get("config"), dict)
-                        and subscriptions.argon_route(dict(p["config"], model=subscriptions.ARGON))), None)
+                        and matches(dict(p["config"], model=selected))), None)
         if cid:
             settings = connections.materialize(settings)
             connections.activate(settings, cid)

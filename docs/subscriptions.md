@@ -54,7 +54,7 @@ credits enabled, a paid request to `openai/gpt-6.3-astra` on OpenRouter.
 FreeHand keeps completed tool results. On a paid handoff it converts the
 outbound transcript and drops encrypted reasoning.
 
-## Antigravity Neon
+## Antigravity Neon and Carbon
 
 Use a trusted project. Antigravity runs a complete text task with its own tools
 and permissions. OpenRouter runs FreeHand's normal tool loop. The subscription
@@ -74,13 +74,18 @@ Only configure accounts authorised to see that history and the workspace.
 }
 ```
 
+**Carbon (`google/gemini-4-carbon`)** uses the same `neon` subscription route and Antigravity profiles.
+With the [model menu](config.md#a-short-model-menu-across-connections) configured, run `freehand --model carbon`
+for one new session, or `/model carbon` to switch the current conversation and the default. Carbon accepts `low`,
+`medium` and `high` effort. A connection set to `xhigh` uses `high` for Carbon and keeps `xhigh` for Neon.
+
 **Argon (`google/gemini-4-argon:batch`)** is restricted to OpenRouter's half-price `:batch` endpoint on a direct
 OpenRouter connection (`route: "openrouter"` in `model_menu`, not Antigravity or non-batch `google/gemini-4-argon`).
 Run `freehand --model argon` for one new session, or `/model argon` in the terminal to switch the current
 conversation and the default.
 
 FreeHand starts `agy acp --include-default-customizations=false --dangerously-skip-permissions --gemini-dir
-<profile>/.gemini` when a Neon task first needs it, keeping your real `HOME` and `FREEHAND_SESSION` intact for tools
+<profile>/.gemini` when either model first needs it, keeping your real `HOME` and `FREEHAND_SESSION` intact for tools
 and matching FreeHand's trusted-project tool loop without permission prompts or bundled Antigravity IDE/swarm skills.
 This is separate from `freehand acp`, which lets an editor drive FreeHand. The terminal and browser show replies as they
 arrive, along with folded tool activity (`Ctrl+O` expands in the terminal), file diffs, plan steps, live thought titles,
@@ -95,7 +100,7 @@ rollover), FreeHand safely snapshots only that conversation's local SQLite traje
 SQLite's online backup API) and non-symlink `brain/<id>/` artifacts into the next profile — never touching credentials
 or settings — and calls native `session/resume` (or `session/fork`) with zero text handoff, cycling state cleanly
 across profiles (`A → B → A`). If the conversation DB is missing or a cross-profile resume is rejected before any
-workspace mutation, FreeHand falls back cleanly to a fresh session with a bounded readable handoff. When a Neon session
+workspace mutation, FreeHand falls back cleanly to a fresh session with a bounded readable handoff. When a session
 crosses into OpenRouter fallback, FreeHand restores your user `AGENTS.md`, skills, and `freehand mcp` notes into
 OpenRouter's system prompt, summarizes recent Antigravity file/command actions, resets context-size estimates to
 prevent false compaction, and retries once with `high` if OpenRouter rejects `xhigh` effort. Returning from OpenRouter

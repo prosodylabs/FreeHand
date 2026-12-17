@@ -268,13 +268,15 @@ def test_openrouter_argon_batch_cancel_aborts_remote_batch(tmp_path, monkeypatch
     assert cancelled == [subs.OPENROUTER + "/batches/batch-cancel-9/cancel"]
 
 
-def test_cli_protocol(tmp_path, monkeypatch):
+@pytest.mark.parametrize("model, native", [
+    (subs.NEON, "gemini-4-neon-medium"), (subs.CARBON, "gemini-4-carbon-medium")])
+def test_cli_protocol(tmp_path, monkeypatch, model, native):
     import os
     import sys
     if os.name != "posix":
         pytest.skip("executable fixture uses a shebang")
     a = routed(tmp_path, monkeypatch, "neon", agy_homes=[str(tmp_path)])
-    a.cfg.update(model=subs.NEON, reasoning_effort="medium")
+    a.cfg.update(model=model, reasoning_effort="medium")
     exe = tmp_path / "agy"
     exe.write_text(f"""#!{sys.executable}
 import json, os, sys
@@ -284,7 +286,7 @@ if sys.argv[1] == 'usage':
     print(json.dumps({quota(20)!r}))
 else:
     assert '--disable-slash-commands' in sys.argv
-    assert sys.argv[sys.argv.index('--model') + 1] == 'gemini-4-neon-medium'
+    assert sys.argv[sys.argv.index('--model') + 1] == {native!r}
     assert json.loads(sys.stdin.readline())['message']['content'] == 'hello'
     print(json.dumps(dict(event='step_update', step_update=dict(text='internal'))))
     print(json.dumps(dict(event='result', result=dict(status='SUCCESS', response='done', conversation_id='cid'))))

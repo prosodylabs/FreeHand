@@ -28,6 +28,8 @@ OPENROUTER = "https://openrouter.ai/api/v1"
 KEY = "OPENROUTER_API_KEY"
 ASTRA = "gpt-6.3-astra"
 NEON = "google/gemini-4-neon"
+CARBON = "google/gemini-4-carbon"
+AGY_EFFORTS = {NEON: ("low", "medium", "high", "xhigh"), CARBON: ("low", "medium", "high")}
 ARGON = "google/gemini-4-argon:batch"
 VALID_AGY_MODES = ("auto", "accept-edits", "plan", "default")
 
@@ -70,7 +72,7 @@ def credits_mode(cfg: dict) -> str:
 
 
 def route(cfg: dict) -> str:
-    """Only the exact, explicitly configured pair may cross a billing boundary."""
+    """Only explicitly configured model and connection pairs may cross a billing boundary."""
     if cfg.get("gateway") or cfg.get("accounts"):
         return ""
     base = str(cfg.get("api_base") or "").rstrip("/")
@@ -78,7 +80,7 @@ def route(cfg: dict) -> str:
             and cfg.get("provider") == providers.RESPONSES and cfg.get("auth") == "chatgpt"
             and (not base or base == providers.Responses.api_base)):
         return "astra"
-    if (cfg.get("subscription_route") == "neon" and cfg.get("model") == NEON
+    if (cfg.get("subscription_route") == "neon" and str(cfg.get("model")) in AGY_EFFORTS
             and cfg.get("provider") == providers.CHAT and cfg.get("auth") == "api_key"
             and base == OPENROUTER and cfg.get("api_key_env") == KEY):
         return "neon"
@@ -964,9 +966,11 @@ def neon(agent: Any) -> str | None:
     if transport not in ("acp", "print"):
         raise AntigravityError("Choose acp or print for agy_transport.")
     effort = agent.cfg.get("reasoning_effort") or "high"
-    if effort not in ("low", "medium", "high", "xhigh"):
-        raise AntigravityError("Choose low, medium, high or xhigh for Antigravity Neon.")
-    model_id = "gemini-4-neon-" + effort
+    model = agent.cfg["model"]
+    efforts = AGY_EFFORTS[model]
+    if effort not in efforts:
+        raise AntigravityError(f"Choose {', '.join(efforts[:-1])} or {efforts[-1]} for Antigravity {model}.")
+    model_id = model.removeprefix("google/") + "-" + effort
     raw_mode = agent.cfg.get("agy_mode")
     yolo = agent.cfg.get("agy_yolo", True) is not False
     if raw_mode:

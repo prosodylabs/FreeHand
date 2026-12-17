@@ -87,6 +87,56 @@ def test_terminal_menu_changes_connection_and_preserves_session(tmp_path, monkey
     assert "openrouter_credits" not in session.read_settings()
 
 
+def setup_carbon():
+    setup_menu()
+    data = session.read_settings()
+    data["connections"]["neon"]["config"]["reasoning_effort"] = "xhigh"
+    data["model_menu"][subs.CARBON] = {"connection": "neon", "route": "google", "label": "Carbon"}
+    session.write_settings(data)
+    return data
+
+
+def test_carbon_shares_antigravity_profiles_but_not_neon_xhigh(tmp_path):
+    setup_carbon()
+    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path)
+    app.command("/model carbon")
+    cfg = app.agent.cfg
+    assert cfg["model"] == subs.CARBON and subs.route(cfg) == "neon" and len(cfg["agy_homes"]) == 4
+    assert app.footer_parts()[0].startswith("[google] Carbon · high") and not subs.credits_enabled(cfg)
+    assert session.new_config(tmp_path, interactive=True)["model"] == subs.CARBON
+    app.command("/model neon")
+    assert cfg["model"] == subs.NEON and cfg["reasoning_effort"] == "xhigh"
+    ctl = control.Controller(session.create(tmp_path, interactive=True), tmp_path)
+    ctl.configure("model", "carbon")
+    state = ctl.state()
+    assert state["model"] == subs.CARBON and state["service"] == "Antigravity"
+    assert state["efforts"] == ["low", "medium", "high"] and state["reasoning_effort"] == "high"
+
+
+def test_carbon_cli_uses_saved_subscription_for_one_session_only(tmp_path, monkeypatch):
+    original = setup_carbon()
+    monkeypatch.chdir(tmp_path)
+    calls = []
+
+    def run_print(task, cwd, overrides, *args, **kwargs):
+        calls.append(session.new_config(cwd, interactive=False, overrides=overrides))
+        return 0
+
+    monkeypatch.setattr(cli, "run_print", run_print)
+    assert cli.main(["--model", "carbon", "-p", "hi"]) == 0
+    assert cli.main(["--model", subs.CARBON, "--effort", "low", "-p", "hi"]) == 0
+    assert [c["reasoning_effort"] for c in calls] == ["high", "low"]
+    assert all(c["model"] == subs.CARBON and subs.route(c) == "neon" and not subs.credits_enabled(c) for c in calls)
+    assert session.read_settings() == original
+    assert cli.main(["--model", "carbon", "--effort", "xhigh", "-p", "hi"]) == 2
+    assert cli.main(["--model", "carbon", "-c", "-p", "hi"]) == 2
+    original["connections"]["neon"]["config"].pop("subscription_route")
+    session.write_settings(original)
+    assert subs.CARBON not in connections.model_menu()
+    assert cli.main(["--model", "carbon", "-p", "hi"]) == 2
+    assert len(calls) == 2
+
+
 def setup_argon():
     setup_menu()
     ui.auth.Store().set_api_key(subs.KEY, "sk-test-offline")
@@ -202,6 +252,17 @@ def test_old_direct_connection_cannot_display_a_subscription_badge(tmp_path, mon
     assert not any("(in use)" in name for name in app.credentials() if subs.KEY in name)
     app.command("/model astra")
     assert ui.service_text(app.agent.cfg, "api_key") == "ChatGPT plan"
+
+
+def test_browser_carbon_pick_uses_antigravity_high(page, tmp_path):
+    setup_carbon()
+    session.set_trust(tmp_path, True)
+    page.eval("loadOverview()")
+    page.eval("runCommand('/model carbon'); document.querySelector('#model-list button').click()")
+    page.wait_for(f"view.overview.model === {json.dumps(subs.CARBON)}")
+    assert page.eval("$('model').textContent").startswith("[google] Carbon")
+    assert page.eval("$('model').querySelector('.effort')?.textContent") == "High"
+    assert subs.route(session.new_config(tmp_path, interactive=True)) == "neon"
 
 
 def test_browser_argon_pick_displays_openrouter_batch_without_double_prefix(page, tmp_path):

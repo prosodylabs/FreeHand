@@ -1307,6 +1307,8 @@ class Controller:
             if subscriptions.is_argon(value) and value != subscriptions.ARGON:
                 raise ControlError(f"Argon is available only via OpenRouter (batch) as {subscriptions.ARGON}.")
             if connections.model_menu():
+                if value.casefold() == "carbon":
+                    value = subscriptions.CARBON
                 try:
                     connections.choose_model(self.agent, value)
                 except (ValueError, SessionBusy) as exc:

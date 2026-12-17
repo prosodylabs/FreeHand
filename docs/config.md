@@ -57,6 +57,7 @@ model list.
 {
   "model_menu": {
     "google/gemini-4-neon": {"connection": "neon", "route": "google", "label": "Neon"},
+    "google/gemini-4-carbon": {"connection": "neon", "route": "google", "label": "Carbon"},
     "google/gemini-4-argon:batch": {"connection": "openrouter", "route": "openrouter", "label": "Argon (Batch)"},
     "gpt-6.3-astra": {"connection": "astra", "route": "openai", "label": "Astra 6.3"},
     "inkling-2-mini": {"connection": "athena-gateway", "route": "local", "label": "Inkling 2 Mini"},
@@ -77,8 +78,8 @@ the turn ends.
 `/credits on` permits paid fallback but does not switch the route. During a subscription turn, the live
 label changes from `[google]` or `[openai]` to `[openrouter]` only when FreeHand switches to paid fallback.
 The amount beside it is for this turn. `/status` shows cumulative fallback spend and the Gemini profiles.
-A direct `[openrouter]` connection bills independently of this switch. Select Neon or Astra from the menu
-to move an older direct session to its subscription.
+A direct `[openrouter]` connection bills independently of this switch. Select Carbon, Neon or Astra from the
+menu to move an older direct session to its subscription.
 
 ### Models settings (web and desktop)
 

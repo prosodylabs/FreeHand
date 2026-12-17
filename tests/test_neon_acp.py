@@ -92,7 +92,7 @@ for line in sys.stdin:
         result = {}
     elif method == "session/set_model":
         assert params["sessionId"] == sid
-        assert params["modelId"].startswith("gemini-4-neon-")
+        assert params["modelId"].startswith(("gemini-4-neon-", "gemini-4-carbon-"))
     elif method == "session/set_mode":
         assert params["sessionId"] == sid
     elif method == "session/cancel":
@@ -303,6 +303,20 @@ def neon(tmp_path, monkeypatch):
     finally:
         a.close_neon()
         subs._credits_cache.clear()
+
+
+def test_acp_selects_carbon_on_the_live_antigravity_session(neon):
+    a, homes, _ = neon
+    assert a.submit("hello") == ("replied", "answer")
+    child = a._neon_client.proc
+    a.cfg.update(model=subs.CARBON, reasoning_effort="high")
+    assert a.submit("follow") == ("replied", "answer") and a._neon_client.proc is child
+    records = [json.loads(ln) for ln in (homes[0] / "meta.jsonl").read_text().splitlines()]
+    assert [r["params"]["modelId"] for r in records if r["method"] == "session/set_model"] == [
+        "gemini-4-neon-xhigh", "gemini-4-carbon-high"]
+    a.cfg["reasoning_effort"] = "xhigh"
+    status, advice = a.submit("invalid effort")
+    assert status == "error" and "low, medium or high" in advice
 
 
 def test_acp_streams_preserves_home_reuses_worker_across_effort_and_hands_off(neon):
