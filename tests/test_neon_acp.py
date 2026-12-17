@@ -92,7 +92,8 @@ for line in sys.stdin:
         result = {}
     elif method == "session/set_model":
         assert params["sessionId"] == sid
-        assert params["modelId"].startswith("gemini-4-neon-")
+        model = params["modelId"]
+        assert model.startswith("gemini-4-neon-") or model == "gemini-pro-orchestrator-argon"
     elif method == "session/set_mode":
         assert params["sessionId"] == sid
     elif method == "session/cancel":
@@ -370,6 +371,16 @@ def test_acp_streams_preserves_home_reuses_worker_across_effort_and_hands_off(ne
         assert b.meta["cost_usd"] == 0
     finally:
         b.close_neon()
+
+
+def test_acp_switch_to_argon_ignores_inherited_effort(neon):
+    a, homes, _ = neon
+    assert a.submit("hello") == ("replied", "answer")
+    a.cfg["model"] = subs.ARGON
+    assert a.submit("follow") == ("replied", "answer")
+    records = [json.loads(line) for line in (homes[0] / "meta.jsonl").read_text().splitlines()]
+    models = [r["params"]["modelId"] for r in records if r["method"] == "session/set_model"]
+    assert models == ["gemini-4-neon-xhigh", "gemini-pro-orchestrator-argon"]
 
 
 def test_acp_interactive_permission_approve_and_non_interactive_deny(neon):
