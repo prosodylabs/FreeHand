@@ -89,7 +89,7 @@ class Suggestions:
             if self.saved.get("turn") == turn:
                 return dict(self.saved)
             self._cancel()
-            if subscriptions.route(cfg):
+            if subscriptions.route(cfg) or str(cfg.get("model") or "").endswith(":batch"):
                 return {"turn": turn, "status": "empty", "text": ""}
             self.save({"turn": turn, "status": "pending", "text": ""})
             stop = self.stop = threading.Event()

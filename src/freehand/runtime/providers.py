@@ -731,6 +731,86 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
         raise HTTPStatusError(exc.code, exc.read().decode("utf-8", "replace"), _retry_after(exc.headers)) from None
 
 
+def _parse_json_or_ndjson(text: str) -> Any:
+    body = text.strip()
+    if not body:
+        return {}
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError:
+        lines = [ln for ln in body.splitlines() if ln.strip()]
+        if len(lines) > 1:
+            return [json.loads(ln) for ln in lines]
+        raise
+
+
+def _json_call(agent: Any | None, method: str, url: str, headers: dict[str, str],
+               body: dict[str, Any] | None = None, *, timeout: float | None = None,
+               user_agent: str = "Freehand") -> Any:
+    """Perform an HTTP JSON call; tracks the socket on *agent* when given so cancellation aborts in-flight I/O."""
+    raw = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=raw, method=method, headers=headers)
+    if not req.has_header("User-agent"):
+        req.add_header("User-Agent", getattr(agent, "user_agent", user_agent) if agent is not None else user_agent)
+    try:
+        if agent is None:
+            with urllib.request.urlopen(req, timeout=timeout or 5.0) as resp:
+                return _parse_json_or_ndjson(resp.read().decode("utf-8", "replace"))
+        with _SocketTracker(agent) as tracker:
+            with _abortable_opener(tracker).open(req, timeout=timeout or response_timeout(agent)) as resp:
+                agent._resp = resp
+                try:
+                    return _parse_json_or_ndjson(resp.read().decode("utf-8", "replace"))
+                finally:
+                    agent._resp = None
+    except urllib.error.HTTPError as exc:
+        raise HTTPStatusError(exc.code, exc.read().decode("utf-8", "replace"), _retry_after(exc.headers)) from None
+
+
+def _extract_batch_result(agent: Any, base: str, headers: dict[str, str], batch_id: str, custom_id: str,
+                          batch: dict[str, Any]) -> dict[str, Any]:
+    """Extract the completed Chat Completions body for *custom_id* from an OpenRouter batch object or `/results`."""
+    results = batch.get("results")
+    if not isinstance(results, list) or not results:
+        fetched = _json_call(agent, "GET", f"{base}/batches/{batch_id}/results", headers)
+        if isinstance(fetched, list):
+            results = fetched
+        elif isinstance(fetched, dict):
+            results = fetched.get("results") or fetched.get("data") or ([fetched] if fetched else [])
+        else:
+            results = []
+    entries = [e for e in results if isinstance(e, dict)]
+    entry = next((e for e in entries if e.get("custom_id") == custom_id), entries[0] if len(entries) == 1 else None)
+    if not isinstance(entry, dict):
+        raise StreamInterrupted(f"OpenRouter batch {batch_id} completed without a result for {custom_id}")
+    resp = entry.get("response") if isinstance(entry.get("response"), dict) else {}
+    if entry.get("error"):
+        code = int(resp.get("status_code") or 502)
+        raise HTTPStatusError(code if code >= 400 else 502, json.dumps({"error": entry["error"]}))
+    code = int(resp.get("status_code") or 200)
+    raw_body = resp.get("body") if isinstance(resp.get("body"), dict) else entry
+    chat_body = dict(raw_body)
+    if code >= 400:
+        raise HTTPStatusError(code, json.dumps(chat_body))
+    batch_usage = batch.get("usage") if isinstance(batch.get("usage"), dict) else {}
+    if isinstance(chat_body.get("usage"), dict):
+        if "cost" not in chat_body["usage"] and isinstance(batch_usage.get("cost"), (int, float)):
+            chat_body["usage"] = {**chat_body["usage"], "cost": batch_usage["cost"]}
+    elif batch_usage:
+        chat_body["usage"] = dict(batch_usage)
+    if not chat_body.get("model") and batch.get("model"):
+        chat_body["model"] = batch["model"]
+    return chat_body
+
+
+def _cancel_openrouter_batch(base: str, headers: dict[str, str], batch_id: str, user_agent: str) -> None:
+    """Best-effort cancellation of an in-flight OpenRouter batch when a turn is aborted."""
+    try:
+        _json_call(None, "POST", f"{base}/batches/{batch_id}/cancel", headers, {}, timeout=5.0, user_agent=user_agent)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 # ----------------------------------------------------------------------------------------------------------------- #
 _INTERLEAVED_HOSTS = ("deepseek.com", "moonshot.ai", "moonshot.cn", "kimi.ai", "kimi.com", "bigmodel.cn", "z.ai",
                       "minimax.io", "minimax.cn", "minimaxi.com", "aliyuncs.com", "qwencloud.com")
@@ -743,7 +823,7 @@ _MISTRAL_MODELS = ("mistral", "codestral", "devstral", "ministral", "pixtral")
 def _chat_target(api_base: Any, model: Any) -> tuple[str, str, str]:
     host = (urllib.parse.urlparse(str(api_base or "")).hostname or "").lower()
     raw = str(model or "").lower()
-    slug = raw.rsplit("/", 1)[-1].split("@", 1)[0]
+    slug = raw.rsplit("/", 1)[-1].split("@", 1)[0].split(":", 1)[0]
     return host, raw, slug
 
 
@@ -1066,10 +1146,14 @@ class Chat:
         headers = {"Content-Type": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        if "openrouter.ai" in (urllib.parse.urlparse(str(agent.cfg["api_base"])).hostname or "").lower():
+        base = str(agent.cfg["api_base"]).rstrip("/")
+        host = (urllib.parse.urlparse(base).hostname or "").lower()
+        if "openrouter.ai" in host:
             headers["x-session-id"] = str(uuid.UUID(agent.meta["session_id"]))
-        url = str(agent.cfg["api_base"]).rstrip("/") + "/chat/completions"
         body = self.body(agent)
+        if "openrouter.ai" in host and str(body.get("model") or "").endswith(":batch"):
+            return self.send_openrouter_batch(agent, base, headers, body)
+        url = base + "/chat/completions"
         agent.sending(body, "messages")
         try:
             out = _post(agent, url, headers, body, lambda resp: self.read_stream(resp, agent))
@@ -1086,6 +1170,79 @@ class Chat:
         # A service that ignored "stream" answers with one JSON response, which must be a finished one.
         return self.from_json(check_json_reply(out, lambda d: bool(d.get("choices")) and isinstance(
             (d["choices"][0] or {}).get("message"), dict) and (d["choices"][0] or {}).get("finish_reason") is not None))
+
+    def send_openrouter_batch(self, agent: Any, base: str, headers: dict[str, str],
+                              body: dict[str, Any]) -> dict[str, Any]:
+        """Submit a `:batch` model turn through OpenRouter's `/batches` API and poll until completion."""
+        target_model = str(body["model"])[:-len(":batch")]
+        req_body = {k: v for k, v in body.items() if k not in ("model", "stream", "stream_options")}
+        agent.sending({"model": target_model, **req_body}, "messages")
+        custom_id = f"fh-{uuid.uuid4().hex[:12]}"
+        # OpenRouter parses batch config fields linearly; metadata fields must precede `requests`.
+        payload = {"endpoint": "/v1/chat/completions", "model": target_model, "completion_window": "24h",
+                   "requests": [{"custom_id": custom_id, "body": req_body}]}
+        created = _json_call(agent, "POST", f"{base}/batches", headers, payload)
+        batch_id = created.get("id") or (created.get("data") or {}).get("id") if isinstance(created, dict) else None
+        if not isinstance(batch_id, str) or not batch_id:
+            raise StreamInterrupted("OpenRouter /batches returned no batch id: " + json.dumps(created)[:500])
+        agent._response_started = True
+        terminal = False
+        delay = float(agent.cfg.get("batch_poll_s") or 3.0)
+        max_delay = float(agent.cfg.get("batch_max_poll_s") or 10.0)
+        deadline = time.monotonic() + float(agent.cfg.get("batch_timeout_s") or 86400.0)
+        transient_failures = 0
+        try:
+            while True:
+                agent._check_cancel()
+                if time.monotonic() >= deadline:
+                    raise StreamStalled(f"OpenRouter batch {batch_id} did not finish within timeout")
+                wake = threading.Event()
+                setter = getattr(agent, "_set_abort", None)
+                if setter is not None:
+                    setter(wake.set)
+                try:
+                    wake.wait(max(0.01, min(delay, deadline - time.monotonic())))
+                finally:
+                    if setter is not None:
+                        setter(None)
+                agent._check_cancel()
+                try:
+                    batch = _json_call(agent, "GET", f"{base}/batches/{batch_id}", headers)
+                    transient_failures = 0
+                except (HTTPStatusError, OSError, TimeoutError) as exc:
+                    agent._check_cancel()
+                    code = getattr(exc, "status", None)
+                    if (code is None or code in (408, 429, 500, 502, 503, 504)) and transient_failures < 5:
+                        transient_failures += 1
+                        delay = min(max_delay, delay * 1.5)
+                        continue
+                    raise
+                status = str((batch or {}).get("status") or "").lower()
+                if status in ("validating", "in_progress", "finalizing", "queued", "pending", ""):
+                    delay = min(max_delay, delay * 1.25)
+                    continue
+                terminal = True
+                if status != "completed":
+                    err = (batch or {}).get("error") or {"message": f"OpenRouter batch {batch_id} ended with {status}"}
+                    raise HTTPStatusError(502, json.dumps({"error": err}))
+                chat_body = _extract_batch_result(agent, base, headers, batch_id, custom_id, batch)
+                norm = self.from_json(check_json_reply(chat_body, lambda d: bool(d.get("choices")) and isinstance(
+                    (d["choices"][0] or {}).get("message"), dict)
+                    and (d["choices"][0] or {}).get("finish_reason") is not None))
+                if bool(agent.cfg.get("stream", True)):
+                    msg = norm["output"]
+                    if isinstance(msg.get("reasoning_content"), str) and msg["reasoning_content"]:
+                        agent._on_stream("response.reasoning_summary_part.added", {})
+                        agent._on_stream("response.reasoning_summary_text.delta", {"delta": msg["reasoning_content"]})
+                        agent._on_stream("response.reasoning_summary_part.done", {})
+                    if isinstance(msg.get("content"), str) and msg["content"]:
+                        agent._on_stream("response.output_text.delta", {"delta": msg["content"]})
+                    agent._on_stream("response.output_item.done", {})
+                    agent._on_stream("response.completed", {})
+                return norm
+        finally:
+            if not terminal:
+                _cancel_openrouter_batch(base, headers, batch_id, getattr(agent, "user_agent", "Freehand"))
 
     def from_json(self, data: dict[str, Any]) -> dict[str, Any]:
         choice = (data.get("choices") or [{}])[0]

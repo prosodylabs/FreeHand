@@ -862,18 +862,18 @@ def auto_title(d: Path) -> str | None:
     if not asked:
         return None
     cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
-    # A background title must not bypass a subscription check or start another paid turn.
-    if subscriptions.route(cfg):
+    # A background title must not bypass a subscription check or start a multi-minute batch job.
+    if subscriptions.route(cfg) or str(cfg.get("model") or "").endswith(":batch"):
         settings = load_settings()
         cid = settings.get("title_connection")
         profile = (settings.get("connections") or {}).get(cid) if isinstance(cid, str) and cid else None
         if not (isinstance(profile, dict) and isinstance(profile.get("config"), dict)):
             return None
         title_cfg = dict(profile["config"])
-        if subscriptions.route(title_cfg):
-            return None
         if isinstance(settings.get("title_model"), str) and settings["title_model"].strip():
             title_cfg["model"] = settings["title_model"].strip()
+        if subscriptions.route(title_cfg) or str(title_cfg.get("model") or "").endswith(":batch"):
+            return None
         cfg = title_cfg
     with tempfile.TemporaryDirectory(prefix="freehand-title-") as td:
         h = Path(td) / "title"

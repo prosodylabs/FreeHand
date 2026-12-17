@@ -149,6 +149,125 @@ def test_argon_restricted_to_openrouter_batch_only(tmp_path, monkeypatch):
         assert not subs.argon_route(dict(batch_cfg, **change))
 
 
+def test_openrouter_argon_batch_api_polling_results_and_no_background_jobs(tmp_path, monkeypatch):
+    from freehand.suggestions import Suggestions
+
+    cfg = dict(provider=providers.CHAT, model=subs.ARGON, api_key_env=subs.KEY, auth="api_key",
+               reasoning_effort="high", pricing_per_token=None, batch_poll_s=0.01, batch_max_poll_s=0.02)
+    h = make_session(tmp_path, subs.OPENROUTER, **cfg)
+    (h / "session.json").write_text(json.dumps({"cwd": str(tmp_path)}))
+    monkeypatch.setattr(providers, "api_key", lambda env: "sk-or-test")
+    monkeypatch.setattr(providers, "_post", lambda *args, **kwargs: pytest.fail("chat/completions must not be called"))
+
+    calls = []
+    states = ["validating", "in_progress", "completed"]
+    inline_mode = [True]
+
+    def fake_json_call(owner, method, url, headers, body=None, **kwargs):
+        calls.append((method, url, body))
+        if method == "POST" and url == subs.OPENROUTER + "/batches":
+            assert list(body.keys()) == ["endpoint", "model", "completion_window", "requests"]
+            assert body["endpoint"] == "/v1/chat/completions"
+            assert body["model"] == "google/gemini-4-argon"
+            assert body["completion_window"] == "24h"
+            inner = body["requests"][0]["body"]
+            assert "model" not in inner and "stream" not in inner and "stream_options" not in inner
+            assert inner["reasoning"] == {"effort": "high"}
+            fake_json_call.cid = body["requests"][0]["custom_id"]
+            return {"id": "batch-test-1", "status": "validating"}
+        if method == "GET" and url == subs.OPENROUTER + "/batches/batch-test-1":
+            st = states.pop(0) if states else "completed"
+            res = {
+                "id": "batch-test-1",
+                "status": st,
+                "model": "google/gemini-4-argon-20261013",
+                "usage": {"prompt_tokens": 41, "completion_tokens": 5, "cost": 0.000132},
+            }
+            if st == "completed" and inline_mode[0]:
+                res["results"] = [{
+                    "custom_id": fake_json_call.cid,
+                    "response": {
+                        "status_code": 200,
+                        "body": {
+                            "model": "google/gemini-4-argon",
+                            "choices": [{"finish_reason": "stop", "message": {
+                                "role": "assistant",
+                                "content": "batch ok",
+                                "reasoning": "checked meter",
+                                "reasoning_details": [{"type": "reasoning.encrypted", "data": "sig"}],
+                            }}],
+                            "usage": {"prompt_tokens": 41, "completion_tokens": 5},
+                        },
+                    },
+                    "error": None,
+                }]
+            return res
+        if method == "GET" and url == subs.OPENROUTER + "/batches/batch-test-1/results":
+            return [{"custom_id": fake_json_call.cid, "response": {"status_code": 200, "body": {
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "results endpoint"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 3},
+            }}}]
+        raise AssertionError(f"unexpected call: {method} {url}")
+
+    monkeypatch.setattr(providers, "_json_call", fake_json_call)
+    streamed = []
+    a = agent.Agent(h)
+    a.stream_listener = lambda kind, data: streamed.append((kind, data))
+    a.start()
+    assert a.submit("hello batch") == ("replied", "batch ok")
+    assert [c[0] for c in calls] == ["POST", "GET", "GET", "GET"]
+    assert a.meta["cost_usd"] == pytest.approx(0.000132)
+    assert ("response.output_text.delta", {"delta": "batch ok"}) in streamed
+    assert ("response.reasoning_summary_text.delta", {"delta": "checked meter"}) in streamed
+
+    # Second turn exercises `/batches/{id}/results` fallback when inline `results` is absent.
+    inline_mode[0] = False
+    states[:] = ["completed"]
+    assert a.submit("second") == ("replied", "results endpoint")
+    assert calls[-1][1].endswith("/batches/batch-test-1/results")
+
+    # Background auto_title and next-message suggestions must not fire batch jobs.
+    before = len(calls)
+    monkeypatch.setattr(session, "load_settings", lambda: {})
+    assert session.auto_title(h) is None
+    assert Suggestions(h / "suggestions.json", lambda r: None).request("t1", a.cfg, [])["status"] == "empty"
+    assert len(calls) == before
+    assert providers._parse_json_or_ndjson('{"a": 1}\n{"b": 2}\n') == [{"a": 1}, {"b": 2}]
+
+
+def test_openrouter_argon_batch_cancel_aborts_remote_batch(tmp_path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    cfg = dict(provider=providers.CHAT, model=subs.ARGON, api_key_env=subs.KEY, auth="api_key",
+               batch_poll_s=5.0, batch_max_poll_s=5.0)
+    h = make_session(tmp_path, subs.OPENROUTER, **cfg)
+    monkeypatch.setattr(providers, "api_key", lambda env: "sk-or-test")
+    submitted = threading.Event()
+    cancelled = []
+
+    def fake_json_call(owner, method, url, headers, body=None, **kwargs):
+        if method == "POST" and url.endswith("/batches"):
+            submitted.set()
+            return {"id": "batch-cancel-9", "status": "validating"}
+        if method == "POST" and url.endswith("/batches/batch-cancel-9/cancel"):
+            assert owner is None
+            cancelled.append(url)
+            return {"id": "batch-cancel-9", "status": "cancelling"}
+        return {"id": "batch-cancel-9", "status": "in_progress"}
+
+    monkeypatch.setattr(providers, "_json_call", fake_json_call)
+    a = agent.Agent(h)
+    a.start()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(a.submit, "abort me")
+        assert submitted.wait(3)
+        a.cancel()
+        with pytest.raises(agent.Cancelled):
+            fut.result(timeout=3)
+    assert cancelled == [subs.OPENROUTER + "/batches/batch-cancel-9/cancel"]
+
+
 def test_cli_protocol(tmp_path, monkeypatch):
     import os
     import sys

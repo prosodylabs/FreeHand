@@ -1499,7 +1499,10 @@ class Agent:
         pr = self.cfg.get("pricing_per_token") or PRICING.get(base_model(priced)) or cached_pricing(priced)
         m = self.meta
         reported_cost = u.get("cost_usd")
-        if (self._openrouter or m.get("auth") == "antigravity") and isinstance(reported_cost, (int, float)):
+        openrouter_host = "openrouter.ai" in str(self.cfg.get("api_base") or "").lower()
+        if ((self._openrouter or m.get("auth") == "antigravity"
+             or (openrouter_host and not self.cfg.get("pricing_per_token")))
+                and isinstance(reported_cost, (int, float))):
             cost = float(reported_cost)
             has_cost = True
         elif pr:
