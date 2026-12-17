@@ -90,6 +90,9 @@ def switch_provider(settings: dict, name: str, extra: dict) -> tuple[dict, list[
 
 
 def credential(config: dict) -> dict:
+    if subscriptions.route(config) == "neon":
+        # agy checks its own sign-in at launch. A paid fallback key is not a prerequisite.
+        return {"source": "sign-in", "variable": "", "ready": True, "saved": False}
     prov = providers.get(config.get("provider") or providers.RESPONSES)
     if prov.name == providers.COPILOT:
         from freehand.runtime import copilot

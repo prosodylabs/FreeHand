@@ -6,13 +6,19 @@ import json
 import pytest
 
 import test_web_timeline as timeline
-from freehand import connections, session, ui
+from freehand import cli, connections, control, server, session, ui
 from freehand.runtime import subscriptions as subs
 
 page = timeline.page
 LOCAL = "inkling-2-mini"
 KAYA = "qwen3.8-flash"
 LABELS = ["[google] Neon", "[openai] Astra 6.3", "[local] Inkling 2 Mini", "[kaya] Qwen 3.8 Flash"]
+
+
+@pytest.fixture(autouse=True)
+def offline_profiles(monkeypatch):
+    # The browser's quota ring must not start the installed agy with the fixture's relative homes.
+    monkeypatch.setattr("freehand.limits.find_agy", lambda: None)
 
 
 def setup_menu():
@@ -81,6 +87,70 @@ def test_terminal_menu_changes_connection_and_preserves_session(tmp_path, monkey
     assert "openrouter_credits" not in session.read_settings()
 
 
+def setup_argon():
+    setup_menu()
+    data = session.read_settings()
+    data["connections"]["neon"]["config"]["reasoning_effort"] = "xhigh"
+    data["model_menu"]["gemini-pro-orchestrator-argon"] = {
+        "connection": "neon", "route": "google", "label": "Argon (Orchestrator)"}
+    session.write_settings(data)
+    return data
+
+
+def test_argon_picker_uses_antigravity_without_neon_effort(tmp_path):
+    setup_argon()
+    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path)
+    assert "gemini-pro-orchestrator-argon" in app.models()
+    app.command("/model argon")
+    cfg = app.agent.cfg
+    assert cfg["model"] == "gemini-pro-orchestrator-argon" and subs.route(cfg) == "neon"
+    assert len(cfg["agy_homes"]) == 4 and not session.model_efforts(cfg)
+    head = app.footer_parts()[0]
+    assert head.startswith("[google] Argon (Orchestrator)") and "xhigh" not in head
+    assert "xhigh" not in ui.status_text(app.agent)
+    assert session.new_config(tmp_path, interactive=True)["model"] == cfg["model"]
+    app.command("/credits on")
+    assert not cfg.get("openrouter_credits")
+    app.command("/model neon")
+    assert cfg["model"] == subs.NEON and "xhigh" in app.footer_parts()[0]
+
+
+def test_argon_web_selection_disables_effort_and_paid_fallback(tmp_path):
+    setup_argon()
+    ctl = control.Controller(session.create(tmp_path, interactive=True), tmp_path)
+    ctl.configure("model", subs.ARGON)
+    state = ctl.state()
+    assert server.Hub.current_service(session.read_settings()) == "antigravity"
+    assert connections.credential(ctl.agent.cfg)["source"] == "sign-in"
+    assert state["model"] == subs.ARGON and state["service"] == "Antigravity" and not state["efforts"]
+    with pytest.raises(control.ControlError, match="subscription-only"):
+        ctl.configure("openrouter_credits", "once")
+    assert not ctl.agent.cfg.get("openrouter_credits")
+
+
+@pytest.mark.parametrize("model", ["argon", "gemini-pro-orchestrator-argon"])
+def test_argon_cli_selects_only_for_this_session(tmp_path, monkeypatch, model):
+    original = setup_argon()
+    monkeypatch.chdir(tmp_path)
+    calls = []
+
+    def run_print(task, cwd, overrides, *args, **kwargs):
+        calls.append(session.new_config(cwd, interactive=False, overrides=overrides))
+        return 0
+
+    monkeypatch.setattr(cli, "run_print", run_print)
+    assert cli.main(["--model", model, "-p", "hi"]) == 0
+    cfg, = calls
+    assert cfg["model"] == "gemini-pro-orchestrator-argon" and subs.route(cfg) == "neon"
+    assert len(cfg["agy_homes"]) == 4 and cfg["connection_id"] == "neon"
+    assert session.read_settings() == original
+    assert cli.main(["--model", model, "--effort", "high", "-p", "hi"]) == 2
+    original["connections"]["neon"]["config"].pop("subscription_route")
+    session.write_settings(original)
+    assert cli.main(["--model", model, "-p", "hi"]) == 2
+    assert len(calls) == 1
+
+
 def test_invalidated_entries_cannot_route_to_a_different_provider(tmp_path):
     setup_menu()
     app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path)
@@ -114,6 +184,19 @@ def test_old_direct_connection_cannot_display_a_subscription_badge(tmp_path, mon
     assert not any("(in use)" in name for name in app.credentials() if subs.KEY in name)
     app.command("/model astra")
     assert ui.service_text(app.agent.cfg, "api_key") == "ChatGPT plan"
+
+
+def test_browser_argon_pick_does_not_display_neon_effort(page, tmp_path):
+    setup_argon()
+    session.set_trust(tmp_path, True)
+    page.eval("loadOverview()")
+    page.eval("runCommand('/model argon')")
+    label = page.eval("document.querySelector('#model-list button .name').textContent")
+    assert label == "[google] Argon (Orchestrator)"
+    page.eval("document.querySelector('#model-list button').click()")
+    page.wait_for("view.overview.model === 'gemini-pro-orchestrator-argon'")
+    assert page.eval("$('model').textContent").startswith("[google] Argon (Orchestrator)")
+    assert page.eval("$('model').querySelector('.effort') === null")
 
 
 def test_browser_short_menu_routes_new_and_existing_sessions(page, tmp_path):

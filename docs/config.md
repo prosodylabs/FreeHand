@@ -57,6 +57,7 @@ model list.
 {
   "model_menu": {
     "google/gemini-4-neon": {"connection": "neon", "route": "google", "label": "Neon"},
+    "gemini-pro-orchestrator-argon": {"connection": "neon", "route": "google", "label": "Argon (Orchestrator)"},
     "gpt-6.3-astra": {"connection": "astra", "route": "openai", "label": "Astra 6.3"},
     "inkling-2-mini": {"connection": "athena-gateway", "route": "local", "label": "Inkling 2 Mini"},
     "inkling-2-mini-kaya": {"connection": "athena-gateway", "route": "kaya", "label": "Inkling 2 Mini"}

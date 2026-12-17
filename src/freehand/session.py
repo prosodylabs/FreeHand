@@ -258,6 +258,8 @@ def model_efforts(config: dict[str, Any], model: str | None = None) -> list[str]
     """The reasoning efforts to offer for *model* (default: the config's) at the config's service: those the service
     publishes, [] when it cannot be set, and every level but "none" when nothing is known (a gateway, say)."""
     name = str(model if model is not None else config.get("model") or "")
+    if name == subscriptions.ARGON:
+        return []  # agy rejects --effort on the Orchestrator, even when Neon has a saved effort.
     cached = modelmetadata.clean_efforts(models_cache().get("efforts"))
     found = modelmetadata.efforts([cached, modelmetadata.bundled_efforts()], config.get("api_base"), name)
     return list(modelmetadata.DEFAULT_EFFORTS) if found is None else found
@@ -556,6 +558,14 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
                settings: dict[str, Any] | None = None) -> dict[str, Any]:
     """The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides."""
     settings = load_settings() if settings is None else settings
+    if (overrides and overrides.get("model") == subscriptions.ARGON
+            and not any(k in overrides for k in ("provider", "api_base", "api_key_env"))):
+        # A one-session Orchestrator pick needs the saved Antigravity profiles, not the current provider.
+        from freehand import connections
+        choice = connections.model_menu(settings).get(subscriptions.ARGON)
+        if choice and choice["route"] == "google":
+            settings = connections.materialize(settings)
+            connections.activate(settings, choice["connection"])
     gw = settings.get("gateway")
     gw = gw if isinstance(gw, dict) and gw.get("api_base") else None
     if (overrides or {}).get("provider"):

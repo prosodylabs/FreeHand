@@ -1273,6 +1273,8 @@ class Controller:
                 valid = type(value) is bool or value in ("on", "off", "once")
                 if not subscriptions.route(self.agent.cfg) or not valid:
                     raise ControlError("Use /credits on, once, or off on an Astra or Neon subscription connection.")
+                if value in (True, "on", "once") and self.agent.cfg.get("model") == subscriptions.ARGON:
+                    raise ControlError("Argon (Orchestrator) is subscription-only.")
                 if self.locked_elsewhere():
                     raise ControlError("Change credits in the FreeHand window running this session.")
                 session.set_credits(self.agent, value)

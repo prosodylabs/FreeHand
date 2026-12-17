@@ -203,6 +203,10 @@ def cost_text(agent: Agent, long: bool = True) -> str:
     return f"${m['cost_usd']:.2f}"
 
 
+def model_with_effort(label: str, cfg: dict) -> str:
+    return label if cfg.get("model") == subscriptions.ARGON else f"{label} · {cfg.get('reasoning_effort')}"
+
+
 def status_text(agent: Agent) -> str:
     m, cfg = agent.meta, agent.cfg
     cached = f" ({100 * m['cached_tokens'] / m['input_tokens']:.0f}% cached)" if m["input_tokens"] else ""
@@ -210,7 +214,7 @@ def status_text(agent: Agent) -> str:
     window = cfg.get("context_window")
     used = (f"{kfmt(m['last_context_tokens'])}/{kfmt(window)} ({100 * m['last_context_tokens'] / window:.0f}%)"
             if window else kfmt(m["last_context_tokens"]))
-    return (f"{cfg['model']} · {cfg.get('reasoning_effort')} · context {used} · "
+    return (f"{model_with_effort(cfg['model'], cfg)} · context {used} · "
             f"session in {kfmt(m['input_tokens'])}{cached} out {kfmt(m['output_tokens'])}{cost}")
 
 
@@ -310,7 +314,7 @@ def route_label(agent: Agent, menu: dict) -> str:
 def footer_parts(agent: Agent, menu: dict | None = None) -> tuple[str, str]:
     """The live route is distinct from permission to pay, and from historical spend."""
     m, cfg = agent.meta, agent.cfg
-    head = f"{route_label(agent, menu or {})} · {cfg.get('reasoning_effort')}"
+    head = model_with_effort(route_label(agent, menu or {}), cfg)
     if subscriptions.route(cfg):
         return f"{head} · {route_detail(agent)}", ""
     cost = cost_text(agent, long=False) if "fallback_usd" not in m and m.get("cost_usd", 0) >= 0.01 else ""
@@ -2027,7 +2031,7 @@ class Interactive:
         provider = str(cfg.get("provider") or "openai-responses")
         drawn = not c.options.ascii_only and c.width >= brand.WIDTH + 24      # the f needs braille, and some room
         room = c.width - (brand.WIDTH + 5 if drawn else 2) - 1
-        parts = [menu_label(cfg, self.model_menu), str(cfg.get("reasoning_effort"))]
+        parts = [model_with_effort(menu_label(cfg, self.model_menu), cfg)]
         extra = ([provider] if provider != "openai-responses" else []) + [plan]
         while extra and tui.get_cwidth(" · ".join(parts + extra)) > room:
             extra.pop()
@@ -2975,8 +2979,8 @@ class Interactive:
         transport = (f"Antigravity {str(cfg.get('agy_transport', 'acp')).upper()}"
                      if subscriptions.route(cfg) == "neon" and not self.agent._openrouter
                      else str(cfg.get("provider") or "openai-responses"))
-        grid.add_row("Model", Text(f"{route_label(self.agent, self.model_menu)} · {cfg.get('reasoning_effort')} · "
-                                   f"{transport}"))
+        label = model_with_effort(route_label(self.agent, self.model_menu), cfg)
+        grid.add_row("Model", Text(f"{label} · {transport}"))
         grid.add_row("Account", Text(plan_text(self.agent)))
         if rows := profile_rows(self.agent):
             grid.add_row("Gemini profiles", Text("\n".join(rows)))
@@ -3011,6 +3015,9 @@ class Interactive:
                 return None
             if arg and arg not in ("on", "off", "once"):
                 self.say("Use /credits on, /credits once, or /credits off.", "err")
+                return None
+            if arg in ("on", "once") and self.agent.cfg.get("model") == subscriptions.ARGON:
+                self.say("Argon (Orchestrator) is subscription-only.", "warn")
                 return None
             if arg:
                 session.set_credits(self.agent, arg)

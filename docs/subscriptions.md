@@ -54,7 +54,7 @@ credits enabled, a paid request to `openai/gpt-6.3-astra` on OpenRouter.
 FreeHand keeps completed tool results. On a paid handoff it converts the
 outbound transcript and drops encrypted reasoning.
 
-## Antigravity Neon
+## Antigravity Neon and Argon
 
 Use a trusted project. Antigravity runs a complete text task with its own tools
 and permissions. OpenRouter runs FreeHand's normal tool loop. The subscription
@@ -73,6 +73,14 @@ Only configure accounts authorised to see that history and the workspace.
   "reasoning_effort": "high"
 }
 ```
+
+For **Orchestrator (Argon)**, check that `agy models` lists `gemini-pro-orchestrator-argon`.
+Use this ID on the same Antigravity connection in the [model menu](config.md#a-short-model-menu-across-connections).
+Run `freehand --model argon` for one new session, or `/model argon` in the terminal to switch the current
+conversation and the default. In Antigravity itself, use `agy --model gemini-pro-orchestrator-argon`.
+
+The Orchestrator takes no `--effort` flag. When quota runs out, FreeHand waits for a reset even if the
+session allows paid fallback. OpenRouter's standalone `google/gemini-4-argon` is a different model.
 
 FreeHand starts `agy acp --include-default-customizations=false --dangerously-skip-permissions --gemini-dir
 <profile>/.gemini` when a Neon task first needs it, keeping your real `HOME` and `FREEHAND_SESSION` intact for tools

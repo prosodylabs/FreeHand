@@ -519,6 +519,9 @@ class Hub:
     @staticmethod
     def current_service(s: dict[str, Any]) -> str | None:
         """Which row of credentials() new sessions use: None for a gateway or an endpoint of the person's own."""
+        from freehand.runtime import subscriptions
+        if subscriptions.route(s) == "neon":
+            return "antigravity"
         if s.get("gateway"):
             return None
         name = str(s.get("provider") or providers.RESPONSES)

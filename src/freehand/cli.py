@@ -15,7 +15,7 @@ from typing import Any
 
 from freehand import __version__
 from freehand.runtime import agent as runtime
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, providers, subscriptions
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DIST = "freehand-ai"                 # the distribution name; the command and the package are called freehand
@@ -351,7 +351,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(f"API key {name}: {where}")
     if not found:
         print("No API keys (`freehand login openai`, `freehand login anthropic`, or the environment).")
-    from freehand.runtime import copilot, subscriptions
+    from freehand.runtime import copilot
     copilot_ready = copilot.ready()
     if copilot_ready:
         print("GitHub Copilot: configured (official runtime verifies credentials when used).")
@@ -1095,7 +1095,6 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     prob = session.credentials_problem(cfg)
     row(prob is None, "credentials",
         "configured" if prob is None else "not configured — run `freehand login` or set an API key")
-    from freehand.runtime import subscriptions
     if subscriptions.route(cfg) == "neon":
         agy_bin = shutil.which("agy")
         homes = cfg.get("agy_homes") if isinstance(cfg.get("agy_homes"), list) else []
@@ -1519,6 +1518,14 @@ def main(argv: list[str] | None = None) -> int:
                                     ("api_key_env", args.api_key_env)) if v}
     if args.credits:
         overrides["openrouter_credits"] = "once" if args.credits == "once" else (args.credits == "on")
+    if (args.session_model or "").casefold() in ("argon", subscriptions.ARGON) and not (
+            args.provider or args.api_base or args.api_key_env):
+        overrides["model"] = subscriptions.ARGON
+        if not (args.cont or args.resume is not None):
+            cfg = session.new_config(cwd, interactive=False, overrides=overrides)
+            if subscriptions.route(cfg) != "neon":
+                print("Configure Argon (Orchestrator) on an Antigravity subscription in model_menu.", file=sys.stderr)
+                return 2
     if args.provider == "openai-chat" and not (args.api_base and args.session_model):
         print("--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 "
               "--model <model id> --api-key-env OPENROUTER_API_KEY).", file=sys.stderr)
