@@ -724,6 +724,7 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
 def cmd_wake(args: argparse.Namespace) -> int:
     """Deliver a side-chain wake message into a live Freehand session via its wake.sock."""
     import json
+    import uuid
     from freehand import session, wake
     from freehand.runtime import auth
 
@@ -753,15 +754,25 @@ def cmd_wake(args: argparse.Namespace) -> int:
     if not msg:
         print("Provide a wake message argument or pipe text on stdin.", file=sys.stderr)
         return 2
+    if args.wake_id and d.name != args.id:
+        print("Tracked delivery requires the exact session ID.", file=sys.stderr)
+        return 2
     try:
-        res = wake.send_wake(d, msg, source=args.source, timeout=args.timeout)
+        res = wake.send_wake(d, msg, source=args.source, timeout=args.timeout, wake_id=args.wake_id or uuid.uuid4().hex)
+    except wake.WakeOffline as exc:
+        if args.json and args.wake_id:
+            print(json.dumps({"ok": False, "session_id": d.name, "wake_id": args.wake_id, "offline": True}))
+            return 3
+        print(str(exc), file=sys.stderr)
+        return 1
     except wake.WakeUnavailable as exc:
         print(str(exc), file=sys.stderr)
         return 1
     if args.json:
         print(json.dumps(res))
     else:
-        print(f"{res.get('status', 'ok')} ({res.get('session_id', d.name)})")
+        key = f" [{res['wake_id']}]" if res.get("wake_id") else " [legacy: unverified]"
+        print(f"{res.get('status', 'ok')} ({res.get('session_id', d.name)}){key}")
     return 0
 
 
@@ -1484,6 +1495,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("wake", help="deliver a side-chain wake message into a live interactive Freehand session")
     p.add_argument("id", nargs="?", help="live session ID or prefix (see --list)")
     p.add_argument("message", nargs="*", help="message text, or `-` to read from stdin")
+    p.add_argument("--wake-id", help="unique 32-character lowercase hex delivery ID (requires exact session ID)")
     p.add_argument("--source", default="external", help="provenance tag shown in the session (e.g. when:job-1644)")
     p.add_argument("--list", action="store_true", help="list currently live sessions with an active wake.sock")
     p.add_argument("--json", action="store_true", help="output JSON")

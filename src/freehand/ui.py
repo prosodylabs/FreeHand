@@ -1736,6 +1736,7 @@ class Interactive:
         self.agent.login_hint = "/login"           # a failed sign-in is fixed from here, without leaving
         self.agent.observer = self.observe
         self.agent.permission_handler = self._request_permission
+        self._wake_turn = wake.TurnReceipts()
         self.agent.take_acp_wake = self._take_acp_wake
         self.agent.steerable = True                # someone types here: a message can steer a running response
         hooks.attach(self.agent, session_dir, self.cwd)
@@ -1755,7 +1756,10 @@ class Interactive:
             with self.queue_lock:
                 if self.queued:
                     self.queued.pop(0)
+        if kind == "agy_wake":
+            self._wake_turn.steered_prompt_sent()
         if kind == "model_call":
+            self._wake_turn.model_call()
             self._said, self._said_at = "", len(self.agent.items)
         elif kind == "stream" and data.get("event") == "response.output_text.delta":
             self._said += (data.get("data") or {}).get("delta", "")
@@ -2282,17 +2286,24 @@ class Interactive:
                 return self._on_wake(payload)
 
         with self.queue_lock:
-            server = self._wake_server = wake.WakeServer(self.dir, receive)
+            server = self._wake_server = wake.WakeServer(self.dir, receive, self._recover_wakes)
             if not server.start():
                 return  # Only the socket owner may recover pending receipts.
             directory = self.dir / ".state" / "wakes"
             if any(directory.glob("*.unconfirmed.json")):
                 self.renderer.notice(f"Unconfirmed wakes in {directory}; check before retrying.", "warn")
-            for path in sorted(directory.glob("*.pending.json")):
+            for path in wake.pending_paths(directory):
                 try:
                     self._wake_pending.append(wake.Notice.load(path))
                 except (OSError, ValueError) as exc:
                     self.renderer.notice(f"Could not recover wake from {path}: {exc}", "err")
+
+    def _recover_wakes(self) -> None:
+        # Repeat only the UI interrupt, never the message. The prompt loop remains the sole dispatcher.
+        with self.queue_lock:
+            if not self._wake_ready() or self.prompt is None:
+                return
+        self._check_interrupts()
 
     def _wake_ready(self) -> bool:
         return bool(self._wake_pending) and not self.busy and not self._wake_paused
@@ -2308,9 +2319,10 @@ class Interactive:
                 self.prompt.interrupt_for_wake()
 
     def _on_wake(self, payload: dict[str, Any]) -> str:
-        notice = wake.Notice(str(payload.get("source") or "external"), str(payload.get("text") or "").strip())
+        notice = wake.Notice(str(payload.get("source") or "external"), str(payload.get("text") or "").strip(),
+                             wake_id=payload.get("wake_id", ""))
         with self.queue_lock:
-            if self.busy and not self.queues_after_turn:
+            if self.busy and not self.queues_after_turn and not notice.wake_id:
                 self.queued.append(notice.display)
                 self.sent_as[notice.display] = notice.message
                 self.agent.queue_message(notice.message)
@@ -2327,7 +2339,10 @@ class Interactive:
         with self.queue_lock:
             if self.stopping or self._wake_paused:
                 return None
-            return wake.claim_for_acp(self._wake_pending)
+            claimed = wake.claim_for_acp(self._wake_pending)
+            if claimed:
+                self._wake_turn.steered.append(claimed[1])
+            return claimed
 
     def _dispatch_wake(self, notice: wake.Notice) -> None:
         try:
@@ -2471,7 +2486,7 @@ class Interactive:
                 message: str | None = text
                 attached = images or []
                 while message:
-                    if not self.send(message, attached):
+                    if not self._wake_turn.run(unconfirmed, lambda: self.send(message, attached)):
                         break
                     if unconfirmed is not None:
                         try:

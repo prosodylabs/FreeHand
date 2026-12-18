@@ -154,3 +154,93 @@ def test_wake_rejected_before_ack_if_it_cannot_be_saved(tmp_path, short_home):
         assert not drv.app._wake_pending and not drv.app.turns_started
     finally:
         drv.quit()
+
+
+def receipt(d, key):
+    return json.loads((d / '.state' / 'wake-receipts' / f'{key}.json').read_text())
+
+
+def test_tracked_wake_recovers_lost_interrupt_and_deduplicates_busy_and_completed(tmp_path, short_home, monkeypatch):
+    import threading
+    gate = threading.Event()
+    srv = FakeResponses([lambda _: (gate.wait(8), [say('one')])[1], [say('two')]])
+    session.save_setting('api_base', srv.url)
+    d = session.create(tmp_path, interactive=True)
+    monkeypatch.setattr(wake, 'RECOVERY_SECONDS', 0.1)
+    drv = Driver(d, tmp_path)
+    first, second = 'a' * 32, 'b' * 32
+    try:
+        drv.send('draft')
+        wait_until(lambda: drv.app.prompt.buffer.text == 'draft')
+        interrupt = drv.app.prompt.interrupt_for_wake
+        with monkeypatch.context() as m:
+            m.setattr(drv.app.prompt, 'interrupt_for_wake', lambda: False)
+            res = wake.send_wake(d, 'first', wake_id=first)
+            assert res['status'] == 'delivered' and res['wake_id'] == first
+            assert receipt(d, first)['state'] == 'delivered' and not srv.requests
+            assert wake.send_wake(d, 'first', wake_id=first)['duplicate']
+            assert len(drv.app._wake_pending) == 1
+        assert drv.app.prompt.interrupt_for_wake == interrupt
+        wait_until(lambda: len(srv.requests) == 1, 4, 'watchdog retry of missed prompt interrupt')
+        assert receipt(d, first)['state'] == 'started'
+        assert wake.send_wake(d, 'first', wake_id=first)['duplicate']
+        assert wake.send_wake(d, 'second', wake_id=second)['status'] == 'delivered'
+        assert receipt(d, second)['state'] == 'delivered' and len(drv.app._wake_pending) == 1
+        gate.set()
+        wait_until(lambda: receipt(d, second)['state'] == 'completed', 5)
+        drv.wait_idle()
+        assert wake.send_wake(d, 'first', wake_id=first)['duplicate']
+        with pytest.raises(wake.WakeUnavailable):
+            wake.send_wake(d, 'changed', wake_id=first)
+        with pytest.raises(wake.WakeUnavailable):
+            wake.send_wake(d, 'bad', wake_id='../escape')
+        assert len(srv.requests) == 2 and drv.app.prompt.buffer.text == 'draft'
+        for key in (first, second):
+            r = receipt(d, key)
+            assert r['delivered_at'] <= r['started_at'] <= r['completed_at'] and r['state'] == 'completed'
+            assert 'text' not in r and r['session_id'] == d.name and r['wake_id'] == key
+        assert not list((d / '.state/wakes').iterdir())
+    finally:
+        gate.set()
+        drv.send('\x15')
+        wait_until(lambda: not drv.app.prompt.buffer.text)
+        drv.quit()
+        srv.close()
+
+
+def test_failed_wake_never_claims_success_or_replays(tmp_path, short_home, monkeypatch):
+    session.save_setting('api_base', 'http://127.0.0.1:1')
+    d = session.create(tmp_path, interactive=True)
+    drv = Driver(d, tmp_path)
+    key = 'd' * 32
+    try:
+        monkeypatch.setattr(drv.app.agent, 'submit', lambda *a, **kw: ('error', 'preflight failed'))
+        wake.send_wake(d, 'held', wake_id=key)
+        wait_until(lambda: receipt(d, key)['state'] == 'failed', 4)
+        assert 'started_at' not in receipt(d, key) and 'completed_at' not in receipt(d, key)
+        assert wake.send_wake(d, 'held', wake_id=key)['duplicate']
+        assert drv.app.turns_started == 1 and list((d / '.state/wakes').glob('*.unconfirmed.json'))
+    finally:
+        drv.quit()
+
+
+def test_restore_never_replays_claimed_or_changed_tracked_body(tmp_path, short_home):
+    srv = FakeResponses([[say('received')]])
+    try:
+        session.save_setting('api_base', srv.url)
+        d = session.create(tmp_path, interactive=True)
+        directory = d / '.state/wakes'
+        wake.Notice('job', 'claimed', wake_id='a' * 32).save(directory).claim()
+        changed = wake.Notice('job', 'original', wake_id='b' * 32).save(directory).pending
+        changed.write_text(changed.read_text().replace('original', 'tampered'))
+        wake.Notice('job', 'unclaimed', wake_id='c' * 32).save(directory)
+        drv = Driver(d, tmp_path)
+        try:
+            wait_until(lambda: receipt(d, 'c' * 32)['state'] == 'completed', 5)
+            assert wake.send_wake(d, 'claimed', source='job', wake_id='a' * 32)['duplicate']
+            assert len(srv.requests) == 1 and 'tampered' not in json.dumps(srv.requests)
+            assert receipt(d, 'a' * 32)['state'] == 'claimed'
+        finally:
+            drv.quit()
+    finally:
+        srv.close()

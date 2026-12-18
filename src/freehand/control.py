@@ -221,6 +221,7 @@ class Controller:
         self.agent.log_to_stderr = False
         self.agent.observer = self.observe
         self.agent.permission_handler = self._request_permission
+        self._wake_turn = wake.TurnReceipts()
         self.agent.take_acp_wake = self._take_acp_wake
         self._wake_pending: deque[wake.Notice] = deque()
         self.agent.steerable = True                # someone types here: a message can steer a running response
@@ -272,7 +273,7 @@ class Controller:
             if self._wake_server.start():
                 # Opening a browser tab alone must not run a model. Recover on the next active turn.
                 directory = self.dir / ".state" / "wakes"
-                for path in sorted(directory.glob("*.pending.json")):
+                for path in wake.pending_paths(directory):
                     try:
                         self._wake_pending.append(wake.Notice.load(path))
                     except (OSError, ValueError):
@@ -468,7 +469,10 @@ class Controller:
                 self.emit({"type": "external", "state": self.state(), "history": shown, "done": was and not now})
 
     def observe(self, kind: str, data: dict[str, Any]) -> None:
+        if kind == "agy_wake":
+            self._wake_turn.steered_prompt_sent()
         if kind == "model_call":
+            self._wake_turn.model_call()
             self._said, self._said_at = "", len(self.agent.items)
             self.emit({"type": "model_call", "turn": data.get("turn")})
         elif kind == "stream":
@@ -576,14 +580,18 @@ class Controller:
         with self.lock:
             if self.stopping or self.closed:
                 return None
-            return wake.claim_for_acp(self._wake_pending)
+            claimed = wake.claim_for_acp(self._wake_pending)
+            if claimed:
+                self._wake_turn.steered.append(claimed[1])
+            return claimed
 
     def _on_wake(self, payload: dict[str, Any]) -> str:
-        notice = wake.Notice(str(payload.get("source") or "external"), str(payload.get("text") or "").strip())
+        notice = wake.Notice(str(payload.get("source") or "external"), str(payload.get("text") or "").strip(),
+                             wake_id=payload.get("wake_id", ""))
         with self.lock:
             if self.closed:
                 raise wake.WakeUnavailable("Session closed.")
-            if subscriptions.route(self.agent.cfg) == "neon" and not self.agent._openrouter:
+            if notice.wake_id or (subscriptions.route(self.agent.cfg) == "neon" and not self.agent._openrouter):
                 if self.busy:
                     self._wake_pending.append(notice.save(self.dir / ".state" / "wakes"))
                     return "queued"
@@ -693,7 +701,7 @@ class Controller:
         try:
             message: str | None = text
             while message:
-                if not self.turn(message, images):
+                if not self._wake_turn.run(receipt, lambda: self.turn(message, images)):
                     break
                 if receipt is not None:
                     try:

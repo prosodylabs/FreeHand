@@ -1396,14 +1396,18 @@ def test_controller_wake_steers_with_permission_and_preserves_deferred(neon, tmp
             assert ctl.send("hold-for-wake") == "started"
             wait_until(lambda: (homes[0] / "waiting").exists(), 4)
             assert ctl.send("ordinary", mode="queue") == "queued"
-            assert wake.send_wake(short, "steer-review")["status"] == "queued"
+            key = "9" * 32
+            assert wake.send_wake(short, "steer-review", wake_id=key)["status"] == "delivered"
             wait_until(lambda: ctl.state()["pending_permission"], 4)
+            ledger = short / ".state/wake-receipts" / f"{key}.json"
+            assert json.loads(ledger.read_text())["state"] == "started"
             assert ctl.state()["queued"] == ["ordinary"]
             ctl.answer_permission(ctl.state()["pending_permission"]["id"], option_id="allow_once")
             ctl.worker.join(timeout=8)
             assert not ctl.busy and not list((short / ".state/wakes").iterdir())
             assert [x["content"] for x in ctl.agent.items[1:]] == [
                 wake.format_wake_message("steer-review"), "answer", "ordinary", "answer"]
+            assert json.loads(ledger.read_text())["state"] == "completed"
             assert "approved:allow_once" in (homes[0] / "events").read_text()
         finally:
             if ctl.busy:

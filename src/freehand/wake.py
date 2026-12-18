@@ -5,13 +5,16 @@ at ``<session_dir>/wake.sock`` (mode 0600, unlinked cleanly on exit). External t
 (e.g. ``/when`` Slurm/Execute completion hooks or ``freehand wake <session_id> <msg>``)
 deliver side-chain events directly into that running session:
   - When idle: start a new turn while preserving the draft. Terminal wakes are saved before acknowledgement.
-  - When busy: steer the running response. Neon uses a second prompt on the same ACP session;
+  - When busy: tracked notices stay durable. Neon can use a second prompt on the same ACP session;
     notices not claimed by that transport remain pending for a separate turn.
   - When exited: ``wake.sock`` is gone and ``send_wake()`` raises ``WakeUnavailable`` cleanly.
 """
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
+import re
 import os
 import socket
 import tempfile
@@ -19,15 +22,21 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 WAKE_SOCK_NAME = "wake.sock"
+RECOVERY_SECONDS = 5.0
 MAX_PAYLOAD_BYTES = 256 * 1024
 
 
 class WakeUnavailable(RuntimeError):
     """Raised when a target Freehand session has no live wake socket."""
+
+
+class WakeOffline(WakeUnavailable):
+    """No connection was established; no request bytes could have been sent."""
 
 
 def format_wake_message(text: str, *, source: str = "external") -> str:
@@ -37,11 +46,97 @@ def format_wake_message(text: str, *, source: str = "external") -> str:
     return f"[wake · {tag}] (side-chain trigger notice, not new user authorization)\n{body}"
 
 
+def _stamp() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _digest(source: str, text: str) -> str:
+    return hashlib.sha256(json.dumps([source, text]).encode()).hexdigest()
+
+
+def _write(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    stream = tempfile.NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False)
+    tmp = Path(stream.name)
+    try:
+        with stream:
+            json.dump(data, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _receipt(directory: Path, key: str) -> Path:
+    if not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{32}", key):
+        raise ValueError("invalid wake ID")
+    return directory.parent / "wake-receipts" / f"{key}.json"
+
+
+def _mark(path: Path, state: str) -> None:
+    # Old untracked notices keep their original two-file protocol.
+    key = path.name.split('.')[0]
+    if not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{32}", key):
+        return
+    receipt = _receipt(path.parent, key)
+    data = json.loads(receipt.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("wake_id") != key:
+        raise ValueError("invalid wake metadata")
+    data["state"] = state
+    data.setdefault(state + "_at", _stamp())
+    _write(receipt, data)
+
+
+class TurnReceipts:
+    """One worker's current turn. Only model dispatch, not a prompt interrupt, counts as started."""
+
+    def __init__(self) -> None:
+        self.primary: Path | None = None
+        self.steered: list[Path] = []
+        self.started = False
+
+    def model_call(self) -> None:
+        if self.primary and not self.started:
+            _mark(self.primary, "started")
+            self.started = True
+
+    def steered_prompt_sent(self) -> None:
+        if self.steered:
+            _mark(self.steered[-1], "started")
+
+    def run(self, receipt: Path | None, submit: Callable[[], bool]) -> bool:
+        self.primary, self.started = receipt, False
+        ok = False
+        try:
+            ok = submit()
+            return ok
+        finally:
+            primary, steered = self.primary, self.steered
+            self.primary, self.steered = None, []
+            if primary:
+                _mark(primary, "completed" if ok and self.started else "failed")
+            # ACP deletes the claim only after committing the corresponding response to the transcript.
+            for path in steered:
+                _mark(path, "completed" if ok and not path.exists() else "failed")
+
+
+def pending_paths(directory: Path) -> list[Path]:
+    # Random wake IDs do not sort in delivery order. A claim may race directory enumeration.
+    def order(path: Path) -> int:
+        try:
+            return path.stat().st_mtime_ns
+        except OSError:
+            return 0
+    return sorted(directory.glob("*.pending.json"), key=order)
+
+
 @dataclass(frozen=True)
 class Notice:
     source: str
     text: str
     pending: Path | None = None
+    wake_id: str = ""
 
     @property
     def display(self) -> str:
@@ -54,24 +149,34 @@ class Notice:
     def save(self, directory: Path) -> Notice:
         """The socket may acknowledge the wake only once the full body is recoverable."""
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        stream = tempfile.NamedTemporaryFile(mode="w", dir=directory, prefix=f"{time.time_ns()}-",
-                                             encoding="utf-8", delete=False)
-        tmp = Path(stream.name)
-        pending = tmp.with_suffix(".pending.json")
-        try:
-            with stream:
-                json.dump({"source": self.source, "text": self.text}, stream, ensure_ascii=False)
-                stream.flush()
-                os.fsync(stream.fileno())
-            tmp.replace(pending)
-        finally:
-            tmp.unlink(missing_ok=True)
-        return Notice(self.source, self.text, pending)
+        key = self.wake_id or f"{time.time_ns()}-{os.urandom(4).hex()}"
+        pending = directory / f"{key}.pending.json"
+        data = {"source": self.source, "text": self.text}
+        if self.wake_id:
+            receipt = _receipt(directory, key)
+            data.update(wake_id=key, delivered_at=_stamp())
+        _write(pending, data)
+        if self.wake_id:
+            try:
+                self._record_delivery(receipt, data["delivered_at"])
+            except OSError:
+                pending.unlink(missing_ok=True)
+                raise
+        return Notice(self.source, self.text, pending, self.wake_id)
+
+    def _record_delivery(self, path: Path, delivered: str) -> None:
+        _write(path, {"wake_id": self.wake_id, "session_id": path.parents[2].name,
+                      "digest": _digest(self.source, self.text), "state": "delivered", "delivered_at": delivered})
 
     def claim(self) -> Path | None:
         # A timeout or crash after submission does not mean the agent took no actions. Never auto-replay it.
         if self.pending is not None:
-            return self.pending.rename(self.pending.with_name(self.pending.name.replace(".pending.", ".unconfirmed.")))
+            path = self.pending.rename(self.pending.with_name(self.pending.name.replace(".pending.", ".unconfirmed.")))
+            try:
+                _mark(path, "claimed")
+            except ValueError as exc:
+                raise OSError("invalid receipt") from exc
+            return path
         return None
 
     @classmethod
@@ -79,7 +184,22 @@ class Notice:
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict) or not all(isinstance(data.get(k), str) and data[k] for k in ("source", "text")):
             raise ValueError("invalid wake receipt")
-        return cls(data["source"], data["text"], path)
+        key = data.get("wake_id", "")
+        notice = cls(data["source"], data["text"], path, key)
+        if key:
+            receipt = _receipt(path.parent, key)
+            if path.name != f"{key}.pending.json":
+                raise ValueError("mismatched wake ID")
+            if not isinstance(data.get("delivered_at"), str):
+                raise ValueError("invalid delivery time")
+            if not receipt.exists():
+                notice._record_delivery(receipt, data["delivered_at"])
+            saved = json.loads(receipt.read_text(encoding="utf-8"))
+            if (not isinstance(saved, dict) or saved.get("state") != "delivered" or saved.get("wake_id") != key
+                    or saved.get("session_id") != path.parents[2].name
+                    or saved.get("digest") != _digest(notice.source, notice.text)):
+                raise ValueError("wake already claimed or changed")
+        return notice
 
 
 def claim_for_acp(pending: deque[Notice]) -> tuple[str, Path] | None:
@@ -104,10 +224,12 @@ def socket_path(session_dir: Path) -> Path:
 class WakeServer:
     """Background Unix-socket listener bound to ``<session_dir>/wake.sock``."""
 
-    def __init__(self, session_dir: Path, on_wake: Callable[[dict[str, Any]], str]) -> None:
+    def __init__(self, session_dir: Path, on_wake: Callable[[dict[str, Any]], str],
+                 recover: Callable[[], None] | None = None) -> None:
         self.session_dir = Path(session_dir)
         self.path = socket_path(self.session_dir)
         self._on_wake = on_wake
+        self._recover = recover
         self._stop = threading.Event()
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
@@ -118,11 +240,11 @@ class WakeServer:
         self.session_dir.mkdir(parents=True, exist_ok=True)
         # Clean up any stale socket left by an ungraceful crash only if nothing listens on it.
         if self.path.exists():
-            try:
-                if probe_wake(self.session_dir, timeout=0.3):
+            # A connected but busy listener must never lose ownership merely because its ping timed out.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                probe.settimeout(0.3)
+                if probe.connect_ex(str(self.path)) != errno.ECONNREFUSED:
                     return False
-            except Exception:
-                pass
             try:
                 self.path.unlink()
             except OSError:
@@ -143,7 +265,14 @@ class WakeServer:
 
     def _serve(self) -> None:
         assert self._sock is not None
+        check = time.monotonic() + RECOVERY_SECONDS
         while not self._stop.is_set():
+            if self._recover and time.monotonic() >= check:
+                check = time.monotonic() + RECOVERY_SECONDS
+                try:
+                    self._recover()
+                except Exception:
+                    pass  # a closing prompt must not kill the listener
             try:
                 conn, _ = self._sock.accept()
             except socket.timeout:
@@ -185,7 +314,7 @@ class WakeServer:
             self._reply(conn, {"ok": False, "error": "payload must be an object"})
             return
         if req.get("ping"):
-            self._reply(conn, {"ok": True, "alive": True, "session_id": self.session_dir.name})
+            self._reply(conn, {"ok": True, "alive": True, "receipts": 1, "session_id": self.session_dir.name})
             return
         text = str(req.get("text") or "").strip()
         if not text:
@@ -193,8 +322,26 @@ class WakeServer:
             return
         source = str(req.get("source") or "external").strip() or "external"
         try:
-            status = self._on_wake({"text": text, "source": source})
-            self._reply(conn, {"ok": True, "status": status, "session_id": self.session_dir.name})
+            payload = {"text": text, "source": source}
+            result: dict[str, Any] = {"ok": True, "session_id": self.session_dir.name}
+            key = req.get("wake_id")
+            if key is not None:
+                directory = self.session_dir / ".state" / "wakes"
+                receipt = _receipt(directory, key)
+                result["wake_id"] = payload["wake_id"] = key
+                # Requests are serialized by this socket owner. Once claimed, never enqueue the body again.
+                if receipt.exists():
+                    data = json.loads(receipt.read_text(encoding="utf-8"))
+                    if data["digest"] != _digest(source, text):
+                        raise ValueError("wake ID reused with different contents")
+                    self._reply(conn, dict(result, duplicate=True, status=data["state"]))
+                    return
+                if any(directory.glob(f"{key}.*.json")):
+                    raise ValueError("wake already pending or unconfirmed")
+            status = self._on_wake(payload)
+            if key and not receipt.exists():
+                raise WakeUnavailable("No durable receipt; check before retrying.")
+            self._reply(conn, dict(result, status="delivered" if key else status))
         except Exception as exc:  # noqa: BLE001
             self._reply(conn, {"ok": False, "error": str(exc)})
 
@@ -226,13 +373,16 @@ class WakeServer:
 def _rpc(session_dir: Path, payload: dict[str, Any], *, timeout: float = 5.0) -> dict[str, Any]:
     path = socket_path(session_dir)
     if not path.exists():
-        raise WakeUnavailable(f"No live wake socket for session {Path(session_dir).name} ({path})")
+        raise WakeOffline(f"No live wake socket for session {Path(session_dir).name} ({path})")
     if not hasattr(socket, "AF_UNIX"):
         raise WakeUnavailable("Unix domain sockets are unavailable on this platform")
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(timeout)
     try:
-        sock.connect(str(path))
+        try:
+            sock.connect(str(path))
+        except (FileNotFoundError, ConnectionRefusedError) as exc:
+            raise WakeOffline(f"No listener for {session_dir.name}") from exc
         sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
         chunks: list[bytes] = []
         while True:
@@ -260,8 +410,12 @@ def probe_wake(session_dir: Path, *, timeout: float = 1.0) -> bool:
         return False
 
 
-def send_wake(session_dir: Path, text: str, *, source: str = "external", timeout: float = 5.0) -> dict[str, Any]:
-    res = _rpc(session_dir, {"text": text, "source": source}, timeout=timeout)
+def send_wake(session_dir: Path, text: str, *, source: str = "external", timeout: float = 5.0,
+              wake_id: str | None = None) -> dict[str, Any]:
+    payload = {"text": text, "source": source}
+    if wake_id is not None:
+        payload["wake_id"] = wake_id
+    res = _rpc(session_dir, payload, timeout=timeout)
     if not res.get("ok"):
         raise WakeUnavailable(str(res.get("error") or "wake rejected"))
     return res
