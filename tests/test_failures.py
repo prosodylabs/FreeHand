@@ -72,6 +72,21 @@ def test_a_rejected_call_is_told_in_words_with_the_services_own_message(tmp_path
     assert "{" not in summary                                   # the body itself stays in the trace
 
 
+def test_openrouter_reservation_does_not_claim_the_account_is_empty(tmp_path):
+    h = make_session(tmp_path, "https://openrouter.ai/api/v1", api_key_env="OPENROUTER_API_KEY")
+    mod = load_runtime(h)
+    agent = mod.Agent(h)
+    agent.start()
+    message = ("This request requires more credits, or fewer max_tokens. You requested up to 32768 tokens, "
+               "but can only afford 25403. To increase, visit https://openrouter.ai/workspaces/default/keys/example")
+    summary = agent.failure_text(mod.ModelError(402, json.dumps({"error": {"message": message}})))
+    assert "requested 32768 tokens" in summary and "currently affordable: 25403" in summary
+    assert "key's spending limit" in summary and "max_output_tokens" in summary
+    assert "no credit" not in summary and "/keys/" not in summary
+    summary = agent.failure_text(mod.ModelError(402, '{"error":{"message":"Payment required"}}'))
+    assert "Payment required" in summary and "no credit" not in summary
+
+
 def test_a_failing_service_is_reported_once_the_retry_budget_is_spent(tmp_path):
     hits = []
     page = b"<html><head><title>502 Bad Gateway</title></head><body>nginx</body></html>"

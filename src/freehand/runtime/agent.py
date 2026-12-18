@@ -1281,6 +1281,15 @@ class Agent:
             fix = (f"Run {self.login_hint} to sign in again." if chatgpt else
                    f"Check the key in ${env}, or save a new one with {self.login_hint}.")
             return f"{host} did not accept the {'ChatGPT sign-in' if chatgpt else 'API key'} (HTTP 401): {detail} {fix}"
+        if host == "openrouter.ai" and status == 402:
+            # A reservation can exceed a key's cap even when the workspace has funds.
+            budget = re.search(r"requested up to ([\d,]+) tokens, but can only afford ([\d,]+)", detail, re.I)
+            if budget:
+                requested, available = budget.groups()
+                return (f"{host} refused the output reservation (HTTP 402): requested {requested} tokens, "
+                        f"currently affordable: {available}. Check the API key's spending limit and workspace balance "
+                        "or lower max_output_tokens.")
+            return f"{host} refused the request (HTTP 402). Check the API key limit and workspace balance: {detail}"
         if status == 402 or exc.code == "insufficient_quota":
             return f"{host} says the account has no credit or quota left (HTTP {status}): {detail}"
         if status == 403:
