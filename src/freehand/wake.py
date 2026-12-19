@@ -227,7 +227,8 @@ class WakeServer:
     """Background Unix-socket listener bound to ``<session_dir>/wake.sock``."""
 
     def __init__(self, session_dir: Path, on_wake: Callable[[dict[str, Any]], str],
-                 recover: Callable[[], None] | None = None, *, on_chat: Callable[[str], str] | None = None) -> None:
+                 recover: Callable[[], None] | None = None, *,
+                 on_chat: Callable[[phonechat.PhoneText], str] | None = None) -> None:
         self.session_dir = Path(session_dir)
         self.path = socket_path(self.session_dir)
         self._on_wake = on_wake
@@ -294,17 +295,21 @@ class WakeServer:
 
     def _handle(self, conn: socket.socket) -> None:
         conn.settimeout(2.0)
-        chunks: list[bytes] = []
-        total = 0
-        while total < MAX_PAYLOAD_BYTES:
-            data = conn.recv(4096)
-            if not data:
+        limit = MAX_PAYLOAD_BYTES
+        frame = bytearray()
+        while True:
+            block = conn.recv(min(65536, limit + 1 - len(frame)))
+            fragment, newline, _ = block.partition(b"\n")
+            frame.extend(fragment)
+            if len(frame) > limit:
+                # Only the live hub may cross the ordinary wake limit. Check its identity again at admission.
+                if limit != MAX_PAYLOAD_BYTES or self.chat is None or not phonechat.hub_peer(conn):
+                    self._reply(conn, {"ok": False, "error": "payload too large"})
+                    return
+                limit = phonechat.MAX_IMAGE_FRAME
+            if newline or not block:
                 break
-            chunks.append(data)
-            total += len(data)
-            if b"\n" in data:
-                break
-        line = b"".join(chunks).split(b"\n", 1)[0]
+        line = bytes(frame)
         raw = line.decode("utf-8", errors="replace").strip()
         if not raw:
             self._reply(conn, {"ok": False, "error": "empty payload"})
@@ -317,7 +322,7 @@ class WakeServer:
         if not isinstance(req, dict):
             self._reply(conn, {"ok": False, "error": "payload must be an object"})
             return
-        if "op" in req:
+        if "op" in req or "images" in req or len(line) > MAX_PAYLOAD_BYTES:
             try:
                 if self.chat is None:
                     raise ValueError
@@ -329,7 +334,7 @@ class WakeServer:
             return
         if req.get("ping"):
             self._reply(conn, {"ok": True, "alive": True, "receipts": 1, "session_id": self.session_dir.name,
-                               **({"operator_chat": True} if self.chat is not None else {})})
+                               **({"operator_chat": True, "operator_images": True} if self.chat is not None else {})})
             return
         text = str(req.get("text") or "").strip()
         if not text:

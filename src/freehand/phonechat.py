@@ -1,6 +1,7 @@
 """Authenticated owner turns over the terminal wake socket. Sender labels never establish authority."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -13,7 +14,12 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from freehand.runtime.providers import image_mime
+
 MAX_BYTES = 16 * 1024 + 256
+MAX_IMAGE_BYTES = 1_200_000
+# Base64 expansion plus up to four separately padded data URLs and the ordinary chat envelope.
+MAX_IMAGE_FRAME = MAX_BYTES + 4 * (MAX_IMAGE_BYTES // 3) + 256
 _CREDENTIALS = struct.Struct("iII")
 
 
@@ -59,6 +65,31 @@ def _is_hub(peer: tuple[int, int]) -> bool:
         probe.settimeout(0.5)
         probe.connect(str(path))
         return _peer(probe) == peer and os.path.samestat(info, path.lstat())
+
+
+def hub_peer(conn: socket.socket) -> bool:
+    peer = _peer(conn)
+    return peer[0] > 0 and peer[1] == os.getuid() and _is_hub(peer)
+
+
+def _images(urls: object) -> list[tuple[str, bytes]]:
+    if not isinstance(urls, list) or not 1 <= len(urls) <= 4:
+        raise ValueError
+    result = []
+    remaining = MAX_IMAGE_BYTES
+    for url in urls:
+        if not isinstance(url, str):
+            raise ValueError
+        prefix, _, payload = url.partition(',')
+        if prefix not in ('data:image/png;base64', 'data:image/jpeg;base64'):
+            raise ValueError
+        data = base64.b64decode(payload, validate=True)
+        remaining -= len(data)
+        if (remaining < 0 or prefix != f'data:{image_mime(data)};base64'
+                or base64.b64encode(data).decode('ascii') != payload):
+            raise ValueError
+        result.append((f'Phone image {len(result) + 1}', data))
+    return result
 
 
 class Reply:
@@ -128,32 +159,33 @@ class PhoneText(str):
     """Unchanged inbox text. The preview is terminal metadata, never part of the prompt."""
 
     reply: Reply
+    images: list[tuple[str, bytes]]
+    request_id: str
 
 
 class OwnerChat:
     """The wake server serialises requests; only a verified local hub may use this operation."""
 
-    def __init__(self, sid: str, on_chat: Callable[[str], str]) -> None:
+    def __init__(self, sid: str, on_chat: Callable[[PhoneText], str]) -> None:
         self.sid = sid
         self.on_chat = on_chat
         self.seen: set[str] = set()
         self.latest: tuple[str, Reply] | None = None
 
     def receive(self, conn: socket.socket, raw: bytes) -> dict | None:
-        if len(raw) > MAX_BYTES:
+        if len(raw) > MAX_IMAGE_FRAME:
             raise ValueError
         req = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
-        peer = _peer(conn)
-        if peer[0] <= 0 or peer[1] != os.getuid():
+        if not isinstance(req, dict) or (len(raw) > MAX_BYTES and "images" not in req):
             raise ValueError
         if req.get("op") == "reply":
             if (not self.latest or req != {"op": "reply", "session_id": self.sid, "requestId": self.latest[0]}
-                    or not _is_hub(peer)):
+                    or not hub_peer(conn)):
                 raise ValueError
             self.latest[1].attach(conn, req)
             return None
         # No 'text' field: old receivers must reject a direct turn, not dispatch it as a generic wake.
-        if (set(req) != {"op", "session_id", "requestId", "message"} or req["op"] != "chat"
+        if (req.keys() - {"images"} != {"op", "session_id", "requestId", "message"} or req["op"] != "chat"
                 or req["session_id"] != self.sid):
             raise ValueError
         key, text = req["requestId"], req["message"]
@@ -162,10 +194,12 @@ class OwnerChat:
         if (not isinstance(text, str) or not text.strip() or len(text.encode()) > 8192
                 or text.lstrip().startswith(("/", "!")) or re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", text)):
             raise ValueError
-        if not _is_hub(peer):
+        if not hub_peer(conn):
             raise ValueError
-        self.seen.add(key)
         message = PhoneText(text)
+        message.images = _images(req["images"]) if "images" in req else []
+        message.request_id = key
+        self.seen.add(key)
         message.reply = Reply()
         status = self.on_chat(message)
         if self.latest:

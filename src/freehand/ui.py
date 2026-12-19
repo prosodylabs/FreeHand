@@ -1706,7 +1706,7 @@ class Interactive:
         self._wake_pending: deque[wake.Notice] = deque()
         self._wake_paused = False
         self._wake_server: wake.WakeServer | None = None
-        self._chat_pending: deque[str] = deque()
+        self._chat_pending: deque[_PhoneText] = deque()
         self._phone_reply: Reply | None = None
         self._perm_lock = threading.RLock()
         self._pending_permission: dict[str, Any] | None = None
@@ -2202,8 +2202,8 @@ class Interactive:
                     pending_wake = self._wake_pending.popleft() if not chat and self._wake_ready() else None
                 if chat is not None:
                     self.prefill = prefill
-                    self.renderer.user(chat, [])
-                    self.start_turn(chat, [])
+                    self.renderer.user(chat, [label for label, _ in chat.images])
+                    self.start_turn(chat, chat.images)
                     continue
                 if pending_wake is not None:
                     self.prefill = prefill
@@ -2357,7 +2357,7 @@ class Interactive:
                 return
         self._check_interrupts()
 
-    def _on_chat(self, owner: wake.WakeServer, text: str) -> str:
+    def _on_chat(self, owner: wake.WakeServer, text: _PhoneText) -> str:
         with self.queue_lock:
             if self.wren:
                 raise RuntimeError("Jetson text completion is active; switch back to an agent first")
@@ -2369,7 +2369,8 @@ class Interactive:
                     raise RuntimeError("Permission pending")
             if len(self._chat_pending) + len(self.queued) >= 32:
                 raise RuntimeError("Queue full")
-            if self.busy and not self.queues_after_turn and not self._chat_pending:
+            # Steering may only consume text. Keep every attachment with its caption for a full native turn.
+            if self.busy and not text.images and not self.queues_after_turn and not self._chat_pending:
                 message = text
                 self.queued.append(message)
                 self.agent.queue_message(message)
@@ -2703,6 +2704,8 @@ class Interactive:
             return self.send_wren(text)
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
         before = self.agent.meta.get("output_tokens", 0), self.agent.meta.get("model_latency_s", 0)
+        request_id = text.request_id if isinstance(text, _PhoneText) and images else None
+        text = str(text)  # Keep terminal-only metadata and raw bytes out of stored input text.
         asked, at, sent = text, len(self.agent.items), time.time()
 
         def record(commit: str | None) -> None:
@@ -2740,7 +2743,8 @@ class Interactive:
                 self.agent.save_meta()
 
         try:
-            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
+            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped,
+                                                **({"request_id": request_id} if request_id else {}))
         except (Cancelled, KeyboardInterrupt):
             self.agent.tools_gate = None
             self._said = ""
