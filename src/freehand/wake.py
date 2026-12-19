@@ -26,6 +26,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from freehand import phonechat
+
 WAKE_SOCK_NAME = "wake.sock"
 RECOVERY_SECONDS = 5.0
 MAX_PAYLOAD_BYTES = 256 * 1024
@@ -225,11 +227,12 @@ class WakeServer:
     """Background Unix-socket listener bound to ``<session_dir>/wake.sock``."""
 
     def __init__(self, session_dir: Path, on_wake: Callable[[dict[str, Any]], str],
-                 recover: Callable[[], None] | None = None) -> None:
+                 recover: Callable[[], None] | None = None, *, on_chat: Callable[[str], str] | None = None) -> None:
         self.session_dir = Path(session_dir)
         self.path = socket_path(self.session_dir)
         self._on_wake = on_wake
         self._recover = recover
+        self.chat = phonechat.OwnerChat(self.session_dir.name, on_chat) if on_chat and phonechat.enabled() else None
         self._stop = threading.Event()
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
@@ -301,7 +304,8 @@ class WakeServer:
             total += len(data)
             if b"\n" in data:
                 break
-        raw = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+        line = b"".join(chunks).split(b"\n", 1)[0]
+        raw = line.decode("utf-8", errors="replace").strip()
         if not raw:
             self._reply(conn, {"ok": False, "error": "empty payload"})
             return
@@ -313,8 +317,18 @@ class WakeServer:
         if not isinstance(req, dict):
             self._reply(conn, {"ok": False, "error": "payload must be an object"})
             return
+        if "op" in req:
+            try:
+                if self.chat is None:
+                    raise ValueError
+                result = self.chat.receive(conn, line)
+            except (OSError, RuntimeError, ValueError, RecursionError):
+                result = {"ok": False, "error": "chat refused"}
+            self._reply(conn, result)
+            return
         if req.get("ping"):
-            self._reply(conn, {"ok": True, "alive": True, "receipts": 1, "session_id": self.session_dir.name})
+            self._reply(conn, {"ok": True, "alive": True, "receipts": 1, "session_id": self.session_dir.name,
+                               **({"operator_chat": True} if self.chat is not None else {})})
             return
         text = str(req.get("text") or "").strip()
         if not text:

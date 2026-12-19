@@ -42,8 +42,8 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
-from freehand import (wake, __version__, brand, cli, connections, export, hooks, inputs, meter, session, style, tui,
-                      usercommands)
+from freehand import (__version__, brand, cli, connections, export, hooks, inputs, meter, session, style, tui,
+                      usercommands, wake)
 from freehand.runtime import auth, neon_acp, providers, subscriptions
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
@@ -1648,6 +1648,10 @@ def said_item(provider: str, text: str) -> dict[str, Any] | None:
     return None
 
 
+class _PhoneText(str):
+    """Unchanged inbox text, but never a candidate for restoration into the editable terminal draft."""
+
+
 class Interactive:
     """The input stays at the bottom while the model works in a background thread. Enter while it works sends a
     message for its next step; Esc or Ctrl-C stops the turn; Ctrl-D quits when idle."""
@@ -1695,6 +1699,7 @@ class Interactive:
         self._wake_pending: deque[wake.Notice] = deque()
         self._wake_paused = False
         self._wake_server: wake.WakeServer | None = None
+        self._chat_pending: deque[str] = deque()
         self._perm_lock = threading.RLock()
         self._pending_permission: dict[str, Any] | None = None
         self.sent_as: dict[str, str] = {}       # a queued message as typed -> as the model gets it (@ expanded)
@@ -1721,13 +1726,7 @@ class Interactive:
     def open(self, session_dir: Path) -> None:
         switching = self._wake_server is not None
         if switching:
-            with self.queue_lock:
-                if self._wake_pending and not self._wake_paused:
-                    raise OSError("Wake pending in this session; try switching again after delivery.")
-                self._wake_pending.clear()  # paused receipts stay with the old session
-                self._wake_paused = False
-                previous, self._wake_server = self._wake_server, None
-            previous.close()
+            self._close_listeners(switching=True)
         if hasattr(self, "agent"):
             self.agent.close_neon()
         self.dir = session_dir
@@ -1885,7 +1884,8 @@ class Interactive:
         for n, text in enumerate(self.queued):
             first = text.splitlines()[0] if text else ""
             note = " · after this turn" if queues_after else " · at the next step"
-            if n == len(self.queued) - 1 and tui.get_cwidth(first) + len(note) + 26 <= width:   # only where it fits
+            if (not isinstance(text, _PhoneText) and n == len(self.queued) - 1
+                    and tui.get_cwidth(first) + len(note) + 26 <= width):
                 note += " · ↑ takes it back"
             out += [("class:rule", "\n" + PIPE + "  "), ("class:accent", "↳ "),
                     ("class:dim", tui.fit(first, max(width - 8 - len(note), 12)) + note)]
@@ -2104,8 +2104,8 @@ class Interactive:
         self.pt_input, self.pt_output = self.prompt.app.input, self.prompt.app.output
         self.terminal_theme = TerminalTheme(self.pt_input, self.pt_output, self.terminal_appearance)
         threading.Thread(target=self.follow_output, name="freehand-follow", daemon=True).start()
-        self._listen_for_wakes()
         try:
+            self._listen_for_wakes()
             # Replies can arrive between prompts too; cooked mode would echo them into the conversation.
             with self.pt_input.raw_mode():
                 try:
@@ -2114,9 +2114,8 @@ class Interactive:
                 finally:
                     self.agent.close_neon()
                     self.terminal_theme.close()
-                    if self._wake_server is not None:
-                        self._wake_server.close()
         finally:
+            self._close_listeners()
             if self.log is not None:
                 # prompt_toolkit turns line wrapping off while it draws and back on only in a "done" frame, which
                 # hold_screen skips; left off, every long line in the shell afterwards is cut at the edge.
@@ -2167,7 +2166,13 @@ class Interactive:
                     self._resolve_permission()
                     continue
                 with self.queue_lock:
-                    pending_wake = self._wake_pending.popleft() if self._wake_ready() else None
+                    chat = self._chat_pending.popleft() if self._chat_ready() else None
+                    pending_wake = self._wake_pending.popleft() if not chat and self._wake_ready() else None
+                if chat is not None:
+                    self.prefill = prefill
+                    self.renderer.user(chat, [])
+                    self.start_turn(chat, [])
+                    continue
                 if pending_wake is not None:
                     self.prefill = prefill
                     self._dispatch_wake(pending_wake)
@@ -2204,6 +2209,7 @@ class Interactive:
                         break
                 except KeyboardInterrupt:
                     continue
+            self.quit_requested = True
             if self.busy:
                 self.interrupt()
                 if self.worker:
@@ -2276,6 +2282,19 @@ class Interactive:
             slot["result"] = {"cancelled": True}
         slot["event"].set()
 
+    def _close_listeners(self, *, switching: bool = False) -> None:
+        with self.queue_lock:
+            if switching and self._wake_pending and not self._wake_paused:
+                raise OSError("Wake pending in this session; try switching again after delivery.")
+            if switching and (self._chat_pending or self.busy):
+                raise OSError("Chat pending in this session; try switching again after delivery.")
+            self._wake_pending.clear()  # paused receipts stay with the old session
+            self._wake_paused = False
+            self._chat_pending.clear()
+            previous, self._wake_server = self._wake_server, None
+        if previous is not None:
+            previous.close()
+
     def _listen_for_wakes(self) -> None:
         os.environ["FREEHAND_SESSION_ID"] = self.dir.name
 
@@ -2286,7 +2305,8 @@ class Interactive:
                 return self._on_wake(payload)
 
         with self.queue_lock:
-            server = self._wake_server = wake.WakeServer(self.dir, receive, self._recover_wakes)
+            server = self._wake_server = wake.WakeServer(
+                self.dir, receive, self._recover_wakes, on_chat=lambda text: self._on_chat(server, text))
             if not server.start():
                 return  # Only the socket owner may recover pending receipts.
             directory = self.dir / ".state" / "wakes"
@@ -2301,9 +2321,34 @@ class Interactive:
     def _recover_wakes(self) -> None:
         # Repeat only the UI interrupt, never the message. The prompt loop remains the sole dispatcher.
         with self.queue_lock:
-            if not self._wake_ready() or self.prompt is None:
+            if not (self._wake_ready() or self._chat_ready()) or self.prompt is None:
                 return
         self._check_interrupts()
+
+    def _on_chat(self, owner: wake.WakeServer, text: str) -> str:
+        with self.queue_lock:
+            if (self._wake_server is not owner or owner.chat is None or self.stopping or self.quit_requested
+                    or self.setup_due or self.asking or self.first or self.prompt is None):
+                raise RuntimeError("Terminal unavailable")
+            with self._perm_lock:
+                if self._pending_permission is not None:
+                    raise RuntimeError("Permission pending")
+            if len(self._chat_pending) + len(self.queued) >= 32:
+                raise RuntimeError("Queue full")
+            if self.busy and not self.queues_after_turn and not self._chat_pending:
+                message = _PhoneText(text)
+                self.queued.append(message)
+                self.agent.queue_message(message)
+                return "queued"
+            # ACP's live wake transport accepts notices, never user messages. Wait for a native turn instead.
+            self._chat_pending.append(text)
+            if self.busy or len(self._chat_pending) > 1:
+                return "queued"
+            self.prompt.interrupt_for_wake()  # end read() with the draft intact, without injecting input
+            return "started"
+
+    def _chat_ready(self) -> bool:
+        return bool(self._chat_pending) and not self.busy
 
     def _wake_ready(self) -> bool:
         return bool(self._wake_pending) and not self.busy and not self._wake_paused
@@ -2315,7 +2360,7 @@ class Interactive:
                 self.prompt.interrupt_for_permission()
                 return
         with self.queue_lock:
-            if self._wake_ready():
+            if self._wake_ready() or self._chat_ready():
                 self.prompt.interrupt_for_wake()
 
     def _on_wake(self, payload: dict[str, Any]) -> str:
@@ -2482,6 +2527,7 @@ class Interactive:
 
         def work() -> None:
             unconfirmed = receipt
+            finished = False
             try:
                 message: str | None = text
                 attached = images or []
@@ -2502,6 +2548,8 @@ class Interactive:
                     message = "\n\n".join(leftovers) if leftovers else None
                     if message:
                         self.renderer.user(message)
+                else:
+                    finished = True
             finally:
                 with self.queue_lock:
                     self.return_pending()
@@ -2510,10 +2558,13 @@ class Interactive:
                     if self.stopping and self._wake_pending:
                         self._wake_paused = True
                         self.renderer.notice("Pending wakes saved until your next turn or session resume.", "warn")
+                    if (self.stopping or not finished) and self._chat_pending:
+                        self._chat_pending.clear()
+                        self.renderer.notice("Pending phone chat not sent; review before retrying.", "warn")
                     self.stopping = False
                     self.renderer.close_line()
                     self.busy = False
-                    if self._wake_ready() and self.prompt is not None:
+                    if (self._wake_ready() or self._chat_ready()) and self.prompt is not None:
                         # The next read will redraw. Invalidating the closing prompt races its event loop.
                         self.prompt.interrupt_for_wake()
                     else:
@@ -2526,10 +2577,13 @@ class Interactive:
         """A failed or stopped turn must leave no invisible messages for the next request."""
         with self.queue_lock:
             pending = self.agent.take_inbox()
-            queued = list(self.queued)
+            queued = [text for text in self.queued if not isinstance(text, _PhoneText)]
             self.queued.clear()
             restored = []
             for message in pending:
+                if isinstance(message, _PhoneText):
+                    self.renderer.notice("Phone chat not sent; review before retrying.", "warn")
+                    continue
                 index = next((i for i, text in enumerate(queued) if self.sent_as.get(text, text) == message), None)
                 restored.append(queued.pop(index) if index is not None else message)
             self.sent_as.clear()
@@ -2560,7 +2614,9 @@ class Interactive:
     def take_back(self) -> str | None:
         """↑ while the model works: the last queued message back into the input, if the model has not read it."""
         with self.queue_lock:
-            if not self.queued or not self.agent.unqueue(self.sent_as.get(self.queued[-1], self.queued[-1])):
+            if not self.queued or isinstance(self.queued[-1], _PhoneText):
+                return None
+            if not self.agent.unqueue(self.sent_as.get(self.queued[-1], self.queued[-1])):
                 return None
             self.refresh()
             return self.queued.pop()
