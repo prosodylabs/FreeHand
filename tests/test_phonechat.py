@@ -333,3 +333,47 @@ def test_terminal_to_authenticated_wake_and_back(tmp_path, monkeypatch):
                 driver.quit()
         finally:
             fake.close()
+
+
+def test_live_reply_is_for_one_owner_turn_only(terminal, hub):
+    app = terminal
+    app._listen_for_wakes()
+    path = app.dir / 'wake.sock'
+    request = {k: v for k, v in MESSAGE.items() if k != 'message'} | {'op': 'reply'}
+    assert not rpc(path, request)['ok']
+    assert rpc(path, MESSAGE)['status'] == 'started'
+    assert not rpc(path, dict(request, requestId='aa' * 16))['ok']
+    assert not rpc(path, dict(request, session_id='other'))['ok']
+    assert not rpc(path, dict(request, text='wrong'))['ok']
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(2)
+        conn.connect(str(path))
+        conn.sendall(json.dumps(request).encode() + b'\n')
+        with conn.makefile('rb') as stream:
+            assert json.loads(stream.readline()) == {**request, 'ok': True}
+            assert rpc(path, PING)['alive']  # A subscriber never occupies the wake listener.
+            assert not rpc(path, request)['ok']
+            app._phone_reply = app._chat_pending[0].reply
+            app.observe('stream', {'event': 'response.reasoning_summary_text.delta', 'data': {'delta': 'hidden'}})
+            app.observe('stream', {'event': 'response.output_text.delta', 'data': {'delta': 'Hello'}})
+            assert json.loads(stream.readline()) == {'delta': 'Hello'}
+            app.observe('retry', {})
+            assert json.loads(stream.readline()) == {'reset': True}
+            app.observe('stream', {'event': 'response.output_text.delta', 'data': {'delta': 'Revised'}})
+            assert json.loads(stream.readline()) == {'delta': 'Revised'}
+            app.observe('delivered', {'text': 'another user turn'})
+            app.observe('stream', {'event': 'response.output_text.delta', 'data': {'delta': 'not yours'}})
+            assert not stream.readline()
+    assert not rpc(path, request)['ok']
+    assert len(app._chat_pending) == 1
+
+
+def test_reply_subscription_verifies_hub(terminal, hub, monkeypatch):
+    app = terminal
+    app._listen_for_wakes()
+    path = app.dir / 'wake.sock'
+    assert rpc(path, MESSAGE)['status'] == 'started'
+    monkeypatch.setattr(wake.phonechat, '_is_hub', lambda peer: False)
+    request = {'op': 'reply', 'session_id': 'one', 'requestId': MESSAGE['requestId']}
+    assert not rpc(path, request)['ok']
+    assert len(app._chat_pending) == 1

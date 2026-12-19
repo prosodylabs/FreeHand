@@ -324,7 +324,8 @@ class WakeServer:
                 result = self.chat.receive(conn, line)
             except (OSError, RuntimeError, ValueError, RecursionError):
                 result = {"ok": False, "error": "chat refused"}
-            self._reply(conn, result)
+            if result is not None:  # An accepted preview owns the connection until EOF.
+                self._reply(conn, result)
             return
         if req.get("ping"):
             self._reply(conn, {"ok": True, "alive": True, "receipts": 1, "session_id": self.session_dir.name,
@@ -378,6 +379,8 @@ class WakeServer:
             self._thread.join(timeout=1.5)
             self._thread = None
         self._sock = None
+        if self.chat and self.chat.latest:
+            self.chat.latest[1].close()
         try:
             self.path.unlink(missing_ok=True)
         except OSError:

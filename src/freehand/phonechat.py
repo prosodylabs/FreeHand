@@ -8,6 +8,8 @@ import socket
 import stat
 import struct
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -59,6 +61,75 @@ def _is_hub(peer: tuple[int, int]) -> bool:
         return _peer(probe) == peer and os.path.samestat(info, path.lstat())
 
 
+class Reply:
+    """One short-lived, read-only preview. A slow phone cannot block the terminal or its wake listener."""
+
+    def __init__(self) -> None:
+        self.changed = threading.Condition()
+        self.text = ""
+        self.closed = self.attached = False
+
+    def update(self, text: str) -> None:
+        with self.changed:
+            if not self.closed:
+                self.text = text[:12000]
+                self.changed.notify()
+
+    def close(self) -> None:
+        with self.changed:
+            self.closed = True
+            self.changed.notify()
+
+    def attach(self, conn: socket.socket, header: dict) -> None:
+        with self.changed:
+            if self.closed or self.attached:
+                raise ValueError
+            self.attached = True
+        client = conn.dup()
+        try:
+            threading.Thread(target=self._write, args=(client, header), daemon=True).start()
+        except RuntimeError:
+            client.close()
+            raise
+
+    def _write(self, client: socket.socket, header: dict) -> None:
+        def send(frame: dict) -> None:
+            client.sendall((json.dumps(frame, ensure_ascii=False) + "\n").encode())
+
+        previous = ""
+        deadline = time.monotonic() + 120
+        try:
+            with client:
+                client.settimeout(2)
+                send(dict(header, ok=True))
+                while time.monotonic() < deadline:
+                    with self.changed:
+                        self.changed.wait_for(lambda: self.closed or self.text != previous, 4)
+                        if self.closed:
+                            return
+                        current = self.text
+                    # A retry or a tool boundary replaces the provisional text, never the saved journal.
+                    if current == previous:
+                        send({})  # Heartbeat for the hub during a long model call.
+                        continue
+                    if not current.startswith(previous):
+                        send({"reset": True})
+                        previous = ""
+                    for i in range(len(previous), len(current), 4096):
+                        send({"delta": current[i:i + 4096]})
+                    previous = current
+        except (OSError, UnicodeError):
+            pass  # The journal is the only recovery path; never restart the turn.
+        finally:
+            self.close()
+
+
+class PhoneText(str):
+    """Unchanged inbox text. The preview is terminal metadata, never part of the prompt."""
+
+    reply: Reply
+
+
 class OwnerChat:
     """The wake server serialises requests; only a verified local hub may use this operation."""
 
@@ -66,14 +137,21 @@ class OwnerChat:
         self.sid = sid
         self.on_chat = on_chat
         self.seen: set[str] = set()
+        self.latest: tuple[str, Reply] | None = None
 
-    def receive(self, conn: socket.socket, raw: bytes) -> dict:
+    def receive(self, conn: socket.socket, raw: bytes) -> dict | None:
         if len(raw) > MAX_BYTES:
             raise ValueError
         req = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
         peer = _peer(conn)
         if peer[0] <= 0 or peer[1] != os.getuid():
             raise ValueError
+        if req.get("op") == "reply":
+            if (not self.latest or req != {"op": "reply", "session_id": self.sid, "requestId": self.latest[0]}
+                    or not _is_hub(peer)):
+                raise ValueError
+            self.latest[1].attach(conn, req)
+            return None
         # No 'text' field: old receivers must reject a direct turn, not dispatch it as a generic wake.
         if (set(req) != {"op", "session_id", "requestId", "message"} or req["op"] != "chat"
                 or req["session_id"] != self.sid):
@@ -87,5 +165,10 @@ class OwnerChat:
         if not _is_hub(peer):
             raise ValueError
         self.seen.add(key)
-        status = self.on_chat(text)
+        message = PhoneText(text)
+        message.reply = Reply()
+        status = self.on_chat(message)
+        if self.latest:
+            self.latest[1].close()
+        self.latest = key, message.reply
         return {"ok": True, "session_id": self.sid, "requestId": key, "status": status}
