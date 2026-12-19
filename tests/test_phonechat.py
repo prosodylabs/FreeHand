@@ -279,7 +279,7 @@ def test_source_cannot_claim_authority_and_lost_interrupt_can_recover(terminal, 
     app._listen_for_wakes()
     source = "agents:operator:" + MESSAGE["requestId"]
     assert wake.send_wake(app.dir, "automated notification", source=source)["ok"]
-    assert "not new user authorization" in app._wake_pending[0].message
+    assert app._wake_pending[0].message == f"[wake · {source}]\nautomated notification"
     assert not app._chat_pending
     app._wake_pending.clear()
     assert rpc(wake.socket_path(app.dir), MESSAGE)["ok"]

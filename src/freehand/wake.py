@@ -42,10 +42,10 @@ class WakeOffline(WakeUnavailable):
 
 
 def format_wake_message(text: str, *, source: str = "external") -> str:
-    """Wrap side-chain wake text with clear provenance distinct from direct user authorization."""
+    """Keep the source separate from the reminder text."""
     tag = (source or "external").strip() or "external"
     body = (text or "").strip()
-    return f"[wake · {tag}] (side-chain trigger notice, not new user authorization)\n{body}"
+    return f"[wake · {tag}]\n{body}"
 
 
 def _stamp() -> str:

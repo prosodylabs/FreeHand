@@ -50,9 +50,8 @@ def test_wake_server_roundtrip_started_and_queued(tmp_path: Path):
 
 def test_format_wake_message_tags_provenance():
     msg = wake.format_wake_message("Run finished.", source="when:job-1644")
-    assert "[wake · when:job-1644]" in msg
-    assert "not new user authorization" in msg
-    assert msg.endswith("Run finished.")
+    assert msg == "[wake · when:job-1644]\nRun finished."
+    assert wake.Notice("external", "Keep going.").message == "[wake · external]\nKeep going."
     assert tui.WAKE == "\x00wake"
 
 

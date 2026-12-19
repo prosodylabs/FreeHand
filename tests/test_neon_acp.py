@@ -125,7 +125,7 @@ for line in sys.stdin:
             continue
         if held:
             assert len(blocks) == 1 and prompt.startswith("[wake · ")
-            assert req["id"] not in held and "not new user authorization" in prompt
+            assert req["id"] not in held and prompt.splitlines()[0].endswith("]")
             held.append(req["id"])
             if prompt.endswith("reverse-first"):
                 continue
