@@ -44,6 +44,7 @@ from rich.text import Text
 
 from freehand import (__version__, brand, cli, connections, export, hooks, inputs, meter, session, style, tui,
                       usercommands, wake)
+from freehand.integrations import wren
 from freehand.runtime import auth, neon_acp, providers, subscriptions
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
@@ -1725,6 +1726,7 @@ class Interactive:
         self.snap_lock = threading.Lock()                 # one git at a time in the snapshot repository
         self._last_snap: threading.Event | None = None    # latest background snapshot, awaited by undo/rewind/diff
         self.asking: str | None = None                    # the question on screen in place of the input, by its title
+        self.wren: wren.Decoder | None = None
         self.open(session_dir)
         self.setup_due = session.credentials_problem(self.agent.cfg) is not None   # the sign-in is offered once
         # `freehand "task"`: sent at once, or waiting in the input while the person signs in first
@@ -1733,6 +1735,7 @@ class Interactive:
             self.prefill = first
 
     def open(self, session_dir: Path) -> None:
+        self.close_wren()
         switching = self._wake_server is not None
         if switching:
             self._close_listeners(switching=True)
@@ -1852,12 +1855,14 @@ class Interactive:
         pulse = 0.5 + 0.5 * math.sin(now * 2 * math.pi / meter.BREATH)
         out: tui.Fragments = [(f"fg:{meter.tint(p['dim'], p['accent'], 0.35 + 0.65 * pulse)}", " " + DOT + " ")]
         parts = [tui.duration(now - self.turn_t0)]
-        tokens = round(r.stream_chars / 4)
+        tokens = r.stream_chars if self.wren else round(r.stream_chars / 4)
         if tokens:
             parts.append(f"↓ {kfmt(tokens).lower()} tokens")
         if not self.stopping:
             parts.append("esc to interrupt")
         doing = "Stopping" if self.stopping else r.doing()
+        if self.wren and not self.stopping:
+            doing = "Generating on Jetson" if self.wren.ready else "Loading on Jetson"
         while len(parts) > 1 and tui.get_cwidth(doing) + len("  " + " · ".join(parts)) + 5 > width:
             parts.pop()                                   # what is being done comes before the key and the count
         tail = "  " + " · ".join(parts)
@@ -1907,7 +1912,8 @@ class Interactive:
 
     @property
     def queues_after_turn(self) -> bool:
-        return subscriptions.route(self.agent.cfg) == "neon" and not getattr(self.agent, "_openrouter", False)
+        return self.wren is not None or (subscriptions.route(self.agent.cfg) == "neon"
+                                         and not getattr(self.agent, "_openrouter", False))
 
     @property
     def palette(self) -> dict[str, str]:
@@ -1919,6 +1925,9 @@ class Interactive:
         return context_share(self.agent)
 
     def footer_parts(self) -> tuple[str, float | None, str]:
+        if self.wren:
+            state = "text completion · 128 bytes" if self.wren.staged else "weights not staged"
+            return f"{self.wren.title} · {state}", None, ""
         head, tail = footer_parts(self.agent, self.model_menu)
         return head, self.context_level(), tail
 
@@ -1931,7 +1940,10 @@ class Interactive:
         if self.busy:
             self.stopping = True
             self.refresh()
-            self.agent.cancel()
+            if self.wren:
+                self.wren.interrupt()
+            else:
+                self.agent.cancel()
 
     def _wait_snapshot(self) -> None:
         snap = self._last_snap
@@ -2125,6 +2137,7 @@ class Interactive:
                     self.terminal_theme.close()
         finally:
             self._close_listeners()
+            self.close_wren()
             if self.log is not None:
                 # prompt_toolkit turns line wrapping off while it draws and back on only in a "done" frame, which
                 # hold_screen skips; left off, every long line in the shell afterwards is cut at the edge.
@@ -2336,6 +2349,8 @@ class Interactive:
 
     def _on_chat(self, owner: wake.WakeServer, text: str) -> str:
         with self.queue_lock:
+            if self.wren:
+                raise RuntimeError("Jetson text completion is active; switch back to an agent first")
             if (self._wake_server is not owner or owner.chat is None or self.stopping or self.quit_requested
                     or self.setup_due or self.asking or self.first or self.prompt is None):
                 raise RuntimeError("Terminal unavailable")
@@ -2357,10 +2372,10 @@ class Interactive:
             return "started"
 
     def _chat_ready(self) -> bool:
-        return bool(self._chat_pending) and not self.busy
+        return bool(self._chat_pending) and not self.busy and not self.wren
 
     def _wake_ready(self) -> bool:
-        return bool(self._wake_pending) and not self.busy and not self._wake_paused
+        return bool(self._wake_pending) and not self.busy and not self._wake_paused and not self.wren
 
     def _check_interrupts(self) -> None:
         # A wake or approval may arrive between the idle checks and Application.run() starting.
@@ -2435,6 +2450,25 @@ class Interactive:
                 where = f": {exc.filename}" if exc.filename else ""
                 self.say(f"{cmd} failed, {exc.strerror or exc}{where}", "err")
                 return None
+        if self.wren:
+            # No project instructions, @file expansion, attachments, skills or implicit agent turns.
+            if self.busy:
+                self.prefill = text
+                self.say("Wait for the Jetson or press Esc. Your prefix is back in the input.", "dim")
+                return None
+            if not self.wren.staged:
+                self.say(f"{self.wren.title} weights are not staged. No prompt sent. Switch with /model.", "warn")
+                return None
+            prefix = self.expand_pastes(text)
+            try:
+                wren.check_prompt(prefix)
+            except ValueError as exc:
+                self.say(str(exc), "err")
+                self.prefill = text
+                return None
+            self.renderer.user(prefix)
+            self.start_turn(prefix)
+            return None
         model_text: str | None = None
         if re.fullmatch(r"/[a-z0-9][a-z0-9_-]*", cmd):
             # a command of your own, a skill by name, /init or /review: its text is the message
@@ -2651,6 +2685,8 @@ class Interactive:
 
     def send(self, text: str, images: list[tuple[str, bytes]] | None = None) -> bool:
         """Run one turn (in the working thread). Returns False when the turn was interrupted or failed."""
+        if self.wren:
+            return self.send_wren(text)
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
         before = self.agent.meta.get("output_tokens", 0), self.agent.meta.get("model_latency_s", 0)
         asked, at, sent = text, len(self.agent.items), time.time()
@@ -3046,6 +3082,9 @@ class Interactive:
         return found
 
     def status(self) -> None:
+        if self.wren:
+            self.say(self.footer_parts()[0] + " · session only · no tools or history")
+            return
         from freehand import mcp
         m, cfg = self.agent.meta, self.agent.cfg
         grid = Table.grid(padding=(0, 3))
@@ -3099,6 +3138,14 @@ class Interactive:
             self.say(plan_text(self.agent))
         elif cmd == "/model":
             self.model_menu = connections.model_menu()
+            local = wren.choices(session.load_settings())
+            if self.wren and arg.casefold() == "back":
+                self.close_wren()
+                self.say(f"Model: {menu_label(self.agent.cfg, self.model_menu)}")
+                return None
+            if local and (model := wren.match(arg)):
+                self.pick_wren(model, local[model])
+                return None
             argon = subscriptions.argon_model(arg)
             if argon:
                 if self.model_menu and argon not in self.model_menu:
@@ -3106,19 +3153,24 @@ class Interactive:
                     return None
                 arg = argon
             if self.model_menu:
-                self.pick_saved_model(arg)
+                self.pick_saved_model(arg, local)
                 return None
             if not arg:
                 models = self.models()
                 current = str(self.agent.cfg["model"])
-                if models:
-                    rows = [(m, "current" if m == current else "") for m in models]
-                    pick = self.select("Model", rows, initial=models.index(current) if current in models else 0,
+                if models or local:
+                    names = list(dict.fromkeys([*models, *([current] if local else []), *local]))
+                    current = self.wren.model if self.wren else current
+                    rows = self.model_rows(names, {}, current, local)
+                    pick = self.select("Model", rows, initial=names.index(current) if current in names else 0,
                                        subtitle="Used for this session and new ones · type a name the list "
                                                 "does not have to use it",
                                        typed=("Use “{}”", "a name the service did not list"))
                     # a typed name was asked for as it is: not asked about again
-                    arg = pick if isinstance(pick, str) else models[pick] if pick is not None else ""
+                    arg = pick if isinstance(pick, str) else names[pick] if pick is not None else ""
+                    if local and (model := wren.match(arg)):
+                        self.pick_wren(model, local[model])
+                        return None
                     if isinstance(pick, str):
                         self.model_cache.setdefault(
                             (self.agent.cfg.get("provider"), self.agent.cfg.get("api_base")), []).append(pick)
@@ -3156,6 +3208,7 @@ class Interactive:
             if arg:
                 effort = self.agent.cfg.get("reasoning_effort")
                 self.set_config("model", arg)
+                self.close_wren()
                 for key, value in session.model_changes(self.agent.cfg, arg).items():
                     self.set_session_config(key, value)
                 self.renderer.server = server_name(self.agent.cfg)
@@ -3741,29 +3794,79 @@ class Interactive:
                          "dim")
             return
 
-    def pick_saved_model(self, arg: str) -> None:
+    def close_wren(self) -> None:
+        if self.wren:
+            self.wren.close()
+            self.wren = None
+
+    def pick_wren(self, model: str, staged: bool) -> None:
+        if not self.wren or (self.wren.model, self.wren.staged) != (model, staged):
+            self.close_wren()
+            self.wren = wren.Decoder(model, staged)
+        if staged:
+            self.say(f"{self.wren.title} · enter a text prefix · no tools or history · /model back to return")
+        else:
+            self.say(f"{self.wren.title} weights are not staged. No fallback. Switch with /model.", "warn")
+
+    def send_wren(self, text: str) -> bool:
+        assert self.wren is not None
+        r = self.renderer
+
+        def emit(delta: str) -> None:
+            r.stream_chars += 1  # The worker emits one event per byte, including incomplete UTF-8 sequences.
+            if delta:
+                r.write(delta, "text")
+
+        try:
+            result = self.wren.complete(text, emit, r.notice, lambda: self.stopping)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            self.wren.close()
+            message = "Jetson generation interrupted" if self.stopping else f"Jetson: {exc}"
+            r.close_turn(Text(clean(message), style="warn"))
+            return False
+        r.close_turn(Text(wren.receipt(result), style="dim"))
+        return True
+
+    def model_rows(self, names: list[str], menu: dict, current: str, local: dict) -> list[tuple[str, str]]:
+        rows = []
+        for name in names:
+            label = wren.label(name) if name in local else menu_label(self.agent.cfg, menu, name)
+            note = "current" if name == current else ""
+            if name in local and not local[name]:
+                note = "weights not staged"
+            rows.append((label, note))
+        return rows
+
+    def pick_saved_model(self, arg: str, local: dict) -> None:
         cfg, menu = self.agent.cfg, self.model_menu
         query = arg.casefold()
-        names = list(menu)
+        names = list(dict.fromkeys([*menu, *local]))
         if query:
-            matches = [m for m in names if query in (m.casefold(), menu[m]["label"].casefold())]
-            names = matches or [m for m in names if query in f"{menu_label(cfg, menu, m)} {m}".casefold()]
+            matches = [m for m in menu if query in (m.casefold(), menu[m]["label"].casefold())]
+            labels = self.model_rows(names, menu, "", local)
+            names = matches or [m for m, (label, _) in zip(names, labels) if query in f"{label} {m}".casefold()]
             if not names:
                 self.say("No matching model. Use /model to see the choices.", "warn")
                 return
-        current = next((i for i, m in enumerate(names) if m == cfg.get("model")
-                        and on_menu_route(cfg, menu[m])), -1)
+        current = self.wren.model if self.wren else next((m for m in menu if m == cfg.get("model")
+                                                          and on_menu_route(cfg, menu[m])), "")
         if query and len(names) == 1:
             pick = 0
         else:
-            rows = [(menu_label(cfg, menu, m), "current" if i == current else "") for i, m in enumerate(names)]
-            pick = self.select("Model", rows, initial=max(current, 0),
-                               subtitle="For this session and new ones · /credits controls paid fallback")
+            rows = self.model_rows(names, menu, current, local)
+            subtitle = ("Jetson: this terminal only · other models: this session and new ones" if local else
+                        "For this session and new ones · /credits controls paid fallback")
+            pick = self.select("Model", rows, initial=names.index(current) if current in names else 0,
+                               subtitle=subtitle)
         if pick is None:
+            return
+        if names[pick] in local:
+            self.pick_wren(names[pick], local[names[pick]])
             return
         before = self.agent.provider.name
         try:
             connections.choose_model(self.agent, names[pick])
+            self.close_wren()
         except (ValueError, SessionBusy) as exc:
             self.say(str(exc), "err")
             return

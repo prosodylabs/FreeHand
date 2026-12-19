@@ -36,6 +36,15 @@ list back at any time.
 
 ## Testing Wren on the Jetson from Athena
 
+In the terminal, open `/model` (Alt-P) and choose **[jetson] Wren 4B** or **[jetson] Wren 10B**.
+You can also type `/model 4b` or `/model 10b`. Enter a prefix to get a 128-byte greedy continuation
+and its measured `tok/s`. The first prefix starts the allocation. Later prefixes share the loaded weights,
+not the previous text. `/model back` returns to your original agent. Switching models or quitting releases
+Jetson. This selection is local to this terminal: it neither changes your default nor forwards chat history,
+files or Wren completions to the agent. An entry marked `weights not staged` refuses prompts without fallback.
+
+For a different length, temperature, seed or JSON output, the standalone command still targets 4B:
+
 ```bash
 freehand wren                           # load once, try independent prefixes at wren>
 freehand wren -n 256 "The river rose"   # one completion, then release the GPU

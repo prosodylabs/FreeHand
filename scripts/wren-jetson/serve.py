@@ -11,7 +11,7 @@ import warnings
 import torch
 import paged
 
-MODEL = Path(__file__).resolve().parent.parent / 'models' / '206'
+MODELS = Path(__file__).resolve().parent.parent / 'models'
 DIGEST = '98ec802f2c1869f4c4f67c697aefe0259de73eee82f56f77253a039418dfda21'
 # This particular CUDA build warns even though Orin BF16 matmul and CED graph
 # replay pass. Report the caveat briefly rather than obscuring the prompt.
@@ -66,18 +66,36 @@ def complete(model, reader, request):
          expert_mib=reader.misses*reader.expert_bytes/2**20, patches=state['patches'])
 
 
+def checkpoint(name):
+    # A new size is a distinct run, not a second alias for the 4B checkpoint.
+    if name == 'wren-206':
+        return MODELS / '206', '20261201-234729-178f', DIGEST, 195504
+    if name != 'wren-220':
+        raise ValueError('Unknown Wren model')
+    root = MODELS / '220'
+    info = json.loads((root/'receipt.json').read_bytes())
+    if (info.get('run') != '20261209-020412-0763' or info.get('numel') != 9916762930
+            or info.get('dtype') != 'bf16' or not isinstance(info.get('step'), int) or info['step'] < 1):
+        raise ValueError('Expected the trained Wren 10B #220 BF16 export')
+    return root, info['run'], info['sha256'], info['step']
+
+
 def main():
     if os.environ.get('SLURM_JOB_PARTITION') != 'jetson' or not os.environ.get('SLURM_JOB_ID'):
         raise RuntimeError('Requires the Jetson Slurm partition')
     if not torch.cuda.is_available():
         raise RuntimeError('No CUDA device; no CPU fallback')
-    config = json.loads((MODEL/'config.json').read_bytes())
-    with (MODEL/'weights.npz').open('rb', buffering=0) as f, torch.inference_mode():
-        model, reader, depth, meta = paged.load(f, DIGEST, config['compiled']['cfg'])
-        if meta['step'] != 195504 or depth != dict(core_passes=5, local_passes=11):
+    name = sys.argv[1] if len(sys.argv) > 1 else 'wren-206'
+    root, run, digest, step = checkpoint(name)
+    config = json.loads((root/'config.json').read_bytes())
+    if config.get('run_id') != run:
+        raise ValueError('Configuration and Wren checkpoint disagree')
+    with (root/'weights.npz').open('rb', buffering=0) as f, torch.inference_mode():
+        model, reader, depth, meta = paged.load(f, digest, config['compiled']['cfg'])
+        if meta['step'] != step or (name == 'wren-206' and depth != dict(core_passes=5, local_passes=11)):
             raise ValueError('Unexpected checkpoint or pass schedule')
         torch.cuda.synchronize()
-        send('ready', version=1, model='wren-206', job=os.environ['SLURM_JOB_ID'], load_s=time.monotonic()-started)
+        send('ready', version=1, model=name, job=os.environ['SLURM_JOB_ID'], load_s=time.monotonic()-started)
         for line in sys.stdin:
             req = json.loads(line)
             if not valid(req):

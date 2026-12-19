@@ -8,10 +8,26 @@ import math
 from pathlib import Path
 import subprocess
 import sys
-from typing import TextIO
+from typing import Callable, TextIO
 
 
 MAX_PROMPT = 4096
+MODELS = {"wren-4b": ("Wren 4B", "wren-206"), "wren-10b": ("Wren 10B", "wren-220")}
+
+
+def choices(settings: dict) -> dict[str, bool]:
+    """Only installations with a Jetson list offer local completions in the terminal."""
+    staged = settings.get("wren_jetson")
+    return {m: m in staged for m in MODELS} if isinstance(staged, list) else {}
+
+
+def label(model: str) -> str:
+    return f"[jetson] {MODELS[model][0]}"
+
+
+def match(query: str) -> str | None:
+    name = query.lower().strip().replace(" ", "-")
+    return next((m for m in MODELS if name in (m, m.removeprefix("wren-"))), None)
 
 
 def register(sub) -> None:
@@ -26,7 +42,7 @@ def register(sub) -> None:
     parser.set_defaults(func=run)
 
 
-def command() -> list[str]:
+def command(model: str = "wren-4b") -> list[str]:
     # Slurm forwards stdin over its allocation. Keep prompt data out of argv, shell expansion,
     # the job record and the remote environment. The remote account has its own SSD-backed home.
     home = Path.home()
@@ -35,7 +51,7 @@ def command() -> list[str]:
             "--job-name=freehand-wren", "--export=NONE", f"--chdir={home}/.local/share/wren-jetson/lib",
             "/usr/bin/env", f"HOME={home}", "PATH=/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin",
             "OMP_NUM_THREADS=2", "OPENBLAS_NUM_THREADS=1", "KAIROS_ROUTER_FP32_KERNEL=0",
-            "/opt/wren-eval/.venv/bin/python", "-Bu", "serve.py"]
+            "/opt/wren-eval/.venv/bin/python", "-Bu", "serve.py", MODELS[model][1]]
 
 
 def event(stream: TextIO, kind: str) -> dict:
@@ -63,9 +79,18 @@ def check_prompt(prompt: str) -> None:
         raise ValueError(f"Provide a prefix of 1–{MAX_PROMPT} UTF-8 bytes.")
 
 
-def complete(args: argparse.Namespace, prompt: str, writer: TextIO, reader: TextIO, ready: dict) -> None:
-    limit = args.max_tokens
-    request = dict(prompt=prompt, limit=limit, temperature=args.temperature, seed=args.seed)
+def handshake(stream: TextIO, model: str) -> dict:
+    ready = event(stream, "ready")
+    if (ready.get("version") != 1 or ready.get("model") != MODELS[model][1]
+            or not str(ready.get("job")).isascii() or not str(ready.get("job")).isdigit()):
+        raise ValueError("Unexpected Jetson worker or checkpoint.")
+    metric(ready, "load_s")
+    return ready
+
+
+def generate(prompt: str, writer: TextIO, reader: TextIO, ready: dict, emit: Callable[[str], None] | None,
+             *, limit: int = 128, temperature: float = 0.0, seed: int = 0) -> dict:
+    request = dict(prompt=prompt, limit=limit, temperature=temperature, seed=seed)
     writer.write(json.dumps(request) + "\n")
     writer.flush()
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
@@ -75,10 +100,10 @@ def complete(args: argparse.Namespace, prompt: str, writer: TextIO, reader: Text
         if type(value) is not int or not 0 <= value <= 255:
             raise ValueError("Invalid byte from Wren.")
         output.append(value)
-        if not args.wren_json:
+        if emit is not None:
             text = decoder.decode(bytes([value]), final=i + 1 == limit)
             # Raw base-model output must never be able to drive the terminal.
-            print("".join(c for c in text if c.isprintable() or c in "\n\t"), end="", flush=True)
+            emit("".join(c for c in text if c.isprintable() or c in "\n\t"))
     done = event(reader, "done")
     if done.get("tokens") != limit:
         raise ValueError("Wren output count mismatch.")
@@ -87,17 +112,83 @@ def complete(args: argparse.Namespace, prompt: str, writer: TextIO, reader: Text
     # Time is measured on the worker, first emitted byte to last; not wall time
     # waiting in Slurm, verifying weights, processing the prefix or displaying text.
     rate = (limit - 1) / decode if limit > 1 and decode else None
+    return dict(model=ready["model"], job=ready["job"], load_s=ready["load_s"],
+                text=output.decode("utf-8", "replace"), input_bytes=len(prompt.encode("utf-8")),
+                tokens=limit, token_unit="byte", tokens_per_second=rate, ttft_s=ttft,
+                decode_s=decode, peak_cuda_mib=peak, expert_read_mib=reads)
+
+
+def receipt(result: dict) -> str:
+    rate = result["tokens_per_second"]
+    speed = f"{rate:.1f} tok/s" if rate is not None else "tok/s n/a"
+    return (f"{result['tokens']} byte tokens · {speed} · first {result['ttft_s']:.2f}s · "
+            f"CUDA peak {result['peak_cuda_mib']:.0f} MiB · expert reads {result['expert_read_mib']:.0f} MiB")
+
+
+def complete(args: argparse.Namespace, prompt: str, writer: TextIO, reader: TextIO, ready: dict) -> None:
+    def display(text: str) -> None:
+        print(text, end="", flush=True)
+
+    result = generate(prompt, writer, reader, ready, None if args.wren_json else display,
+                      limit=args.max_tokens, temperature=args.temperature, seed=args.seed)
     if args.wren_json:
-        print(json.dumps(dict(model=ready["model"], job=ready["job"], load_s=ready["load_s"],
-                              text=output.decode("utf-8", "replace"), input_bytes=len(prompt.encode("utf-8")),
-                              tokens=limit, token_unit="byte", tokens_per_second=rate, ttft_s=ttft,
-                              decode_s=decode, peak_cuda_mib=peak, expert_read_mib=reads)), flush=True)
+        print(json.dumps(result), flush=True)
     else:
-        if not output.endswith(b"\n"):
+        if not result["text"].endswith("\n"):
             print(flush=True)
-        speed = f"{rate:.1f} tok/s" if rate is not None else "tok/s n/a"
-        print(f"{limit} byte tokens · {speed} · first {ttft:.2f}s · CUDA peak {peak:.0f} MiB · "
-              f"expert reads {reads:.0f} MiB", file=sys.stderr)
+        print(receipt(result), file=sys.stderr)
+
+
+class Decoder:
+    """One lazy allocation per terminal selection. Never send a prefix before checking model identity."""
+
+    def __init__(self, model: str, staged: bool):
+        self.model = model
+        self.staged = staged
+        self.worker: subprocess.Popen | None = None
+        self.ready: dict = {}
+
+    @property
+    def title(self) -> str:
+        return label(self.model)
+
+    def interrupt(self) -> None:
+        worker = self.worker
+        if worker is not None and worker.poll() is None:
+            worker.terminate()
+
+    def close(self) -> None:
+        worker, self.worker = self.worker, None
+        self.ready = {}
+        if worker is not None:
+            with worker:
+                try:
+                    if worker.stdin:
+                        worker.stdin.close()
+                    worker.wait(timeout=3)
+                except (OSError, subprocess.TimeoutExpired):
+                    worker.terminate()
+
+    def complete(self, prompt: str, emit: Callable[[str], None], notice: Callable[[str], None],
+                 stopped: Callable[[], bool]) -> dict:
+        if not self.staged:
+            raise ValueError(f"{self.title} weights are not staged. Choose another model with /model.")
+        check_prompt(prompt)
+        if self.worker is None or self.worker.poll() is not None:
+            self.close()
+            notice(f"Loading {self.title}…")
+            self.worker = subprocess.Popen(command(self.model), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                           stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
+            if stopped():
+                self.interrupt()
+                raise InterruptedError()
+            assert self.worker.stdout is not None
+            self.ready = handshake(self.worker.stdout, self.model)
+            notice(f"Jetson job {self.ready['job']} · loaded in {self.ready['load_s']:.1f}s")
+        assert self.worker.stdin and self.worker.stdout
+        if stopped():
+            raise InterruptedError()
+        return generate(prompt, self.worker.stdin, self.worker.stdout, self.ready, emit)
 
 
 def run(args: argparse.Namespace) -> int:
@@ -120,10 +211,7 @@ def run(args: argparse.Namespace) -> int:
                               text=True, encoding="utf-8") as worker:
             assert worker.stdout and worker.stdin
             try:
-                ready = event(worker.stdout, "ready")
-                if (ready.get("version") != 1 or ready.get("model") != "wren-206"
-                        or not str(ready.get("job")).isascii() or not str(ready.get("job")).isdigit()):
-                    raise ValueError("Unexpected Jetson worker or checkpoint.")
+                ready = handshake(worker.stdout, "wren-4b")
                 print(f"Job {ready['job']} · loaded in {metric(ready, 'load_s'):.1f}s", file=sys.stderr)
                 if prompt is not None:
                     complete(args, prompt, worker.stdin, worker.stdout, ready)

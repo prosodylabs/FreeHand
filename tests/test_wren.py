@@ -108,7 +108,7 @@ def test_interrupt_during_stream_releases_allocation(launch):
     worker.terminate.assert_called_once()
 
 
-def test_node_events_match_cli_without_torch_or_gpu(launch, monkeypatch, capsys):
+def test_node_events_match_cli_without_torch_or_gpu(launch, monkeypatch, capsys, tmp_path):
     """The optional node script and the stdlib client must agree on the decode interval and byte counts."""
     import importlib.util
     from pathlib import Path
@@ -126,6 +126,18 @@ def test_node_events_match_cli_without_torch_or_gpu(launch, monkeypatch, capsys)
         patch.setitem(sys.modules, "torch", torch)
         patch.setitem(sys.modules, "paged", paged)
         spec.loader.exec_module(node)
+    assert node.checkpoint("wren-206")[1] == "20261201-234729-178f"
+    with pytest.raises(ValueError, match="Unknown Wren model"):
+        node.checkpoint("unknown")
+    node.MODELS = tmp_path
+    (tmp_path / "220").mkdir()
+    receipt = dict(run="20261209-020412-0763", numel=9916762930, step=115539, sha256="f" * 64, dtype="bf16")
+    export = tmp_path / "220" / "receipt.json"
+    export.write_text(json.dumps(receipt))
+    assert node.checkpoint("wren-220") == (export.parent, receipt["run"], receipt["sha256"], receipt["step"])
+    export.write_text(json.dumps(dict(receipt, run="20261201-234729-178f")))
+    with pytest.raises(ValueError, match="10B"):
+        node.checkpoint("wren-220")
     node.time = MagicMock()
     node.time.monotonic.side_effect = [0.0, 1.0, 1.2, 1.5]
     reader = MagicMock(misses=5, expert_bytes=2**20)
@@ -140,3 +152,117 @@ def test_node_events_match_cli_without_torch_or_gpu(launch, monkeypatch, capsys)
     result = json.loads(capsys.readouterr().out)
     assert result["text"] == "é!" and result["tokens_per_second"] == 4.0
     assert (result["ttft_s"], result["peak_cuda_mib"], result["expert_read_mib"]) == (1.0, 3.0, 5.0)
+
+
+def terminal(tmp_path, staged):
+    from freehand import session, ui
+    from test_model_menu import setup_menu
+
+    setup_menu()
+    session.save_setting("wren_jetson", staged)
+    return ui.Interactive(session.create(tmp_path, interactive=True), tmp_path)
+
+
+def test_model_rows_lazy_reuse_release_and_no_cloud_transcript(tmp_path, launch, monkeypatch):
+    from freehand import session
+    from test_model_menu import LABELS
+
+    prepare, popen = launch
+    app = terminal(tmp_path, ["wren-4b"])
+    agent = app.agent
+    defaults = session.read_settings()
+    old_model = app.footer_parts()[0]
+    prefix = "The capital of @unread.txt is "
+    monkeypatch.setattr(agent, "submit", lambda *_: pytest.fail("Wren dispatched an agent turn"))
+    monkeypatch.setattr(app, "compose", lambda *_: pytest.fail("Wren looked up attachments or @files"))
+    transcript = list(agent.items)
+    selections = iter([4, None, 5])
+
+    def choose(title, rows, **kwargs):
+        assert title == "Model"
+        assert [label for label, note in rows] == [*LABELS, "[jetson] Wren 4B", "[jetson] Wren 10B"]
+        assert rows[-1][1] == "weights not staged"
+        assert rows[kwargs["initial"]][1] == "current"
+        return next(selections)
+
+    monkeypatch.setattr(app, "select", choose)
+    app.handle("/model")
+    assert "Wren 4B" in app.footer_parts()[0]
+    app.handle("/model")  # cancel
+    assert "Wren 4B" in app.footer_parts()[0]
+    popen.assert_not_called()
+    worker = prepare(*reply("a" * 128), *reply("b" * 128))
+    popen.return_value = worker
+    worker.poll.return_value = None
+    for _ in range(2):
+        app.handle(prefix)
+        app.worker.join(5)
+        assert not app.busy and not app.worker.is_alive()
+    assert popen.call_count == 1 and popen.call_args.args[0][-1] == "wren-206"
+    assert [json.loads(c.args[0])["prompt"] for c in worker.stdin.write.call_args_list] == [prefix, prefix]
+    app.handle("/model")
+    worker.stdin.close.assert_called_once()
+    assert "Wren 10B" in app.footer_parts()[0]
+    app.handle("do not send to another model")
+    assert popen.call_count == 1 and worker.stdin.write.call_count == 2
+    app.handle("/model back")
+    assert app.footer_parts()[0] == old_model and app.wren is None
+    assert agent.items == transcript and session.read_settings() == defaults
+
+
+@pytest.mark.parametrize("model", ["10b", "Wren 10B", "wren-10b"])
+def test_10b_never_sends_a_prefix_to_4b(tmp_path, launch, model):
+    app = terminal(tmp_path, ["wren-4b", "wren-10b"])
+    prepare, popen = launch
+    worker = prepare(ready=READY)
+    popen.return_value = worker
+    app.command("/model " + model)
+    assert app.wren.model == "wren-10b"
+    assert app.send_wren("Private prefix") is False
+    assert popen.call_args.args[0][-1] == "wren-220"
+    worker.stdin.write.assert_not_called()
+    assert app.wren.worker is None
+
+
+def test_10b_correct_identity_receipt_and_switch_back(tmp_path, launch, capsys):
+    app = terminal(tmp_path, ["wren-4b", "wren-10b"])
+    prepare, popen = launch
+    worker = prepare(*reply("byte" * 32), ready=dict(READY, model="wren-220"))
+    popen.return_value = worker
+    app.command("/model 10b")
+    assert app.send_wren("Seed")
+    assert "254.0 tok/s" in capsys.readouterr().out
+    app.command("/model astra")
+    worker.stdin.close.assert_called_once()
+    assert app.wren is None and "Astra" in app.footer_parts()[0]
+
+
+def test_jetson_pauses_wakes_and_does_not_accept_agent_chat(tmp_path, launch):
+    app = terminal(tmp_path, ["wren-4b"])
+    app.command("/model 4b")
+    assert app._on_wake({"source": "monitor", "text": "notice"}) == "queued"
+    assert not app._wake_ready()
+    with pytest.raises(RuntimeError, match="Jetson"):
+        app._on_chat(None, "note")
+    app.command("/model back")
+    assert app._wake_ready()
+    launch[1].assert_not_called()
+
+
+def test_jetson_discovery_menu_and_interruption(tmp_path, launch, monkeypatch):
+    from freehand import session, ui
+
+    session.save_setting("wren_jetson", ["wren-4b"])
+    app = ui.Interactive(session.create(tmp_path, interactive=True), tmp_path)
+    monkeypatch.setattr(app, "models", lambda: [app.agent.cfg["model"]])
+    monkeypatch.setattr(app, "select", lambda title, rows, **kw: next(
+        i for i, row in enumerate(rows) if row[0] == "[jetson] Wren 4B"))
+    app.command("/model")
+    assert app.wren.model == "wren-4b"
+    app.busy = True
+    app.wren.worker = launch[0]()
+    app.wren.worker.poll.return_value = None
+    app.interrupt()
+    app.wren.worker.terminate.assert_called_once()
+    app.close_wren()
+    assert app.wren is None
