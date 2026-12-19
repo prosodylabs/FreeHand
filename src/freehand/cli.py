@@ -1383,6 +1383,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--setup", action="store_true", help="sign in to missing profiles and enable rotation")
     p.add_argument("--refresh", action="store_true", help="discard cached resets for the next Neon turn")
     p.set_defaults(func=cmd_agy_profiles)
+    from freehand.integrations import wren
+    wren.register(sub)
     from freehand import listen
     p = sub.add_parser("listen", help="ask Astra about short WAV clips (one paid request, no session history)")
     p.add_argument("--via", choices=("openai", "openrouter"), required=True,

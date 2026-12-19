@@ -457,3 +457,25 @@ def test_the_terminal_names_a_session_after_its_first_exchange(tmp_path, monkeyp
     finally:
         srv.close()
     assert len(srv.requests) == 2
+
+
+def test_turn_speed_uses_only_this_turn_and_skips_missing_measurements():
+    assert ui.turn_speed((400, 10.0), dict(output_tokens=450, model_latency_s=12.0)) == " · 25.0 tok/s"
+    assert ui.turn_speed((400, 10.0), dict(output_tokens=450, model_latency_s=10.0)) == ""
+    assert ui.turn_speed((400, 10.0), dict(output_tokens=400, model_latency_s=13.0)) == ""
+
+
+def test_model_rate_shown_in_terminal_receipt(tmp_path, monkeypatch):
+    srv = FakeResponses([[say("hello")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
+        try:
+            account = drv.app.agent.account
+            monkeypatch.setattr(drv.app.agent, "account", lambda resp: account(dict(resp, _latency_s=2.0)))
+            drv.turn("test")
+        finally:
+            drv.quit()
+        assert "Worked for" in drv.out and "25.0 tok/s" in drv.out
+    finally:
+        srv.close()

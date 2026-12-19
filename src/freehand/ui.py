@@ -203,6 +203,15 @@ def cost_text(agent: Agent, long: bool = True) -> str:
     return f"${m['cost_usd']:.2f}"
 
 
+def turn_speed(before: tuple[int, float], meta: dict) -> str:
+    """Output per second of successful model calls, including prefill but excluding tool execution."""
+    tokens = meta.get("output_tokens", 0) - before[0]
+    seconds = meta.get("model_latency_s", 0) - before[1]
+    if tokens <= 0 or seconds <= 0:
+        return ""
+    return f" · {tokens / seconds:.1f} tok/s"
+
+
 def status_text(agent: Agent) -> str:
     m, cfg = agent.meta, agent.cfg
     cached = f" ({100 * m['cached_tokens'] / m['input_tokens']:.0f}% cached)" if m["input_tokens"] else ""
@@ -2643,6 +2652,7 @@ class Interactive:
     def send(self, text: str, images: list[tuple[str, bytes]] | None = None) -> bool:
         """Run one turn (in the working thread). Returns False when the turn was interrupted or failed."""
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
+        before = self.agent.meta.get("output_tokens", 0), self.agent.meta.get("model_latency_s", 0)
         asked, at, sent = text, len(self.agent.items), time.time()
 
         def record(commit: str | None) -> None:
@@ -2721,7 +2731,8 @@ class Interactive:
         elif status not in ("replied", "done"):
             self.renderer.close_turn(Text(f"{status}: {summary}", style="err"))
         else:
-            self.renderer.close_turn(Text.assemble(("✓ ", "ok"), (f"Worked for {tui.duration(elapsed)}", "dim")))
+            worked = f"Worked for {tui.duration(elapsed)}" + turn_speed(before, self.agent.meta)
+            self.renderer.close_turn(Text.assemble(("✓ ", "ok"), (worked, "dim")))
             if not getattr(self, "titling", False) and session.auto_titles():
                 self.titling = True                       # one try per session opened: a failed one is not repeated
                 threading.Thread(target=session.auto_title, args=(self.dir,), name="freehand-title", daemon=True).start()
