@@ -62,10 +62,12 @@ def _is_hub(peer: tuple[int, int]) -> bool:
 class OwnerChat:
     """The wake server serialises requests; only a verified local hub may use this operation."""
 
-    def __init__(self, sid: str, on_chat: Callable[[str], str]) -> None:
+    def __init__(self, sid: str, on_chat: Callable[[str], str],
+                 inspect: Callable[[], dict] | None = None) -> None:
         self.sid = sid
         self.on_chat = on_chat
         self.seen: set[str] = set()
+        self.inspect = inspect
 
     def receive(self, conn: socket.socket, raw: bytes) -> dict:
         if len(raw) > MAX_BYTES:
@@ -74,6 +76,21 @@ class OwnerChat:
         peer = _peer(conn)
         if peer[0] <= 0 or peer[1] != os.getuid():
             raise ValueError
+        if req.get("op") in ("session.inspect", "wake.lookup"):
+            fields = {"op", "session_id", "version"}
+            if req["op"] == "wake.lookup":
+                fields.add("requestId")
+            if (self.inspect is None or set(req) != fields or req["session_id"] != self.sid
+                    or type(req["version"]) is not int or req["version"] != 1 or not _is_hub(peer)):
+                raise ValueError
+            # Verify the terminal still owns this session, including for a receipt read.
+            snapshot = self.inspect()
+            if req["op"] == "session.inspect":
+                return dict(req, ok=True, capabilities=["session.inspect", "wake.lookup"], **snapshot)
+            key = req["requestId"]
+            if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{32}", key):
+                raise ValueError
+            return dict(req, ok=True)
         # No 'text' field: old receivers must reject a direct turn, not dispatch it as a generic wake.
         if (set(req) != {"op", "session_id", "requestId", "message"} or req["op"] != "chat"
                 or req["session_id"] != self.sid):

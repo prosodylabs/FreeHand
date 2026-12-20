@@ -101,7 +101,8 @@ def test_ping_no_probe_and_native_idle_turn_keeps_draft(terminal, hub):
     app._listen_for_wakes()
     path = app.dir / "wake.sock"
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert rpc(path, PING) == {"ok": True, "alive": True, "session_id": "one", "operator_chat": True, "receipts": 1}
+    assert rpc(path, PING) == {"ok": True, "alive": True, "session_id": "one", "operator_chat": True,
+                              "receipts": 1, "session_api": 1}
     hub.setblocking(False)
     with pytest.raises(BlockingIOError):
         hub.accept()
@@ -333,3 +334,84 @@ def test_terminal_to_authenticated_wake_and_back(tmp_path, monkeypatch):
                 driver.quit()
         finally:
             fake.close()
+
+
+INSPECT = {"op": "session.inspect", "version": 1, "session_id": "one"}
+LOOKUP = {**INSPECT, "op": "wake.lookup", "requestId": "cd" * 16}
+
+
+def test_session_snapshot_is_advisory_redacted_and_never_dispatches(terminal, hub):
+    app = terminal
+    app.prompt.buffer.text = "private draft"
+    app._listen_for_wakes()
+    path = app.dir / "wake.sock"
+    assert rpc(path, PING)["session_api"] == 1
+    assert rpc(path, INSPECT) == {
+        "ok": True, "session_id": "one", "version": 1, "op": "session.inspect",
+        "capabilities": ["session.inspect", "wake.lookup"],
+        "busy": False, "pending": 0, "draft": True, "readiness": "idle",
+    }
+    app.busy = True
+    assert rpc(path, INSPECT)["readiness"] == "busy"
+    app.busy = False
+    app._pending_permission = {"details": "private tool"}
+    assert rpc(path, INSPECT)["readiness"] == "blocked"
+    app._pending_permission = None
+    app._wake_paused = True
+    assert rpc(path, INSPECT)["readiness"] == "paused"
+    app._wake_paused = False
+    app.queued.append("private input")
+    queued = rpc(path, INSPECT)
+    assert queued["pending"] == 1 and queued["readiness"] == "queued" and "private" not in str(queued)
+    assert app.prompt.buffer.text == "private draft"
+    assert not app._wake_server.chat.seen
+    app.prompt.interrupt_for_wake.assert_not_called()
+    app.start_turn.assert_not_called()
+    app.agent.queue_message.assert_not_called()
+
+
+def test_lookup_survives_reconnect_and_never_recreates_missing_receipts(terminal, hub):
+    app = terminal
+    key = LOOKUP["requestId"]
+    path = app.dir / "wake.sock"
+    receipt = app.dir / ".state" / "wake-receipts" / f"{key}.json"
+    app._listen_for_wakes()
+    assert rpc(path, LOOKUP)["state"] == "unknown"
+    assert not receipt.exists()
+    app.busy = True
+    wake.send_wake(app.dir, "private guidance", wake_id=key)
+    result = rpc(path, LOOKUP)
+    assert result == {**LOOKUP, "ok": True, "state": "delivered"}
+    assert rpc(path, INSPECT)["pending"] == 1
+    notice = app._wake_pending.popleft()
+    claim = notice.claim()
+    assert rpc(path, LOOKUP)["state"] == "claimed"
+    wake.TurnReceipts().run(claim, lambda: False)
+    app.busy = False
+    app._close_listeners()
+    app._listen_for_wakes()
+    assert rpc(path, LOOKUP)["state"] == "failed"
+    assert rpc(path, INSPECT)["readiness"] == "idle"
+    contents = json.loads(receipt.read_text())
+    for bad in ({**contents, "session_id": "other"}, {**contents, "state": "private text"},
+                {**contents, "digest": None}, {}):
+        receipt.write_text(json.dumps(bad))
+        assert rpc(path, LOOKUP)["state"] == "unknown"
+    receipt.unlink()
+    assert rpc(path, LOOKUP)["state"] == "unknown"
+    assert not receipt.exists() and not app._wake_pending
+    app.start_turn.assert_not_called()
+    app.prompt.interrupt_for_wake.assert_not_called()
+
+
+def test_observation_refuses_unknown_peers_versions_and_mixed_inputs(terminal, hub, monkeypatch):
+    terminal._listen_for_wakes()
+    path = terminal.dir / "wake.sock"
+    for invalid in (dict(INSPECT, version=True), dict(INSPECT, version=2), dict(INSPECT, message="no"),
+                    dict(LOOKUP, session_id="two"), dict(LOOKUP, requestId="../no"), dict(INSPECT, text="no"),
+                    b'{"op":"session.inspect","version":2,"version":1,"session_id":"one"}'):
+        assert not rpc(path, invalid)["ok"]
+    monkeypatch.setattr(wake.phonechat, "_is_hub", lambda peer: False)
+    assert not rpc(path, INSPECT)["ok"] and not rpc(path, LOOKUP)["ok"]
+    assert not terminal._wake_pending and not terminal._chat_pending
+    terminal.start_turn.assert_not_called()

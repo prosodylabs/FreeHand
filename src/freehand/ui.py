@@ -2326,9 +2326,29 @@ class Interactive:
                     raise wake.WakeUnavailable("The terminal switched sessions.")
                 return self._on_wake(payload)
 
+        def inspect() -> dict:
+            with self.queue_lock, self._perm_lock:
+                if self._wake_server is not server:
+                    raise RuntimeError("The terminal switched sessions.")
+                pending = len(self.queued) + len(self._chat_pending) + len(self._wake_pending)
+                if (self.stopping or self.quit_requested or self.setup_due or self.asking or self.first
+                        or self.wren or self.prompt is None or self._pending_permission is not None):
+                    readiness = "blocked"
+                elif self._wake_paused:
+                    readiness = "paused"
+                elif self.busy:
+                    readiness = "busy"
+                elif pending:
+                    readiness = "queued"
+                else:
+                    readiness = "idle"
+                draft = bool(self.prefill or (self.prompt is not None and self.prompt.buffer.text))
+                return dict(readiness=readiness, busy=bool(self.busy), draft=draft, pending=pending)
+
         with self.queue_lock:
             server = self._wake_server = wake.WakeServer(
-                self.dir, receive, self._recover_wakes, on_chat=lambda text: self._on_chat(server, text))
+                self.dir, receive, self._recover_wakes, on_chat=lambda text: self._on_chat(server, text),
+                inspect=inspect)
             if not server.start():
                 return  # Only the socket owner may recover pending receipts.
             directory = self.dir / ".state" / "wakes"

@@ -227,12 +227,14 @@ class WakeServer:
     """Background Unix-socket listener bound to ``<session_dir>/wake.sock``."""
 
     def __init__(self, session_dir: Path, on_wake: Callable[[dict[str, Any]], str],
-                 recover: Callable[[], None] | None = None, *, on_chat: Callable[[str], str] | None = None) -> None:
+                 recover: Callable[[], None] | None = None, *, on_chat: Callable[[str], str] | None = None,
+                 inspect: Callable[[], dict] | None = None) -> None:
         self.session_dir = Path(session_dir)
         self.path = socket_path(self.session_dir)
         self._on_wake = on_wake
         self._recover = recover
-        self.chat = phonechat.OwnerChat(self.session_dir.name, on_chat) if on_chat and phonechat.enabled() else None
+        self.chat = (phonechat.OwnerChat(self.session_dir.name, on_chat, inspect)
+                     if on_chat and phonechat.enabled() else None)
         self._stop = threading.Event()
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
@@ -322,13 +324,16 @@ class WakeServer:
                 if self.chat is None:
                     raise ValueError
                 result = self.chat.receive(conn, line)
+                if result.get("op") == "wake.lookup":
+                    result["state"] = self._lookup(result["requestId"])
             except (OSError, RuntimeError, ValueError, RecursionError):
                 result = {"ok": False, "error": "chat refused"}
             self._reply(conn, result)
             return
         if req.get("ping"):
             self._reply(conn, {"ok": True, "alive": True, "receipts": 1, "session_id": self.session_dir.name,
-                               **({"operator_chat": True} if self.chat is not None else {})})
+                               **({"operator_chat": True} if self.chat is not None else {}),
+                               **({"session_api": 1} if self.chat and self.chat.inspect else {})})
             return
         text = str(req.get("text") or "").strip()
         if not text:
@@ -358,6 +363,23 @@ class WakeServer:
             self._reply(conn, dict(result, status="delivered" if key else status))
         except Exception as exc:  # noqa: BLE001
             self._reply(conn, {"ok": False, "error": str(exc)})
+
+    def _lookup(self, key: str) -> str:
+        # A missing receipt may be a lost history, so absence is never permission to replay.
+        path = _receipt(self.session_dir / ".state" / "wakes", key)
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 4096:
+                return "unknown"
+            data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=phonechat._unique_fields)
+            if (isinstance(data, dict) and data.get("wake_id") == key
+                    and isinstance(data.get("digest"), str) and re.fullmatch(r"[0-9a-f]{64}", data["digest"])
+                    and isinstance(data.get("delivered_at"), str)
+                    and data.get("session_id") == self.session_dir.name
+                    and data.get("state") in ("delivered", "claimed", "started", "failed", "completed")):
+                return data["state"]
+        except (OSError, ValueError, RecursionError):
+            pass
+        return "unknown"
 
     @staticmethod
     def _reply(conn: socket.socket, payload: dict[str, Any]) -> None:
