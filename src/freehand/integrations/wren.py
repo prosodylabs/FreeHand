@@ -45,13 +45,14 @@ def register(sub) -> None:
 def command(model: str = "wren-4b") -> list[str]:
     # Slurm forwards stdin over its allocation. Keep prompt data out of argv, shell expansion,
     # the job record and the remote environment. The remote account has its own SSD-backed home.
-    home = Path.home()
+    lib = Path.home() / ".local/share/wren-jetson/lib"
+    guard = Path(__file__).with_name("wren_guard.py").read_text(encoding="utf-8")
     return ["srun", "--partition=jetson", "--nodelist=turing-n1", "--gres=gpu:orin_nx:1", "--account=research",
             "--nodes=1", "--ntasks=1", "--cpus-per-task=4", "--mem=12G", "--immediate=10", "--time=00:15:00",
-            "--job-name=freehand-wren", "--export=NONE", f"--chdir={home}/.local/share/wren-jetson/lib",
-            "/usr/bin/env", f"HOME={home}", "PATH=/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin",
+            "--job-name=freehand-wren", "--export=NONE", "--chdir=/dev/shm",
+            "/usr/bin/env", "HOME=/dev/shm", "PATH=/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin",
             "OMP_NUM_THREADS=2", "OPENBLAS_NUM_THREADS=1", "KAIROS_ROUTER_FP32_KERNEL=0",
-            "/opt/wren-eval/.venv/bin/python", "-Bu", "serve.py", MODELS[model][1]]
+            "/opt/wren-eval/.venv/bin/python", "-IBu", "-c", guard, str(lib), MODELS[model][1]]
 
 
 def event(stream: TextIO, kind: str) -> dict:

@@ -56,6 +56,11 @@ It continues text without chat framing, tools, session history or an external pr
 the weights and takes about 20 seconds.
 Enter one prefix per line. `/quit` or Ctrl-D releases the GPU. The allocation lasts at most 15 minutes.
 
+The terminal sends a read-only launcher to Slurm, not a script to install on the SSD. It requires a private
+RAM directory, Linux Landlock and a job with swap disabled. If any check fails the worker stops; there is
+no disk-backed fallback. Measurements of worker writes do not include the operating system, filesystem
+metadata or scheduler. Only the verified 4B export is enabled; marking 10B staged cannot bypass this gate.
+
 The prefix can contain up to 4,096 UTF-8 bytes. `-n` sets the number of bytes to generate (1–2,048, default 128).
 Decoding is greedy unless `-t` is positive. A byte limit can cut through a multibyte character.
 

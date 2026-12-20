@@ -13,7 +13,7 @@ None of the worker dependencies belong in Freehand's own Python environment.
 
 Under the Slurm user's private `~/.local/share/wren-jetson/` on the node:
 
-- `lib/serve.py` and `lib/paged.py` are these two files. Slurm runs `serve.py` in that directory.
+- `lib/serve.py` and `lib/paged.py` are these two files. The Slurm launcher imports them after applying the write guard.
 - `lib/wren/` is the standalone `prosodylabs-wren` wheel installed with `uv pip install --no-deps --target lib`.
   The reference revision is `c057986969cb3acf203f25598f44d5e31df6664b`. The adapter uses its incremental CED
   interface and native checkpoint reader. Do not substitute an unrelated Wren package.
@@ -22,6 +22,12 @@ Under the Slurm user's private `~/.local/share/wren-jetson/` on the node:
   `models/206/config.json` is the matching subset of `manifest-request.json`. Generate it with
   `jq '{run_id,compiled:{cfg:{chunkedByte:.compiled.cfg.chunkedByte}}}' manifest-request.json > config.json`.
   Keep weights, manifests and wheels outside Git.
+
+`src/freehand/integrations/wren_guard.py` runs under the Jetson interpreter. It checks cgroup v2 swap policy,
+uses a private directory on `/dev/shm` for all caches, and confines filesystem writes before importing Torch.
+The installed decoder supplies the same checkpoint digest, sampling and per-byte protocol. A clean worker
+counter does not measure device-wide writes: Linux may update metadata, log a job or swap unrelated processes.
+The launcher is for the verified Orin deployment only. Calling `serve.py` alone does not install this policy.
 
 The resident byte decoder has a four-patch Local window. At a Core transition the router picks eight experts per
 layer. Each repeated layer keeps its last eight in GPU slots; the other layers reuse a single staging bank.
@@ -38,7 +44,8 @@ After staging, `freehand wren -n 152 --json 'Once upon a time, there was a'` on 
 The terminal reads `wren_jetson` in the user's Freehand settings. Omit it on non-Jetson installations.
 `["wren-4b"]` exposes both sizes with 10B marked unstaged. Only list `"wren-10b"` as staged after
 installing and verifying the 10B export. The corresponding Slurm worker arguments are `wren-206` and
-`wren-220`. The client checks the worker identity before transmitting a prefix.
+`wren-220`. The client checks the worker identity before transmitting a prefix. The guard also requires a separately
+reviewed loader for 10B and currently refuses that size even if someone changes the client setting.
 
 For 10B, use `models/220/` with the BF16 `weights.npz`, its `receipt.json` and a `config.json` generated
 as above from the **same** run, `20261209-020412-0763` (9,916,762,930 parameters). Check that the export
