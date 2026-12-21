@@ -1,6 +1,7 @@
 """Offline terminal delivery with a dummy agent and the test process as the local Agents hub."""
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import os
@@ -9,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -19,6 +21,8 @@ from freehand import ui, wake
 pytestmark = pytest.mark.skipif(sys.platform != "linux" or not hasattr(socket, "SO_PEERCRED"), reason="Linux peers")
 MESSAGE = {"op": "chat", "session_id": "one", "requestId": "ab" * 16, "message": "literal @notes [Image #1]\nhi 🦉"}
 PING = {"ping": True}
+PNG = ('data:image/png;base64,'
+       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0u0AAAAASUVORK5CYII=')
 
 
 def rpc(path, request):
@@ -79,6 +83,7 @@ def test_explicit_opt_in_and_only_the_wake_owner(terminal, monkeypatch):
             monkeypatch.setenv("FREEHAND_PHONE_CHAT", value)
         app._listen_for_wakes()
         assert not rpc(path, PING).get("operator_chat")
+        assert not rpc(path, PING).get("operator_images")
         assert not rpc(path, MESSAGE)["ok"]
         app._close_listeners()
     monkeypatch.setenv("FREEHAND_PHONE_CHAT", "1")
@@ -87,6 +92,7 @@ def test_explicit_opt_in_and_only_the_wake_owner(terminal, monkeypatch):
     try:
         app._listen_for_wakes()
         assert not rpc(path, PING).get("operator_chat")
+        assert not rpc(path, PING).get("operator_images")
     finally:
         owner.close()
     app._close_listeners()
@@ -102,7 +108,8 @@ def test_ping_no_probe_and_native_idle_turn_keeps_draft(terminal, hub):
     path = app.dir / "wake.sock"
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert rpc(path, PING) == {"ok": True, "alive": True, "session_id": "one", "operator_chat": True,
-                              "receipts": 1, "session_api": 2, "capabilities": wake.CAPABILITIES}
+                               "operator_images": True, "receipts": 1, "session_api": 2,
+                               "capabilities": wake.CAPABILITIES}
     hub.setblocking(False)
     with pytest.raises(BlockingIOError):
         hub.accept()
@@ -271,6 +278,7 @@ def test_private_host_opt_in_and_explicit_opt_out(terminal, hub, monkeypatch):
         opt.chmod(mode)
         app._listen_for_wakes()
         assert not rpc(path, PING).get("operator_chat")
+        assert not rpc(path, PING).get("operator_images")
         assert not rpc(path, MESSAGE)["ok"]
         app._close_listeners()
 
@@ -462,4 +470,156 @@ def test_isolated_managed_turn_preserves_private_history_and_editor(tmp_path, mo
                 wait_until(lambda: not driver.app.prompt.buffer.text)
                 driver.quit()
         finally:
+            fake.close()
+
+
+@pytest.mark.parametrize("images", [False, True])
+def test_live_reply_is_for_one_owner_turn_only(terminal, hub, images):
+    app = terminal
+    app._listen_for_wakes()
+    path = app.dir / 'wake.sock'
+    request = {k: v for k, v in MESSAGE.items() if k != 'message'} | {'op': 'reply'}
+    assert not rpc(path, request)['ok']
+    assert rpc(path, MESSAGE)['status'] == 'started'
+    assert not rpc(path, dict(request, requestId='aa' * 16))['ok']
+    assert not rpc(path, dict(request, session_id='other'))['ok']
+    assert not rpc(path, dict(request, text='wrong'))['ok']
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(2)
+        conn.connect(str(path))
+        conn.sendall(json.dumps(request).encode() + b'\n')
+        with conn.makefile('rb') as stream:
+            assert json.loads(stream.readline()) == {**request, 'ok': True}
+            assert rpc(path, PING)['alive']  # A subscriber never occupies the wake listener.
+            assert not rpc(path, request)['ok']
+            app._phone_reply = app._chat_pending[0].reply
+            app.observe('stream', {'event': 'response.reasoning_summary_text.delta', 'data': {'delta': 'hidden'}})
+            app.observe('stream', {'event': 'response.output_text.delta', 'data': {'delta': 'Hello'}})
+            assert json.loads(stream.readline()) == {'delta': 'Hello'}
+            app.observe('retry', {})
+            assert json.loads(stream.readline()) == {'reset': True}
+            app.observe('stream', {'event': 'response.output_text.delta', 'data': {'delta': 'Revised'}})
+            assert json.loads(stream.readline()) == {'delta': 'Revised'}
+            app.observe('delivered', {'text': 'another user turn'})
+            app.observe('stream', {'event': 'response.output_text.delta', 'data': {'delta': 'not yours'}})
+            assert not stream.readline()
+    assert not rpc(path, request)['ok']
+    assert len(app._chat_pending) == 1
+
+
+def test_reply_subscription_verifies_hub(terminal, hub, monkeypatch):
+    app = terminal
+    app._listen_for_wakes()
+    path = app.dir / 'wake.sock'
+    assert rpc(path, MESSAGE)['status'] == 'started'
+    monkeypatch.setattr(wake.phonechat, '_is_hub', lambda peer: False)
+    request = {'op': 'reply', 'session_id': 'one', 'requestId': MESSAGE['requestId']}
+    assert not rpc(path, request)['ok']
+    assert len(app._chat_pending) == 1
+
+
+def jpeg(size):
+    return 'data:image/jpeg;base64,' + base64.b64encode(b'\xff\xd8\xff' + bytes(size - 3)).decode()
+
+
+def test_owner_image_bounds_busy_queue_and_draft(terminal, hub):
+    app = terminal
+    app.prefill = 'keep the local draft'
+    app._listen_for_wakes()
+    app.busy = True
+    path = app.dir / 'wake.sock'
+    for invalid in ([], [PNG] * 5, [False], None, PNG, ['file:///private.png'], ['https://invalid.example/'],
+                    [PNG, 'data:image/png;base64,***'], [PNG.replace('png', 'jpeg')], [jpeg(1_200_000), PNG]):
+        assert not rpc(path, {**MESSAGE, 'images': invalid})['ok']
+    assert not rpc(path, {'text': 'not an image chat', 'images': [PNG]})['ok']
+    duplicate = json.dumps({**MESSAGE, 'images': [PNG]})[:-1] + ',"images":[]}'
+    assert not rpc(path, duplicate.encode())['ok']
+    assert not rpc(path, {**MESSAGE, 'message': '', 'images': [PNG]})['ok']
+    assert not app._wake_pending and not app._chat_pending
+    images = [jpeg(300_000)] * 4
+    assert rpc(path, {**MESSAGE, 'images': images})['status'] == 'queued'
+    assert not rpc(path, {**MESSAGE, 'images': [PNG]})['ok']
+    assert len(app._chat_pending) == 1
+    app.agent.queue_message.assert_not_called()
+    app.busy = False
+    app.loop(lambda raw: contextlib.nullcontext())
+    app.start_turn.assert_called_once()
+    message, attachments = app.start_turn.call_args.args
+    assert message == MESSAGE['message']
+    assert [data for _, data in attachments] == [base64.b64decode(i.split(',')[1]) for i in images]
+    app.prompt.read.assert_called_once_with('keep the local draft')
+
+
+def test_no_unauthorised_image_or_large_wake_fallback(terminal, hub, monkeypatch):
+    app = terminal
+    app._listen_for_wakes()
+    path = app.dir / 'wake.sock'
+    with monkeypatch.context() as patch:
+        patch.setattr(wake.phonechat, '_is_hub', lambda peer: False)
+        assert not rpc(path, {**MESSAGE, 'images': [PNG]})['ok']
+        assert not rpc(path, {**MESSAGE, 'images': [jpeg(200_000)]})['ok']
+    assert not rpc(path, {'text': 'x' * wake.MAX_PAYLOAD_BYTES})['ok']
+    assert not rpc(path, {**MESSAGE, 'message': 'x' * 8193, 'images': [PNG]})['ok']
+    assert not app._wake_pending and not app._chat_pending
+    assert rpc(path, {**MESSAGE, 'images': [PNG]})['status'] == 'started'
+    assert len(app._chat_pending) == 1
+
+
+def test_busy_image_pty_native_turn_once(tmp_path, monkeypatch):
+    from fakes import FakeResponses, say
+    from freehand import session
+    from pty_driver import Pty, environment
+    from repl_driver import wait_until
+
+    release = threading.Event()
+
+    def hold(_):
+        release.wait(10)
+        return [say('First finished')]
+
+    with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as hub:
+        home = Path(tmp)
+        monkeypatch.setenv('FREEHAND_HOME', tmp)
+        endpoint = home / 'agents/mobile/hub.sock'
+        endpoint.parent.mkdir(parents=True)
+        hub.bind(str(endpoint))
+        hub.listen(8)
+        fake = FakeResponses([hold, [say('Image received')]])
+        session.save_setting('api_base', fake.url)
+        session.save_setting('auth', 'none')
+        session.save_setting('session_titles', 'off')
+        session.set_trust(tmp_path, True)
+        env = environment(home, home, XDG_STATE_HOME=tmp, FREEHAND_PHONE_CHAT='1', FREEHAND_SESSION_ID='')
+        term = Pty([], tmp_path, env)
+        try:
+            term.wait_for('Ask anything')
+            term.send('First\r')
+            wait_until(lambda: len(fake.requests) == 1)
+            term.send('unsent draft')
+            term.wait_for('unsent draft')
+            path, = (home / 'sessions').glob('*/wake.sock')
+            req = dict(MESSAGE, session_id=path.parent.name, message='Check this', images=[PNG])
+            assert rpc(path, req)['status'] == 'queued'
+            assert not rpc(path, req)['ok']
+            release.set()
+            term.wait_for('Image received')
+            assert len(fake.requests) == 2
+            parts = [p for item in fake.requests[1]['input'] if item.get('role') == 'user' for p in item['content']]
+            assert [p['image_url'] for p in parts if p['type'] == 'input_image'] == [PNG]
+            assert [p['text'] for p in parts if p['type'] == 'input_text'][-1] == 'Check this'
+            log = path.parent / 'log'
+            rows = [json.loads(line) for line in (log / 'journal.jsonl').read_text().splitlines()]
+            sent = [r for r in rows if r['kind'] == 'user' and r.get('requestId') == req['requestId']]
+            assert len(sent) == 1 and sent[0]['text'] == 'Check this' and sent[0]['images'] == 1
+            assert PNG.split(',')[1] not in term.text
+            assert all(PNG.split(',')[1].encode() not in f.read_bytes() for f in log.rglob('*') if f.is_file())
+            # Force a redraw after the image turn: the earlier draft must still be editable.
+            before = len(term.raw)
+            term.send('\x0c')
+            wait_until(lambda: 'unsent draft' in term.raw[before:], timeout=4)
+            term.send('\x15\x04')
+            assert term.wait_exit() == 0
+        finally:
+            release.set()
+            term.close()
             fake.close()

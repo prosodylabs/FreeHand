@@ -45,6 +45,7 @@ from rich.text import Text
 from freehand import (__version__, brand, cli, connections, export, hooks, inputs, meter, session, style, tui,
                       usercommands, wake)
 from freehand.integrations import wren
+from freehand.phonechat import PhoneText as _PhoneText, Reply
 from freehand.runtime import auth, neon_acp, providers, subscriptions
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
 from freehand.session_contract import Turn
@@ -1659,10 +1660,6 @@ def said_item(provider: str, text: str) -> dict[str, Any] | None:
     return None
 
 
-class _PhoneText(str):
-    """Unchanged inbox text, but never a candidate for restoration into the editable terminal draft."""
-
-
 class Interactive:
     """The input stays at the bottom while the model works in a background thread. Enter while it works sends a
     message for its next step; Esc or Ctrl-C stops the turn; Ctrl-D quits when idle."""
@@ -1710,7 +1707,8 @@ class Interactive:
         self._wake_pending: deque[wake.Notice] = deque()
         self._wake_paused = False
         self._wake_server: wake.WakeServer | None = None
-        self._chat_pending: deque[str] = deque()
+        self._chat_pending: deque[_PhoneText] = deque()
+        self._phone_reply: Reply | None = None
         self._perm_lock = threading.RLock()
         self._pending_permission: dict[str, Any] | None = None
         self.sent_as: dict[str, str] = {}       # a queued message as typed -> as the model gets it (@ expanded)
@@ -1766,15 +1764,21 @@ class Interactive:
         if switching:
             self._listen_for_wakes()
 
+    def _preview_for(self, message: str | None = None) -> None:
+        if self._phone_reply is not None:
+            self._phone_reply.close()
+        self._phone_reply = message.reply if isinstance(message, _PhoneText) else None
+
     def observe(self, kind: str, data: dict[str, Any]) -> None:
         if kind in ("tool_start", "tool_end"):
             with self.queue_lock:
                 self._tools = max(0, self._tools + (1 if kind == "tool_start" else -1))
         if kind == "delivered":
             with self.queue_lock:
-                if self.queued:
-                    self.queued.pop(0)
+                delivered = self.queued.pop(0) if self.queued else None
+                self._preview_for(delivered if delivered == data.get("text") else None)
         if kind == "agy_wake":
+            self._preview_for()
             self._wake_turn.steered_prompt_sent()
         if kind == "model_call":
             self._wake_turn.model_call()
@@ -1784,6 +1788,12 @@ class Interactive:
         elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed"):
             if not (kind == "transport_fallback" and data.get("preserve_output")):
                 self._said = ""                               # the call streams the whole reply again
+        if self._phone_reply is not None:
+            if kind == "stream" and data.get("event") == "response.output_text.delta":
+                self._phone_reply.update(self._said)
+            elif kind in ("model_call", "retry", "tool_start", "compaction_start", "transport_fallback"):
+                if kind != "transport_fallback" or not data.get("preserve_output"):
+                    self._phone_reply.update("")
         with self.hold_lock:
             if kind == "transcript_edit" and self.held is None and self.context_edited(data):
                 return
@@ -2205,8 +2215,8 @@ class Interactive:
                     pending_wake = self._wake_pending.popleft() if not chat and self._wake_ready() else None
                 if chat is not None:
                     self.prefill = prefill
-                    self.renderer.user(chat, [])
-                    self.start_turn(chat, [])
+                    self.renderer.user(chat, [label for label, _ in chat.images])
+                    self.start_turn(chat, chat.images)
                     continue
                 if pending_wake is not None:
                     self.prefill = prefill
@@ -2392,7 +2402,7 @@ class Interactive:
                 return
         self._check_interrupts()
 
-    def _on_chat(self, owner: wake.WakeServer, text: str) -> str:
+    def _on_chat(self, owner: wake.WakeServer, text: _PhoneText) -> str:
         with self.queue_lock:
             if self.wren:
                 raise RuntimeError("Jetson text completion is active; switch back to an agent first")
@@ -2404,8 +2414,9 @@ class Interactive:
                     raise RuntimeError("Permission pending")
             if len(self._chat_pending) + len(self.queued) >= 32:
                 raise RuntimeError("Queue full")
-            if self.busy and not self._managed and not self.queues_after_turn and not self._chat_pending:
-                message = _PhoneText(text)
+            # Steering may only consume text. Keep every attachment with its caption for a full native turn.
+            if self.busy and not self._managed and not text.images and not self.queues_after_turn and not self._chat_pending:
+                message = text
                 self.queued.append(message)
                 self.agent.queue_message(message)
                 return "queued"
@@ -2660,8 +2671,12 @@ class Interactive:
                 message: str | None = text
                 attached = images or []
                 while message:
-                    if not self._wake_turn.run(unconfirmed, lambda: self.send(message, attached)):
-                        break
+                    self._preview_for(message)
+                    try:
+                        if not self._wake_turn.run(unconfirmed, lambda: self.send(message, attached)):
+                            break
+                    finally:
+                        self._preview_for()
                     if unconfirmed is not None:
                         try:
                             unconfirmed.unlink()
@@ -2779,6 +2794,8 @@ class Interactive:
             return self.send_wren(text)
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
         before = self.agent.meta.get("output_tokens", 0), self.agent.meta.get("model_latency_s", 0)
+        request_id = text.request_id if isinstance(text, _PhoneText) and images else None
+        text = str(text)  # Keep terminal-only metadata and raw bytes out of stored input text.
         asked, at, sent = text, len(self.agent.items), time.time()
 
         def record(commit: str | None) -> None:
@@ -2816,7 +2833,8 @@ class Interactive:
                 self.agent.save_meta()
 
         try:
-            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
+            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped,
+                                                **({"request_id": request_id} if request_id else {}))
         except (Cancelled, KeyboardInterrupt):
             self.agent.tools_gate = None
             self._said = ""
