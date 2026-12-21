@@ -47,6 +47,7 @@ from freehand import (__version__, brand, cli, connections, export, hooks, input
 from freehand.integrations import wren
 from freehand.runtime import auth, neon_acp, providers, subscriptions
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
+from freehand.session_contract import Turn
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
 from freehand.terminal_theme import TerminalTheme
 
@@ -1748,6 +1749,9 @@ class Interactive:
         self.agent.observer = self.observe
         self.agent.permission_handler = self._request_permission
         self._wake_turn = wake.TurnReceipts()
+        self._managed: Agent | None = None
+        self._tools = 0
+        self._last_result: str | None = None
         self.agent.take_acp_wake = self._take_acp_wake
         self.agent.steerable = True                # someone types here: a message can steer a running response
         hooks.attach(self.agent, session_dir, self.cwd)
@@ -1763,6 +1767,9 @@ class Interactive:
             self._listen_for_wakes()
 
     def observe(self, kind: str, data: dict[str, Any]) -> None:
+        if kind in ("tool_start", "tool_end"):
+            with self.queue_lock:
+                self._tools = max(0, self._tools + (1 if kind == "tool_start" else -1))
         if kind == "delivered":
             with self.queue_lock:
                 if self.queued:
@@ -1943,7 +1950,7 @@ class Interactive:
             if self.wren:
                 self.wren.interrupt()
             else:
-                self.agent.cancel()
+                (self._managed or self.agent).cancel()
 
     def _wait_snapshot(self) -> None:
         snap = self._last_snap
@@ -2188,6 +2195,12 @@ class Interactive:
                     self._resolve_permission()
                     continue
                 with self.queue_lock:
+                    contract = self._wake_server.contract if self._wake_server else None
+                    turn = contract.take() if contract else None
+                    if turn:
+                        self.prefill = prefill
+                        self.start_turn(turn.text, [], contract_turn=turn)
+                        continue
                     chat = self._chat_pending.popleft() if self._chat_ready() else None
                     pending_wake = self._wake_pending.popleft() if not chat and self._wake_ready() else None
                 if chat is not None:
@@ -2343,12 +2356,24 @@ class Interactive:
                 else:
                     readiness = "idle"
                 draft = bool(self.prefill or (self.prompt is not None and self.prompt.buffer.text))
-                return dict(readiness=readiness, busy=bool(self.busy), draft=draft, pending=pending)
+                agent = self._managed or self.agent
+                waiting = isinstance(agent.meta, dict) and bool(agent.meta.get("quota_resume_at"))
+                unresolved = any((self.dir / ".state/wakes").glob("*.unconfirmed.json"))
+                return dict(readiness=readiness, busy=bool(self.busy), draft=draft, pending=pending,
+                            unresolved_effects=unresolved,
+                            outstanding_tools=self._tools, waiting_capacity=waiting, last_turn_result=self._last_result,
+                            active_turn=f"local-{self.turns_started}" if self.busy else None)
+
+        def request_interrupt() -> None:
+            # Cooperate at a turn boundary. Agent.cancel() would also kill a running command.
+            agent = self._managed or self.agent
+            agent._cancel.set()
+            agent.quota_wake.set()
 
         with self.queue_lock:
             server = self._wake_server = wake.WakeServer(
                 self.dir, receive, self._recover_wakes, on_chat=lambda text: self._on_chat(server, text),
-                inspect=inspect)
+                inspect=inspect, queue_lock=self.queue_lock, notify=self._recover_wakes, interrupt=request_interrupt)
             if not server.start():
                 return  # Only the socket owner may recover pending receipts.
             directory = self.dir / ".state" / "wakes"
@@ -2363,7 +2388,7 @@ class Interactive:
     def _recover_wakes(self) -> None:
         # Repeat only the UI interrupt, never the message. The prompt loop remains the sole dispatcher.
         with self.queue_lock:
-            if not (self._wake_ready() or self._chat_ready()) or self.prompt is None:
+            if not (self._wake_ready() or self._chat_ready() or self._contract_ready()) or self.prompt is None:
                 return
         self._check_interrupts()
 
@@ -2379,7 +2404,7 @@ class Interactive:
                     raise RuntimeError("Permission pending")
             if len(self._chat_pending) + len(self.queued) >= 32:
                 raise RuntimeError("Queue full")
-            if self.busy and not self.queues_after_turn and not self._chat_pending:
+            if self.busy and not self._managed and not self.queues_after_turn and not self._chat_pending:
                 message = _PhoneText(text)
                 self.queued.append(message)
                 self.agent.queue_message(message)
@@ -2390,6 +2415,9 @@ class Interactive:
                 return "queued"
             self.prompt.interrupt_for_wake()  # end read() with the draft intact, without injecting input
             return "started"
+
+    def _contract_ready(self) -> bool:
+        return bool(self._wake_server and self._wake_server.contract and self._wake_server.contract.ready())
 
     def _chat_ready(self) -> bool:
         return bool(self._chat_pending) and not self.busy and not self.wren
@@ -2404,7 +2432,7 @@ class Interactive:
                 self.prompt.interrupt_for_permission()
                 return
         with self.queue_lock:
-            if self._wake_ready() or self._chat_ready():
+            if self._wake_ready() or self._chat_ready() or self._contract_ready():
                 self.prompt.interrupt_for_wake()
 
     def _on_wake(self, payload: dict[str, Any]) -> str:
@@ -2444,6 +2472,11 @@ class Interactive:
         self.start_turn(notice.message, [], receipt=receipt)
 
     def handle(self, text: str) -> str | None:
+        if self._managed:
+            # Local steering belongs to the private transcript, never to the shared runtime.
+            self.prefill = text
+            self.renderer.notice("Project turn running; your message is still in the editor.", "warn")
+            return None
         stripped = text.strip()
         literal = bool(text[:1].isspace())
         if not literal and stripped.startswith("!"):
@@ -2578,9 +2611,32 @@ class Interactive:
                 for c in usercommands.available(self.cwd, project=self.trusted(), taken=COMMANDS)}
         return {**COMMANDS, **mine}
 
+    def _project_agent(self, directory: Path) -> Agent:
+        # A separate transcript per enrolment. Never fork the private provider history, custom
+        # prompt, inbox, context block or ACP conversation. Keep the selected provider and policy.
+        directory.mkdir(mode=0o700, exist_ok=True)
+        cfg = dict(self.agent.cfg, project_instructions=False)
+        session._atomic_write_json(directory / "config.json", cfg)
+        (directory / "prompt.md").write_text(session.PROMPT.read_text(encoding="utf-8"), encoding="utf-8")
+        agent = Agent(directory)
+        agent.log_to_stderr = False
+        agent.permission_handler = self._request_permission
+        agent.observer = self.observe
+        hooks.attach(agent, directory, self.cwd)
+        agent.start()
+        return agent
+
     def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None, *,
-                   receipt: Path | None = None) -> None:
-        self.agent.reset_cancel()
+                   receipt: Path | None = None, contract_turn: Turn | None = None) -> None:
+        contract = self._wake_server.contract if contract_turn else None
+        if contract_turn and contract_turn.context:
+            try:
+                self._managed = self._project_agent(contract_turn.context)
+            except Exception:
+                contract.finish(contract_turn, False)
+                self.renderer.notice("Cannot open the project transcript; no input sent.", "err")
+                return
+        (self._managed or self.agent).reset_cancel()
         with self.queue_lock:
             self._wake_paused = False
             self.busy, self.stopping, self.quit_requested = True, False, False
@@ -2592,6 +2648,15 @@ class Interactive:
             unconfirmed = receipt
             finished = False
             try:
+                if self._managed:
+                    try:
+                        status, _ = self._managed.submit(text, clear_cancel=False)
+                        finished = status in ("done", "replied")
+                    except Exception:
+                        self.renderer.notice("Project turn interrupted or failed.", "warn")
+                    finally:
+                        self._managed.close_neon()
+                    return
                 message: str | None = text
                 attached = images or []
                 while message:
@@ -2615,6 +2680,11 @@ class Interactive:
                     finished = True
             finally:
                 with self.queue_lock:
+                    if contract_turn:
+                        contract.finish(contract_turn, finished)
+                    self._last_result = "completed" if finished else "failed"
+                    self._managed = None
+                    self._tools = 0
                     self.return_pending()
                     if unconfirmed is not None:
                         self.renderer.notice(f"Wake unconfirmed; check {unconfirmed} before retrying.", "warn")
@@ -2627,7 +2697,7 @@ class Interactive:
                     self.stopping = False
                     self.renderer.close_line()
                     self.busy = False
-                    if (self._wake_ready() or self._chat_ready()) and self.prompt is not None:
+                    if self.prompt is not None and (self._wake_ready() or self._chat_ready() or self._contract_ready()):
                         # The next read will redraw. Invalidating the closing prompt races its event loop.
                         self.prompt.interrupt_for_wake()
                     else:

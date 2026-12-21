@@ -102,7 +102,7 @@ def test_ping_no_probe_and_native_idle_turn_keeps_draft(terminal, hub):
     path = app.dir / "wake.sock"
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert rpc(path, PING) == {"ok": True, "alive": True, "session_id": "one", "operator_chat": True,
-                              "receipts": 1, "session_api": 1}
+                              "receipts": 1, "session_api": 2, "capabilities": wake.CAPABILITIES}
     hub.setblocking(False)
     with pytest.raises(BlockingIOError):
         hub.accept()
@@ -345,7 +345,7 @@ def test_session_snapshot_is_advisory_redacted_and_never_dispatches(terminal, hu
     app.prompt.buffer.text = "private draft"
     app._listen_for_wakes()
     path = app.dir / "wake.sock"
-    assert rpc(path, PING)["session_api"] == 1
+    assert rpc(path, PING)["session_api"] == 2
     assert rpc(path, INSPECT) == {
         "ok": True, "session_id": "one", "version": 1, "op": "session.inspect",
         "capabilities": ["session.inspect", "wake.lookup"],
@@ -407,7 +407,7 @@ def test_lookup_survives_reconnect_and_never_recreates_missing_receipts(terminal
 def test_observation_refuses_unknown_peers_versions_and_mixed_inputs(terminal, hub, monkeypatch):
     terminal._listen_for_wakes()
     path = terminal.dir / "wake.sock"
-    for invalid in (dict(INSPECT, version=True), dict(INSPECT, version=2), dict(INSPECT, message="no"),
+    for invalid in (dict(INSPECT, version=True), dict(INSPECT, version=3), dict(INSPECT, message="no"),
                     dict(LOOKUP, session_id="two"), dict(LOOKUP, requestId="../no"), dict(INSPECT, text="no"),
                     b'{"op":"session.inspect","version":2,"version":1,"session_id":"one"}'):
         assert not rpc(path, invalid)["ok"]
@@ -415,3 +415,51 @@ def test_observation_refuses_unknown_peers_versions_and_mixed_inputs(terminal, h
     assert not rpc(path, INSPECT)["ok"] and not rpc(path, LOOKUP)["ok"]
     assert not terminal._wake_pending and not terminal._chat_pending
     terminal.start_turn.assert_not_called()
+
+
+def test_isolated_managed_turn_preserves_private_history_and_editor(tmp_path, monkeypatch):
+    from fakes import FakeResponses, say
+    from freehand import session
+    from repl_driver import Driver, wait_until
+
+    with tempfile.TemporaryDirectory() as home, socket.socket(socket.AF_UNIX) as hub:
+        monkeypatch.setenv("FREEHAND_HOME", home)
+        monkeypatch.setenv("XDG_STATE_HOME", home)
+        monkeypatch.setenv("FREEHAND_PHONE_CHAT", "1")
+        endpoint = Path(home) / "agents/mobile/hub.sock"
+        endpoint.parent.mkdir(parents=True)
+        hub.bind(str(endpoint))
+        hub.listen(16)
+        fake = FakeResponses([[say("Private answer")], [say("Shared answer")], [say("Continued")]])
+        try:
+            session.save_setting("api_base", fake.url)
+            directory = session.create(tmp_path, interactive=True)
+            driver = Driver(directory, tmp_path)
+            try:
+                driver.turn("Private question")
+                driver.send("private draft")
+                wait_until(lambda: driver.app.prompt.buffer.text == "private draft")
+                path = wake.socket_path(directory)
+                req = dict(session_id=directory.name, version=2, project_id="p", ownership_revision=1)
+                enrol = dict(req, op="session.control", action="enrol", brief="public", artefacts=["a"])
+                assert rpc(path, enrol)["ok"]
+                msg = dict(req, op="session.submit", kind="work_event", text="review", requestId="a" * 32)
+                assert rpc(path, msg)["state"] == "delivered"
+                wait_until(lambda: driver.app.turns_started == 2, 3)
+                driver.wait_idle()
+                assert driver.app.prompt.buffer.text == "private draft"
+                assert len(fake.requests) == 2 and "private" not in str(fake.requests[1]["input"]).lower()
+                sent = fake.requests[1]["input"][0]["content"][0]["text"]
+                assert json.loads(sent) == dict(brief="public", artefacts=["a"], kind="work_event", text="review")
+                assert rpc(path, dict(req, op="session.control", action="release", settled=True))["ok"]
+                driver.send("\x15")
+                wait_until(lambda: not driver.app.prompt.buffer.text)
+                driver.turn("Continue privately")
+                original = str(fake.requests[2]["input"])
+                assert "Private answer" in original and "Shared answer" not in original
+            finally:
+                driver.send("\x15")
+                wait_until(lambda: not driver.app.prompt.buffer.text)
+                driver.quit()
+        finally:
+            fake.close()

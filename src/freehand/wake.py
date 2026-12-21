@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freehand import phonechat
+from freehand.session_contract import CAPABILITIES, SessionContract
 
 WAKE_SOCK_NAME = "wake.sock"
 RECOVERY_SECONDS = 5.0
@@ -228,13 +229,16 @@ class WakeServer:
 
     def __init__(self, session_dir: Path, on_wake: Callable[[dict[str, Any]], str],
                  recover: Callable[[], None] | None = None, *, on_chat: Callable[[str], str] | None = None,
-                 inspect: Callable[[], dict] | None = None) -> None:
+                 inspect: Callable[[], dict] | None = None, queue_lock=None,
+                 notify: Callable[[], None] | None = None, interrupt: Callable[[], None] | None = None) -> None:
         self.session_dir = Path(session_dir)
         self.path = socket_path(self.session_dir)
         self._on_wake = on_wake
         self._recover = recover
         self.chat = (phonechat.OwnerChat(self.session_dir.name, on_chat, inspect)
                      if on_chat and phonechat.enabled() else None)
+        self.contract: SessionContract | None = None
+        self._options = dict(lock=queue_lock, notify=notify, interrupt=interrupt)
         self._stop = threading.Event()
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
@@ -243,6 +247,19 @@ class WakeServer:
         if not hasattr(socket, "AF_UNIX"):
             return False
         self.session_dir.mkdir(parents=True, exist_ok=True)
+        if self.chat and self.chat.inspect:
+            try:
+                self.contract = SessionContract(self.session_dir, self.chat.inspect, **self._options)
+                self.chat.contract = self.contract
+            except OSError:
+                return False
+        try:
+            return self._bind()
+        finally:
+            if self._sock is None and self.contract:
+                self.contract.close()
+
+    def _bind(self) -> bool:
         # Clean up any stale socket left by an ungraceful crash only if nothing listens on it.
         if self.path.exists():
             # A connected but busy listener must never lose ownership merely because its ping timed out.
@@ -333,7 +350,7 @@ class WakeServer:
         if req.get("ping"):
             self._reply(conn, {"ok": True, "alive": True, "receipts": 1, "session_id": self.session_dir.name,
                                **({"operator_chat": True} if self.chat is not None else {}),
-                               **({"session_api": 1} if self.chat and self.chat.inspect else {})})
+                               **({"session_api": 2, "capabilities": CAPABILITIES} if self.contract else {})})
             return
         text = str(req.get("text") or "").strip()
         if not text:
@@ -397,13 +414,15 @@ class WakeServer:
         except OSError:
             pass
         if self._thread is not None:
-            self._thread.join(timeout=1.5)
+            self._thread.join(timeout=3.0)
             self._thread = None
         self._sock = None
         try:
             self.path.unlink(missing_ok=True)
         except OSError:
             pass
+        if self.contract:
+            self.contract.close()
 
 
 def _rpc(session_dir: Path, payload: dict[str, Any], *, timeout: float = 5.0) -> dict[str, Any]:

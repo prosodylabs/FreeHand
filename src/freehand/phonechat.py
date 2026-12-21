@@ -11,6 +11,8 @@ import sys
 from pathlib import Path
 from typing import Callable
 
+from freehand.session_contract import SessionContract
+
 MAX_BYTES = 16 * 1024 + 256
 _CREDENTIALS = struct.Struct("iII")
 
@@ -68,6 +70,7 @@ class OwnerChat:
         self.on_chat = on_chat
         self.seen: set[str] = set()
         self.inspect = inspect
+        self.contract: SessionContract | None = None
 
     def receive(self, conn: socket.socket, raw: bytes) -> dict:
         if len(raw) > MAX_BYTES:
@@ -76,6 +79,10 @@ class OwnerChat:
         peer = _peer(conn)
         if peer[0] <= 0 or peer[1] != os.getuid():
             raise ValueError
+        if req.get("version") == 2:
+            if self.contract is None or req.get("session_id") != self.sid or not _is_hub(peer):
+                raise ValueError
+            return self.contract.receive(req)
         if req.get("op") in ("session.inspect", "wake.lookup"):
             fields = {"op", "session_id", "version"}
             if req["op"] == "wake.lookup":
@@ -86,7 +93,8 @@ class OwnerChat:
             # Verify the terminal still owns this session, including for a receipt read.
             snapshot = self.inspect()
             if req["op"] == "session.inspect":
-                return dict(req, ok=True, capabilities=["session.inspect", "wake.lookup"], **snapshot)
+                fields = {k: snapshot[k] for k in ("busy", "draft", "pending", "readiness")}
+                return dict(req, ok=True, capabilities=["session.inspect", "wake.lookup"], **fields)
             key = req["requestId"]
             if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{32}", key):
                 raise ValueError
