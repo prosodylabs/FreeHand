@@ -118,3 +118,56 @@ assert subprocess.call([sys.executable, '-IBc', 'import sys;open(sys.argv[1], "w
         if code == 77:
             pytest.skip('No Landlock ABI 3')
         assert code == 0 and (Path(a) / 'permitted').read_text() == 'ok' and not list(Path(b).iterdir())
+
+
+def test_advice_keeps_boundaries_and_never_means_to_eof(guard, monkeypatch):
+    from types import SimpleNamespace as NS
+    calls = []
+    monkeypatch.setattr(os, 'sysconf', lambda key: 4096)
+    monkeypatch.setattr(os, 'posix_fadvise', lambda *a: calls.append(a))
+    t = NS(offset=128, shape=(1024, 2), dtype=NS(itemsize=2))
+    assert guard.release_pages(9, t) == 0 and not calls
+    t.shape = (1024, 8)
+    assert guard.release_pages(9, t) == 3 * 4096
+    assert calls == [(9, 4096, 12288, os.POSIX_FADV_DONTNEED)]
+
+
+@pytest.mark.parametrize('result', ['ok', 'enough', 'digest', 'pressure', 'copy'])
+def test_cache_reservation_after_digest_before_copy(guard, monkeypatch, result):
+    from types import SimpleNamespace as NS
+    events = []
+    src = NS(fileno=lambda: 47)
+    model = NS(spec=dict(layers=3, recurrence=dict(prelude_layers=1, coda_layers=1)))
+    members = {f'layers.{n}.mlp.{p}': f'{n}.{p}' for n in range(3) for p in ('up', 'down')}
+    members.update({'layers.0.router': 'router', 'local.mlp.up': 'local'})
+
+    def inspect(f, digest, m):
+        assert f is src and digest == 'expected' and m is model
+        if result == 'digest':
+            raise ValueError('bad digest')
+        events.append('verified')
+        return members, 42
+
+    def load(f, digest, cfg):
+        assert paged.inspect_export(f, digest, model) == (members, 42)
+        events.append('copy')
+        if result == 'copy':
+            raise RuntimeError('copy failed')
+        return 'net'
+
+    paged = NS(inspect_export=inspect, load=load)
+    monkeypatch.setattr(guard, 'release_pages', lambda fd, t: events.append(t) or 4096)
+    monkeypatch.setattr(guard, 'free_mib', lambda: 6000 if result == 'enough' or (
+        '0.down' in events and result != 'pressure') else 2500)
+    if result in ('ok', 'enough'):
+        net, metrics = guard.load_paged(paged, src, 'expected', {})
+        assert net == 'net' and metrics['ordinary_advised_bytes'] == 8192
+        expected = ['0.up', '0.down'] if result == 'ok' else []
+        assert events == ['verified', *expected, 'copy', 'router', 'local']
+        assert metrics['expert_advised_bytes'] == len(expected) * 4096
+    else:
+        with pytest.raises((ValueError, RuntimeError)):
+            guard.load_paged(paged, src, 'expected', {})
+        assert events == {'digest': [], 'pressure': ['verified', '0.up', '0.down', '2.up', '2.down'],
+                          'copy': ['verified', '0.up', '0.down', 'copy']}[result]
+    assert paged.inspect_export is inspect

@@ -2,6 +2,7 @@
 import ctypes as C
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -109,6 +110,70 @@ def read_only(path, *, weights=False):
         raise
 
 
+def free_mib():
+    # MemAvailable includes the checkpoint we have just streamed through the page cache.
+    for line in Path('/proc/meminfo').read_text().splitlines():
+        if line.startswith('MemFree:'):
+            return int(line.split()[1]) // 1024
+    raise RuntimeError('Cannot measure Jetson free memory')
+
+
+def release_pages(fd, tensor):
+    # Only clean, fully enclosed pages of this immutable checkpoint. Never evict a shared boundary page.
+    page = os.sysconf('SC_PAGE_SIZE')
+    start = (tensor.offset + page - 1) // page * page
+    end = (tensor.offset + math.prod(tensor.shape) * tensor.dtype.itemsize) // page * page
+    if end <= start:
+        return 0  # length zero would advise through EOF
+    os.posix_fadvise(fd, start, end - start, os.POSIX_FADV_DONTNEED)
+    return end - start
+
+
+def load_paged(paged, src, digest, cfg):
+    # Orin shares RAM with CUDA. Leave space for ~2 GiB of active allocations plus driver, host and
+    # transient copies. The digest touches the entire file, so advising before validation would not work.
+    target = 5120
+    inspect = paged.inspect_export
+    ordinary = []
+    stats = {}
+
+    def inspect_and_reserve(file, expected, model):
+        weights, meta = inspect(file, expected, model)
+        if file is not src or expected != digest:
+            raise ValueError('Unexpected checkpoint during reservation')
+        stats['free_before_mib'] = free_mib()
+        layers = model.spec['layers']
+        rec = model.spec['recurrence']
+        outer = [*range(rec['prelude_layers']), *range(layers - rec['coda_layers'], layers)]
+        advised = 0
+        # Sacrifice cache for single-visit layers first. Recurrent experts are visited five times.
+        for layer in outer:
+            if free_mib() >= target:
+                break
+            for part in ('up', 'down'):
+                advised += release_pages(src.fileno(), weights[f'layers.{layer}.mlp.{part}'])
+        stats.update(expert_advised_bytes=advised, free_reserved_mib=free_mib())
+        if stats['free_reserved_mib'] < target:
+            raise RuntimeError('Insufficient free RAM for protected Wren load')
+        ordinary.extend(t for k, t in weights.items()
+                        if not (k.startswith('layers.') and k.endswith(('.mlp.up', '.mlp.down'))))
+        return weights, meta
+
+    # The installed paged loader has no post-digest callback. This single-model subprocess owns it
+    # exclusively. Keep the installed validation, tensor reader, copies and arithmetic unmodified.
+    paged.inspect_export = inspect_and_reserve
+    try:
+        result = paged.load(src, digest, cfg)
+    finally:
+        paged.inspect_export = inspect
+    if not stats:
+        raise RuntimeError('Loader did not validate the checkpoint')
+    # The regular tensors have already been copied. Do not keep both copies on the shared-memory host.
+    stats['ordinary_advised_bytes'] = sum(release_pages(src.fileno(), t) for t in ordinary)
+    stats['free_loaded_mib'] = free_mib()
+    return result, stats
+
+
 def worker(lib, model, job):
     start = counters()
     if start[1:] != (0, 0):
@@ -138,6 +203,8 @@ def worker(lib, model, job):
         if kind in ('ready', 'done'):
             check(start)
             data['worker_write_bytes'] = 0
+            io = dict(line.split() for line in Path('/proc/self/io').read_text().splitlines())
+            data['worker_read_bytes'] = int(io['read_bytes:'])
         send(kind, **data)
 
     serve.send = checked_send
@@ -152,11 +219,12 @@ def worker(lib, model, job):
         raise ValueError('Unexpected Wren configuration')
     with read_only(root / 'weights.npz', weights=True) as src, torch.inference_mode():
         # Keep the installed worker's digest, reader, arithmetic and request protocol.
-        net, reader, depth, meta = paged.load(src, digest, cfg)
+        (net, reader, depth, meta), cache = load_paged(paged, src, digest, cfg)
         if meta['step'] != step or depth != dict(core_passes=5, local_passes=11):
             raise ValueError('Unexpected checkpoint or pass schedule')
         torch.cuda.synchronize()
-        serve.send('ready', version=1, model=model, job=job, load_s=time.monotonic()-serve.started, protected=True)
+        serve.send('ready', version=1, model=model, job=job, load_s=time.monotonic()-serve.started,
+                   protected=True, cache=cache)
         for line in sys.stdin:
             req = json.loads(line)
             if not serve.valid(req):
