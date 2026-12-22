@@ -2391,13 +2391,11 @@ class Interactive:
         notice = wake.Notice(str(payload.get("source") or "external"), str(payload.get("text") or "").strip(),
                              wake_id=payload.get("wake_id", ""))
         with self.queue_lock:
-            if self.busy and not self.queues_after_turn and not notice.wake_id:
-                self.queued.append(notice.display)
-                self.sent_as[notice.display] = notice.message
-                self.agent.queue_message(notice.message)
-                return "queued"
-            # Only the ACP prompt loop can claim a live wake. Never put it in an editable draft.
+            # Always persist wakes durably before acknowledging: in-memory mid-turn
+            # queues drop or strand message-bus notices on turn errors, interrupts, or restarts.
             self._wake_pending.append(notice.save(self.dir / ".state" / "wakes"))
+            if not self.stopping:
+                self._wake_paused = False
             if len(self._wake_pending) > 1 or not self._wake_ready():
                 return "queued"
         if self.prompt is not None:

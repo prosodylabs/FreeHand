@@ -29,7 +29,7 @@ from typing import Any, Callable
 from freehand import phonechat
 
 WAKE_SOCK_NAME = "wake.sock"
-RECOVERY_SECONDS = 5.0
+RECOVERY_SECONDS = 0.5
 MAX_PAYLOAD_BYTES = 256 * 1024
 
 

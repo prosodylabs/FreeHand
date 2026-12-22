@@ -243,3 +243,44 @@ def test_restore_never_replays_claimed_or_changed_tracked_body(tmp_path, short_h
             drv.quit()
     finally:
         srv.close()
+
+
+def test_busy_untracked_wake_persists_durably_across_turn_error_and_unpauses(tmp_path, short_home, monkeypatch):
+    import threading
+    gate = threading.Event()
+    srv = FakeResponses([[say('delivered after error')]])
+    session.save_setting('api_base', srv.url)
+    d = session.create(tmp_path, interactive=True)
+    monkeypatch.setattr(wake, 'RECOVERY_SECONDS', 0.1)
+    drv = Driver(d, tmp_path)
+    orig_submit = drv.app.agent.submit
+    calls = {'n': 0}
+
+    def flaky_submit(*a, **kw):
+        calls['n'] += 1
+        if calls['n'] == 1:
+            gate.wait(5)
+            return ('error', 'transient failure')
+        return orig_submit(*a, **kw)
+
+    try:
+        monkeypatch.setattr(drv.app.agent, 'submit', flaky_submit)
+        drv.send('first turn\r')
+        wait_until(lambda: drv.app.busy, 3, 'first turn busy')
+        res = wake.send_wake(d, 'bus notice while busy', source='bus:worker')
+        assert res['ok'] and res['status'] == 'queued'
+        # Must be durably persisted on disk instead of volatile in-memory queue.
+        assert list((d / '.state/wakes').glob('*.pending.json'))
+        assert not drv.app.queued
+        gate.set()
+        wait_until(lambda: len(srv.requests) == 1, 5, 'durable wake dispatched after failed busy turn')
+        drv.wait_idle()
+        assert srv.requests[0]['input'][-1]['content'][0]['text'].endswith(
+            wake.format_wake_message('bus notice while busy', source='bus:worker')
+        )
+        assert not drv.app.prompt.buffer.text
+        assert not list((d / '.state/wakes').glob('*.pending.json'))
+    finally:
+        gate.set()
+        drv.quit()
+        srv.close()
