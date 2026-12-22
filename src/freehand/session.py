@@ -561,15 +561,20 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     settings = load_settings() if settings is None else settings
     selected = (overrides or {}).get("model")
     argon = selected in subscriptions.ARGON_MODELS
-    if ((argon or selected == subscriptions.CARBON)
-            and not any(k in overrides for k in ("provider", "api_base", "api_key_env"))):
-        # A one-session pick uses the saved route without changing the default.
+    if selected and not any(k in (overrides or {}) for k in ("provider", "api_base", "api_key_env")):
+        # A one-session pick uses the saved route from model_menu without changing the default.
         from freehand import connections
+        cid = None
         if isinstance(settings.get("model_menu"), dict) and settings["model_menu"]:
             choice = connections.model_menu(settings).get(selected)
-            expected = "openrouter" if argon else "google"
-            cid = choice["connection"] if choice and choice["route"] == expected else None
-        else:
+            if choice:
+                if argon:
+                    cid = choice["connection"] if choice["route"] == "openrouter" else None
+                elif selected == subscriptions.CARBON:
+                    cid = choice["connection"] if choice["route"] == "google" else None
+                elif choice["route"] != "openrouter":
+                    cid = choice["connection"]
+        elif argon or selected == subscriptions.CARBON:
             matches = subscriptions.argon_route if argon else subscriptions.route
             cid = next((k for k, p in (settings.get("connections") or {}).items()
                         if isinstance(p, dict) and isinstance(p.get("config"), dict)
