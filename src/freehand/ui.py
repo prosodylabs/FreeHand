@@ -2380,10 +2380,32 @@ class Interactive:
             agent._cancel.set()
             agent.quota_wake.set()
 
+        def get_model() -> dict:
+            with self.queue_lock:
+                if self._wake_server is not server:
+                    raise RuntimeError("The terminal switched sessions.")
+                agent = self._managed or self.agent
+                return connections.model_info(agent)
+
+        def set_model(model: str, effort: str | None, allow_paid_fallback: bool, persist_default: bool) -> dict:
+            with self.queue_lock:
+                if self._wake_server is not server:
+                    raise RuntimeError("The terminal switched sessions.")
+                agent = self._managed or self.agent
+                self.close_wren()
+                info = connections.apply_model(
+                    agent, model, effort=effort,
+                    persist_default=persist_default, allow_paid_fallback=allow_paid_fallback,
+                )
+                self.model_menu = connections.model_menu()
+                self.renderer.server = server_name(agent.cfg)
+                return info
+
         with self.queue_lock:
             server = self._wake_server = wake.WakeServer(
                 self.dir, receive, self._recover_wakes, on_chat=lambda text: self._on_chat(server, text),
-                inspect=inspect, queue_lock=self.queue_lock, notify=self._recover_wakes, interrupt=request_interrupt)
+                inspect=inspect, queue_lock=self.queue_lock, notify=self._recover_wakes, interrupt=request_interrupt,
+                get_model=get_model, set_model=set_model)
             if not server.start():
                 return  # Only the socket owner may recover pending receipts.
             directory = self.dir / ".state" / "wakes"

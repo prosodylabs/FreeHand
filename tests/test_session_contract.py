@@ -98,3 +98,110 @@ def test_release_checks_external_holds_and_binding(writer):
     assert not call(writer, "inspect")["can_start_turn"]
     assert call(writer, "control", action="detach", **BIND)["ok"]
     assert not call(writer, "control", action="pause", **dict(BIND, project_id="elsewhere"))["ok"]
+
+
+def test_session_model_and_zero_token_set_model_contract(tmp_path):
+    assert CAPABILITIES["model_switch"] is True
+    state = {"model": "google/gemini-4-neon", "route": "google", "reasoning_effort": "xhigh", "calls": 0}
+    notified = []
+
+    def get_model():
+        return dict(state, provider="openai-chat", connection_id="neon", efforts=["low", "medium", "high", "xhigh"],
+                    subscription=True, paid_fallback=False, available_models=[])
+
+    def set_model(model, effort, allow_paid, persist_default):
+        if model == "google/gemini-4-argon" and not allow_paid:
+            raise ValueError("Paid fallback route is disallowed.")
+        state["model"] = model
+        state["route"] = "local" if model == "qwen4-35b-a3b" else "kaya"
+        state["reasoning_effort"] = effort
+        state["calls"] += 1
+        return get_model()
+
+    w = SessionContract(tmp_path, idle, notify=lambda: notified.append(1),
+                        get_model=get_model, set_model=set_model)
+    try:
+        info = call(w, "model")
+        assert info["ok"] and info["model"] == "google/gemini-4-neon" and info["route"] == "google"
+        assert call(w, "set_model", model="google/gemini-4-argon")["error"] == "Paid fallback route is disallowed."
+        # Busy session refuses switch; quota-waiting session allows switching to full local!
+        w.inspect = lambda: dict(idle(), busy=True)
+        assert call(w, "set_model", model="qwen4-35b-a3b")["error"] == "unsettled"
+        w.inspect = lambda: dict(idle(), waiting_capacity=True)
+        switched = call(w, "set_model", model="qwen4-35b-a3b")
+        assert switched["ok"] and switched["model"] == "qwen4-35b-a3b" and switched["route"] == "local"
+        assert state["calls"] == 1 and len(notified) == 1
+        events = call(w, "observe", after_seq=0)["events"]
+        assert events[-1]["kind"] == "model_changed" and events[-1]["cause"] == "qwen4-35b-a3b"
+        # Existing inspect snapshot remains strictly unchanged (no extra top-level keys).
+        w.inspect = idle
+        snap = call(w, "inspect")
+        assert snap["ok"] and "model" not in snap and snap["can_start_turn"] is True
+    finally:
+        w.close()
+
+
+def test_apply_model_switches_gemini_openai_local_kaya_zero_tokens(tmp_path, monkeypatch):
+    from freehand import connections, session
+    from freehand.runtime.agent import Agent
+
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "fh"))
+    settings = {
+        "active_connection": "neon",
+        "provider": "openai-chat",
+        "api_base": "https://openrouter.ai/api/v1",
+        "api_key_env": "OPENROUTER_API_KEY",
+        "auth": "api_key",
+        "subscription_route": "neon",
+        "model": "google/gemini-4-neon",
+        "connections": {
+            "neon": {"name": "Neon", "config": {"provider": "openai-chat", "api_base": "https://openrouter.ai/api/v1",
+                                                "api_key_env": "OPENROUTER_API_KEY",
+                                                "auth": "api_key", "subscription_route": "neon",
+                                                "model": "google/gemini-4-neon"}, "models": []},
+            "astra": {"name": "Astra", "config": {"provider": "openai-responses", "api_base": "https://api.openai.com/v1",
+                                                  "auth": "chatgpt", "subscription_route": "astra",
+                                                  "model": "gpt-6.3-astra"}, "models": []},
+            "gw": {"name": "Athena & Kaya", "config": {"provider": "openai-chat", "api_base": "http://127.0.0.1:8010/v1",
+                                                       "auth": "none", "model": "qwen4-35b-a3b"},
+                   "models": ["qwen4-35b-a3b", "deepseek-v4.1-flash"]},
+            "or": {"name": "OpenRouter", "config": {"provider": "openai-chat", "api_base": "https://openrouter.ai/api/v1",
+                                                    "auth": "api_key", "model": "google/gemini-4-argon"},
+                   "models": ["google/gemini-4-argon"]},
+        },
+        "model_menu": {
+            "google/gemini-4-neon": {"connection": "neon", "label": "Neon", "route": "google"},
+            "gpt-6.3-astra": {"connection": "astra", "label": "Astra 6.3", "route": "openai"},
+            "qwen4-35b-a3b": {"connection": "gw", "label": "Qwen 4", "route": "local"},
+            "deepseek-v4.1-flash": {"connection": "gw", "label": "DeepSeek", "route": "kaya"},
+            "google/gemini-4-argon": {"connection": "or", "label": "Argon", "route": "openrouter"},
+        },
+    }
+    session.write_settings(settings)
+    work = tmp_path / "work"
+    work.mkdir()
+    sdir = session.create(work, interactive=True, project=False)
+    agent = Agent(sdir)
+    agent.meta["quota_resume_at"] = 9999999999.0
+    before_settings = session.settings_path().read_text(encoding="utf-8")
+
+    # Paid OpenRouter route blocked by default.
+    with pytest.raises(Exception, match="Paid fallback"):
+        connections.apply_model(agent, "google/gemini-4-argon")
+
+    # Deterministic zero-token switch across all 4 native families: OpenAI -> Local -> Kaya -> Gemini.
+    for target, expected_route, expected_provider in [
+        ("gpt-6.3-astra", "openai", "openai-responses"),
+        ("qwen4-35b-a3b", "local", "openai-chat"),
+        ("deepseek-v4.1-flash", "kaya", "openai-chat"),
+        ("google/gemini-4-neon", "google", "openai-chat"),
+    ]:
+        info = connections.apply_model(agent, target, persist_default=False)
+        assert info["model"] == target
+        assert info["route"] == expected_route
+        assert info["provider"] == expected_provider
+        assert info["paid_fallback"] is False
+        disk = json.loads((sdir / "config.json").read_text(encoding="utf-8"))
+        assert disk["model"] == target and disk["openrouter_credits"] is False and disk["max_fallback_usd"] == 0
+    assert "quota_resume_at" not in agent.meta
+    assert session.settings_path().read_text(encoding="utf-8") == before_settings
