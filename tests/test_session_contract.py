@@ -205,3 +205,49 @@ def test_apply_model_switches_gemini_openai_local_kaya_zero_tokens(tmp_path, mon
         assert disk["model"] == target and disk["openrouter_credits"] is False and disk["max_fallback_usd"] == 0
     assert "quota_resume_at" not in agent.meta
     assert session.settings_path().read_text(encoding="utf-8") == before_settings
+
+
+def test_new_config_routes_non_openrouter_models_from_model_menu_when_openrouter_active(tmp_path, monkeypatch):
+    from freehand import session
+
+    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "fh"))
+    settings = {
+        "active_connection": "or",
+        "provider": "openai-chat",
+        "api_base": "https://openrouter.ai/api/v1",
+        "auth": "api_key",
+        "model": "google/gemini-4-argon",
+        "connections": {
+            "neon": {"name": "Neon", "config": {"provider": "openai-chat", "api_base": "https://openrouter.ai/api/v1",
+                                                "api_key_env": "OPENROUTER_API_KEY",
+                                                "auth": "api_key", "subscription_route": "neon",
+                                                "model": "google/gemini-4-neon"}, "models": []},
+            "astra": {"name": "Astra", "config": {"provider": "openai-responses", "api_base": "https://api.openai.com/v1",
+                                                  "auth": "chatgpt", "subscription_route": "astra",
+                                                  "model": "gpt-6.3-astra"}, "models": []},
+            "gw": {"name": "Athena & Kaya", "config": {"provider": "openai-chat", "api_base": "http://127.0.0.1:8010/v1",
+                                                       "auth": "none", "model": "qwen4-35b-a3b"},
+                   "models": ["qwen4-35b-a3b", "deepseek-v4.1-flash"]},
+            "or": {"name": "OpenRouter", "config": {"provider": "openai-chat", "api_base": "https://openrouter.ai/api/v1",
+                                                    "auth": "api_key", "model": "google/gemini-4-argon"},
+                   "models": ["google/gemini-4-argon"]},
+        },
+        "model_menu": {
+            "google/gemini-4-neon": {"connection": "neon", "label": "Neon", "route": "google"},
+            "gpt-6.3-astra": {"connection": "astra", "label": "Astra 6.3", "route": "openai"},
+            "qwen4-35b-a3b": {"connection": "gw", "label": "Qwen 4", "route": "local"},
+            "deepseek-v4.1-flash": {"connection": "gw", "label": "DeepSeek", "route": "kaya"},
+            "google/gemini-4-argon": {"connection": "or", "label": "Argon", "route": "openrouter"},
+        },
+    }
+    session.write_settings(settings)
+    for model_id, expected_conn, expected_sub in [
+        ("google/gemini-4-neon", "neon", "neon"),
+        ("gpt-6.3-astra", "astra", "astra"),
+        ("qwen4-35b-a3b", "gw", None),
+        ("deepseek-v4.1-flash", "gw", None),
+    ]:
+        cfg = session.new_config(tmp_path, interactive=False, overrides={"model": model_id, "openrouter_credits": False})
+        assert cfg["connection_id"] == expected_conn
+        assert cfg.get("subscription_route") == expected_sub
+
