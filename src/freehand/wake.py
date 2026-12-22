@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freehand import phonechat
+from freehand.session_contract import CAPABILITIES, SessionContract
 
 WAKE_SOCK_NAME = "wake.sock"
 RECOVERY_SECONDS = 0.5
@@ -227,12 +228,18 @@ class WakeServer:
     """Background Unix-socket listener bound to ``<session_dir>/wake.sock``."""
 
     def __init__(self, session_dir: Path, on_wake: Callable[[dict[str, Any]], str],
-                 recover: Callable[[], None] | None = None, *, on_chat: Callable[[str], str] | None = None) -> None:
+                 recover: Callable[[], None] | None = None, *,
+                 on_chat: Callable[[phonechat.PhoneText], str] | None = None,
+                 inspect: Callable[[], dict] | None = None, queue_lock=None,
+                 notify: Callable[[], None] | None = None, interrupt: Callable[[], None] | None = None) -> None:
         self.session_dir = Path(session_dir)
         self.path = socket_path(self.session_dir)
         self._on_wake = on_wake
         self._recover = recover
-        self.chat = phonechat.OwnerChat(self.session_dir.name, on_chat) if on_chat and phonechat.enabled() else None
+        self.chat = (phonechat.OwnerChat(self.session_dir.name, on_chat, inspect)
+                     if on_chat and phonechat.enabled() else None)
+        self.contract: SessionContract | None = None
+        self._options = dict(lock=queue_lock, notify=notify, interrupt=interrupt)
         self._stop = threading.Event()
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
@@ -241,6 +248,19 @@ class WakeServer:
         if not hasattr(socket, "AF_UNIX"):
             return False
         self.session_dir.mkdir(parents=True, exist_ok=True)
+        if self.chat and self.chat.inspect:
+            try:
+                self.contract = SessionContract(self.session_dir, self.chat.inspect, **self._options)
+                self.chat.contract = self.contract
+            except OSError:
+                return False
+        try:
+            return self._bind()
+        finally:
+            if self._sock is None and self.contract:
+                self.contract.close()
+
+    def _bind(self) -> bool:
         # Clean up any stale socket left by an ungraceful crash only if nothing listens on it.
         if self.path.exists():
             # A connected but busy listener must never lose ownership merely because its ping timed out.
@@ -294,17 +314,21 @@ class WakeServer:
 
     def _handle(self, conn: socket.socket) -> None:
         conn.settimeout(2.0)
-        chunks: list[bytes] = []
-        total = 0
-        while total < MAX_PAYLOAD_BYTES:
-            data = conn.recv(4096)
-            if not data:
+        limit = MAX_PAYLOAD_BYTES
+        frame = bytearray()
+        while True:
+            block = conn.recv(min(65536, limit + 1 - len(frame)))
+            fragment, newline, _ = block.partition(b"\n")
+            frame.extend(fragment)
+            if len(frame) > limit:
+                # Only the live hub may cross the ordinary wake limit. Check its identity again at admission.
+                if limit != MAX_PAYLOAD_BYTES or self.chat is None or not phonechat.hub_peer(conn):
+                    self._reply(conn, {"ok": False, "error": "payload too large"})
+                    return
+                limit = phonechat.MAX_IMAGE_FRAME
+            if newline or not block:
                 break
-            chunks.append(data)
-            total += len(data)
-            if b"\n" in data:
-                break
-        line = b"".join(chunks).split(b"\n", 1)[0]
+        line = bytes(frame)
         raw = line.decode("utf-8", errors="replace").strip()
         if not raw:
             self._reply(conn, {"ok": False, "error": "empty payload"})
@@ -317,18 +341,22 @@ class WakeServer:
         if not isinstance(req, dict):
             self._reply(conn, {"ok": False, "error": "payload must be an object"})
             return
-        if "op" in req:
+        if "op" in req or "images" in req or len(line) > MAX_PAYLOAD_BYTES:
             try:
                 if self.chat is None:
                     raise ValueError
                 result = self.chat.receive(conn, line)
+                if result.get("op") == "wake.lookup":
+                    result["state"] = self._lookup(result["requestId"])
             except (OSError, RuntimeError, ValueError, RecursionError):
                 result = {"ok": False, "error": "chat refused"}
-            self._reply(conn, result)
+            if result is not None:  # An accepted preview owns the connection until EOF.
+                self._reply(conn, result)
             return
         if req.get("ping"):
             self._reply(conn, {"ok": True, "alive": True, "receipts": 1, "session_id": self.session_dir.name,
-                               **({"operator_chat": True} if self.chat is not None else {})})
+                               **({"operator_chat": True, "operator_images": True} if self.chat is not None else {}),
+                               **({"session_api": 2, "capabilities": CAPABILITIES} if self.contract else {})})
             return
         text = str(req.get("text") or "").strip()
         if not text:
@@ -359,6 +387,23 @@ class WakeServer:
         except Exception as exc:  # noqa: BLE001
             self._reply(conn, {"ok": False, "error": str(exc)})
 
+    def _lookup(self, key: str) -> str:
+        # A missing receipt may be a lost history, so absence is never permission to replay.
+        path = _receipt(self.session_dir / ".state" / "wakes", key)
+        try:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size > 4096:
+                return "unknown"
+            data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=phonechat._unique_fields)
+            if (isinstance(data, dict) and data.get("wake_id") == key
+                    and isinstance(data.get("digest"), str) and re.fullmatch(r"[0-9a-f]{64}", data["digest"])
+                    and isinstance(data.get("delivered_at"), str)
+                    and data.get("session_id") == self.session_dir.name
+                    and data.get("state") in ("delivered", "claimed", "started", "failed", "completed")):
+                return data["state"]
+        except (OSError, ValueError, RecursionError):
+            pass
+        return "unknown"
+
     @staticmethod
     def _reply(conn: socket.socket, payload: dict[str, Any]) -> None:
         try:
@@ -375,13 +420,17 @@ class WakeServer:
         except OSError:
             pass
         if self._thread is not None:
-            self._thread.join(timeout=1.5)
+            self._thread.join(timeout=3.0)
             self._thread = None
         self._sock = None
+        if self.chat and self.chat.latest:
+            self.chat.latest[1].close()
         try:
             self.path.unlink(missing_ok=True)
         except OSError:
             pass
+        if self.contract:
+            self.contract.close()
 
 
 def _rpc(session_dir: Path, payload: dict[str, Any], *, timeout: float = 5.0) -> dict[str, Any]:

@@ -1,6 +1,7 @@
 """Authenticated owner turns over the terminal wake socket. Sender labels never establish authority."""
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -8,10 +9,18 @@ import socket
 import stat
 import struct
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Callable
 
+from freehand.runtime.providers import image_mime
+from freehand.session_contract import SessionContract
+
 MAX_BYTES = 16 * 1024 + 256
+MAX_IMAGE_BYTES = 1_200_000
+# Base64 expansion plus up to four separately padded data URLs and the ordinary chat envelope.
+MAX_IMAGE_FRAME = MAX_BYTES + 4 * (MAX_IMAGE_BYTES // 3) + 256
 _CREDENTIALS = struct.Struct("iII")
 
 
@@ -59,23 +68,148 @@ def _is_hub(peer: tuple[int, int]) -> bool:
         return _peer(probe) == peer and os.path.samestat(info, path.lstat())
 
 
+def hub_peer(conn: socket.socket) -> bool:
+    peer = _peer(conn)
+    return peer[0] > 0 and peer[1] == os.getuid() and _is_hub(peer)
+
+
+def _images(urls: object) -> list[tuple[str, bytes]]:
+    if not isinstance(urls, list) or not 1 <= len(urls) <= 4:
+        raise ValueError
+    result = []
+    remaining = MAX_IMAGE_BYTES
+    for url in urls:
+        if not isinstance(url, str):
+            raise ValueError
+        prefix, _, payload = url.partition(',')
+        if prefix not in ('data:image/png;base64', 'data:image/jpeg;base64'):
+            raise ValueError
+        data = base64.b64decode(payload, validate=True)
+        remaining -= len(data)
+        if (remaining < 0 or prefix != f'data:{image_mime(data)};base64'
+                or base64.b64encode(data).decode('ascii') != payload):
+            raise ValueError
+        result.append((f'Phone image {len(result) + 1}', data))
+    return result
+
+
+class Reply:
+    """One short-lived, read-only preview. A slow phone cannot block the terminal or its wake listener."""
+
+    def __init__(self) -> None:
+        self.changed = threading.Condition()
+        self.text = ""
+        self.closed = self.attached = False
+
+    def update(self, text: str) -> None:
+        with self.changed:
+            if not self.closed:
+                self.text = text[:12000]
+                self.changed.notify()
+
+    def close(self) -> None:
+        with self.changed:
+            self.closed = True
+            self.changed.notify()
+
+    def attach(self, conn: socket.socket, header: dict) -> None:
+        with self.changed:
+            if self.closed or self.attached:
+                raise ValueError
+            self.attached = True
+        client = conn.dup()
+        try:
+            threading.Thread(target=self._write, args=(client, header), daemon=True).start()
+        except RuntimeError:
+            client.close()
+            raise
+
+    def _write(self, client: socket.socket, header: dict) -> None:
+        def send(frame: dict) -> None:
+            client.sendall((json.dumps(frame, ensure_ascii=False) + "\n").encode())
+
+        previous = ""
+        deadline = time.monotonic() + 120
+        try:
+            with client:
+                client.settimeout(2)
+                send(dict(header, ok=True))
+                while time.monotonic() < deadline:
+                    with self.changed:
+                        self.changed.wait_for(lambda: self.closed or self.text != previous, 4)
+                        if self.closed:
+                            return
+                        current = self.text
+                    # A retry or a tool boundary replaces the provisional text, never the saved journal.
+                    if current == previous:
+                        send({})  # Heartbeat for the hub during a long model call.
+                        continue
+                    if not current.startswith(previous):
+                        send({"reset": True})
+                        previous = ""
+                    for i in range(len(previous), len(current), 4096):
+                        send({"delta": current[i:i + 4096]})
+                    previous = current
+        except (OSError, UnicodeError):
+            pass  # The journal is the only recovery path; never restart the turn.
+        finally:
+            self.close()
+
+
+class PhoneText(str):
+    """Unchanged inbox text. The preview is terminal metadata, never part of the prompt."""
+
+    reply: Reply
+    images: list[tuple[str, bytes]]
+    request_id: str
+
+
 class OwnerChat:
     """The wake server serialises requests; only a verified local hub may use this operation."""
 
-    def __init__(self, sid: str, on_chat: Callable[[str], str]) -> None:
+    def __init__(self, sid: str, on_chat: Callable[[PhoneText], str],
+                 inspect: Callable[[], dict] | None = None) -> None:
         self.sid = sid
         self.on_chat = on_chat
         self.seen: set[str] = set()
+        self.inspect = inspect
+        self.contract: SessionContract | None = None
+        self.latest: tuple[str, Reply] | None = None
 
-    def receive(self, conn: socket.socket, raw: bytes) -> dict:
-        if len(raw) > MAX_BYTES:
+    def receive(self, conn: socket.socket, raw: bytes) -> dict | None:
+        if len(raw) > MAX_IMAGE_FRAME:
             raise ValueError
         req = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
-        peer = _peer(conn)
-        if peer[0] <= 0 or peer[1] != os.getuid():
+        if not isinstance(req, dict) or (len(raw) > MAX_BYTES and "images" not in req):
             raise ValueError
+        if req.get("version") == 2:
+            if self.contract is None or req.get("session_id") != self.sid or not hub_peer(conn):
+                raise ValueError
+            return self.contract.receive(req)
+        if req.get("op") in ("session.inspect", "wake.lookup"):
+            fields = {"op", "session_id", "version"}
+            if req["op"] == "wake.lookup":
+                fields.add("requestId")
+            if (self.inspect is None or set(req) != fields or req["session_id"] != self.sid
+                    or type(req["version"]) is not int or req["version"] != 1 or not hub_peer(conn)):
+                raise ValueError
+            # Verify the terminal still owns this session, including for a receipt read.
+            snapshot = self.inspect()
+            if req["op"] == "session.inspect":
+                fields = {k: snapshot[k] for k in ("busy", "draft", "pending", "readiness")}
+                return dict(req, ok=True, capabilities=["session.inspect", "wake.lookup"], **fields)
+            key = req["requestId"]
+            if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{32}", key):
+                raise ValueError
+            return dict(req, ok=True)
+        if req.get("op") == "reply":
+            if (not self.latest or req != {"op": "reply", "session_id": self.sid, "requestId": self.latest[0]}
+                    or not hub_peer(conn)):
+                raise ValueError
+            self.latest[1].attach(conn, req)
+            return None
         # No 'text' field: old receivers must reject a direct turn, not dispatch it as a generic wake.
-        if (set(req) != {"op", "session_id", "requestId", "message"} or req["op"] != "chat"
+        if (req.keys() - {"images"} != {"op", "session_id", "requestId", "message"} or req["op"] != "chat"
                 or req["session_id"] != self.sid):
             raise ValueError
         key, text = req["requestId"], req["message"]
@@ -84,8 +218,15 @@ class OwnerChat:
         if (not isinstance(text, str) or not text.strip() or len(text.encode()) > 8192
                 or text.lstrip().startswith(("/", "!")) or re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", text)):
             raise ValueError
-        if not _is_hub(peer):
+        if not hub_peer(conn):
             raise ValueError
+        message = PhoneText(text)
+        message.images = _images(req["images"]) if "images" in req else []
+        message.request_id = key
         self.seen.add(key)
-        status = self.on_chat(text)
+        message.reply = Reply()
+        status = self.on_chat(message)
+        if self.latest:
+            self.latest[1].close()
+        self.latest = key, message.reply
         return {"ok": True, "session_id": self.sid, "requestId": key, "status": status}

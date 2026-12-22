@@ -45,8 +45,10 @@ from rich.text import Text
 from freehand import (__version__, brand, cli, connections, export, hooks, inputs, meter, session, style, tui,
                       usercommands, wake)
 from freehand.integrations import wren
+from freehand.phonechat import PhoneText as _PhoneText, Reply
 from freehand.runtime import auth, neon_acp, providers, subscriptions
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
+from freehand.session_contract import Turn
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
 from freehand.terminal_theme import TerminalTheme
 
@@ -1658,10 +1660,6 @@ def said_item(provider: str, text: str) -> dict[str, Any] | None:
     return None
 
 
-class _PhoneText(str):
-    """Unchanged inbox text, but never a candidate for restoration into the editable terminal draft."""
-
-
 class Interactive:
     """The input stays at the bottom while the model works in a background thread. Enter while it works sends a
     message for its next step; Esc or Ctrl-C stops the turn; Ctrl-D quits when idle."""
@@ -1709,7 +1707,8 @@ class Interactive:
         self._wake_pending: deque[wake.Notice] = deque()
         self._wake_paused = False
         self._wake_server: wake.WakeServer | None = None
-        self._chat_pending: deque[str] = deque()
+        self._chat_pending: deque[_PhoneText] = deque()
+        self._phone_reply: Reply | None = None
         self._perm_lock = threading.RLock()
         self._pending_permission: dict[str, Any] | None = None
         self.sent_as: dict[str, str] = {}       # a queued message as typed -> as the model gets it (@ expanded)
@@ -1748,6 +1747,9 @@ class Interactive:
         self.agent.observer = self.observe
         self.agent.permission_handler = self._request_permission
         self._wake_turn = wake.TurnReceipts()
+        self._managed: Agent | None = None
+        self._tools = 0
+        self._last_result: str | None = None
         self.agent.take_acp_wake = self._take_acp_wake
         self.agent.steerable = True                # someone types here: a message can steer a running response
         hooks.attach(self.agent, session_dir, self.cwd)
@@ -1762,12 +1764,21 @@ class Interactive:
         if switching:
             self._listen_for_wakes()
 
+    def _preview_for(self, message: str | None = None) -> None:
+        if self._phone_reply is not None:
+            self._phone_reply.close()
+        self._phone_reply = message.reply if isinstance(message, _PhoneText) else None
+
     def observe(self, kind: str, data: dict[str, Any]) -> None:
+        if kind in ("tool_start", "tool_end"):
+            with self.queue_lock:
+                self._tools = max(0, self._tools + (1 if kind == "tool_start" else -1))
         if kind == "delivered":
             with self.queue_lock:
-                if self.queued:
-                    self.queued.pop(0)
+                delivered = self.queued.pop(0) if self.queued else None
+                self._preview_for(delivered if delivered == data.get("text") else None)
         if kind == "agy_wake":
+            self._preview_for()
             self._wake_turn.steered_prompt_sent()
         if kind == "model_call":
             self._wake_turn.model_call()
@@ -1777,6 +1788,12 @@ class Interactive:
         elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed"):
             if not (kind == "transport_fallback" and data.get("preserve_output")):
                 self._said = ""                               # the call streams the whole reply again
+        if self._phone_reply is not None:
+            if kind == "stream" and data.get("event") == "response.output_text.delta":
+                self._phone_reply.update(self._said)
+            elif kind in ("model_call", "retry", "tool_start", "compaction_start", "transport_fallback"):
+                if kind != "transport_fallback" or not data.get("preserve_output"):
+                    self._phone_reply.update("")
         with self.hold_lock:
             if kind == "transcript_edit" and self.held is None and self.context_edited(data):
                 return
@@ -1943,7 +1960,7 @@ class Interactive:
             if self.wren:
                 self.wren.interrupt()
             else:
-                self.agent.cancel()
+                (self._managed or self.agent).cancel()
 
     def _wait_snapshot(self) -> None:
         snap = self._last_snap
@@ -2188,12 +2205,18 @@ class Interactive:
                     self._resolve_permission()
                     continue
                 with self.queue_lock:
+                    contract = self._wake_server.contract if self._wake_server else None
+                    turn = contract.take() if contract else None
+                    if turn:
+                        self.prefill = prefill
+                        self.start_turn(turn.text, [], contract_turn=turn)
+                        continue
                     chat = self._chat_pending.popleft() if self._chat_ready() else None
                     pending_wake = self._wake_pending.popleft() if not chat and self._wake_ready() else None
                 if chat is not None:
                     self.prefill = prefill
-                    self.renderer.user(chat, [])
-                    self.start_turn(chat, [])
+                    self.renderer.user(chat, [label for label, _ in chat.images])
+                    self.start_turn(chat, chat.images)
                     continue
                 if pending_wake is not None:
                     self.prefill = prefill
@@ -2326,9 +2349,41 @@ class Interactive:
                     raise wake.WakeUnavailable("The terminal switched sessions.")
                 return self._on_wake(payload)
 
+        def inspect() -> dict:
+            with self.queue_lock, self._perm_lock:
+                if self._wake_server is not server:
+                    raise RuntimeError("The terminal switched sessions.")
+                pending = len(self.queued) + len(self._chat_pending) + len(self._wake_pending)
+                if (self.stopping or self.quit_requested or self.setup_due or self.asking or self.first
+                        or self.wren or self.prompt is None or self._pending_permission is not None):
+                    readiness = "blocked"
+                elif self._wake_paused:
+                    readiness = "paused"
+                elif self.busy:
+                    readiness = "busy"
+                elif pending:
+                    readiness = "queued"
+                else:
+                    readiness = "idle"
+                draft = bool(self.prefill or (self.prompt is not None and self.prompt.buffer.text))
+                agent = self._managed or self.agent
+                waiting = isinstance(agent.meta, dict) and bool(agent.meta.get("quota_resume_at"))
+                unresolved = any((self.dir / ".state/wakes").glob("*.unconfirmed.json"))
+                return dict(readiness=readiness, busy=bool(self.busy), draft=draft, pending=pending,
+                            unresolved_effects=unresolved,
+                            outstanding_tools=self._tools, waiting_capacity=waiting, last_turn_result=self._last_result,
+                            active_turn=f"local-{self.turns_started}" if self.busy else None)
+
+        def request_interrupt() -> None:
+            # Cooperate at a turn boundary. Agent.cancel() would also kill a running command.
+            agent = self._managed or self.agent
+            agent._cancel.set()
+            agent.quota_wake.set()
+
         with self.queue_lock:
             server = self._wake_server = wake.WakeServer(
-                self.dir, receive, self._recover_wakes, on_chat=lambda text: self._on_chat(server, text))
+                self.dir, receive, self._recover_wakes, on_chat=lambda text: self._on_chat(server, text),
+                inspect=inspect, queue_lock=self.queue_lock, notify=self._recover_wakes, interrupt=request_interrupt)
             if not server.start():
                 return  # Only the socket owner may recover pending receipts.
             directory = self.dir / ".state" / "wakes"
@@ -2343,11 +2398,11 @@ class Interactive:
     def _recover_wakes(self) -> None:
         # Repeat only the UI interrupt, never the message. The prompt loop remains the sole dispatcher.
         with self.queue_lock:
-            if not (self._wake_ready() or self._chat_ready()) or self.prompt is None:
+            if not (self._wake_ready() or self._chat_ready() or self._contract_ready()) or self.prompt is None:
                 return
         self._check_interrupts()
 
-    def _on_chat(self, owner: wake.WakeServer, text: str) -> str:
+    def _on_chat(self, owner: wake.WakeServer, text: _PhoneText) -> str:
         with self.queue_lock:
             if self.wren:
                 raise RuntimeError("Jetson text completion is active; switch back to an agent first")
@@ -2359,8 +2414,9 @@ class Interactive:
                     raise RuntimeError("Permission pending")
             if len(self._chat_pending) + len(self.queued) >= 32:
                 raise RuntimeError("Queue full")
-            if self.busy and not self.queues_after_turn and not self._chat_pending:
-                message = _PhoneText(text)
+            # Steering may only consume text. Keep every attachment with its caption for a full native turn.
+            if self.busy and not self._managed and not text.images and not self.queues_after_turn and not self._chat_pending:
+                message = text
                 self.queued.append(message)
                 self.agent.queue_message(message)
                 return "queued"
@@ -2370,6 +2426,9 @@ class Interactive:
                 return "queued"
             self.prompt.interrupt_for_wake()  # end read() with the draft intact, without injecting input
             return "started"
+
+    def _contract_ready(self) -> bool:
+        return bool(self._wake_server and self._wake_server.contract and self._wake_server.contract.ready())
 
     def _chat_ready(self) -> bool:
         return bool(self._chat_pending) and not self.busy and not self.wren
@@ -2384,7 +2443,7 @@ class Interactive:
                 self.prompt.interrupt_for_permission()
                 return
         with self.queue_lock:
-            if self._wake_ready() or self._chat_ready():
+            if self._wake_ready() or self._chat_ready() or self._contract_ready():
                 self.prompt.interrupt_for_wake()
 
     def _on_wake(self, payload: dict[str, Any]) -> str:
@@ -2422,6 +2481,11 @@ class Interactive:
         self.start_turn(notice.message, [], receipt=receipt)
 
     def handle(self, text: str) -> str | None:
+        if self._managed:
+            # Local steering belongs to the private transcript, never to the shared runtime.
+            self.prefill = text
+            self.renderer.notice("Project turn running; your message is still in the editor.", "warn")
+            return None
         stripped = text.strip()
         literal = bool(text[:1].isspace())
         if not literal and stripped.startswith("!"):
@@ -2556,9 +2620,32 @@ class Interactive:
                 for c in usercommands.available(self.cwd, project=self.trusted(), taken=COMMANDS)}
         return {**COMMANDS, **mine}
 
+    def _project_agent(self, directory: Path) -> Agent:
+        # A separate transcript per enrolment. Never fork the private provider history, custom
+        # prompt, inbox, context block or ACP conversation. Keep the selected provider and policy.
+        directory.mkdir(mode=0o700, exist_ok=True)
+        cfg = dict(self.agent.cfg, project_instructions=False)
+        session._atomic_write_json(directory / "config.json", cfg)
+        (directory / "prompt.md").write_text(session.PROMPT.read_text(encoding="utf-8"), encoding="utf-8")
+        agent = Agent(directory)
+        agent.log_to_stderr = False
+        agent.permission_handler = self._request_permission
+        agent.observer = self.observe
+        hooks.attach(agent, directory, self.cwd)
+        agent.start()
+        return agent
+
     def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None, *,
-                   receipt: Path | None = None) -> None:
-        self.agent.reset_cancel()
+                   receipt: Path | None = None, contract_turn: Turn | None = None) -> None:
+        contract = self._wake_server.contract if contract_turn else None
+        if contract_turn and contract_turn.context:
+            try:
+                self._managed = self._project_agent(contract_turn.context)
+            except Exception:
+                contract.finish(contract_turn, False)
+                self.renderer.notice("Cannot open the project transcript; no input sent.", "err")
+                return
+        (self._managed or self.agent).reset_cancel()
         with self.queue_lock:
             self._wake_paused = False
             self.busy, self.stopping, self.quit_requested = True, False, False
@@ -2570,11 +2657,24 @@ class Interactive:
             unconfirmed = receipt
             finished = False
             try:
+                if self._managed:
+                    try:
+                        status, _ = self._managed.submit(text, clear_cancel=False)
+                        finished = status in ("done", "replied")
+                    except Exception:
+                        self.renderer.notice("Project turn interrupted or failed.", "warn")
+                    finally:
+                        self._managed.close_neon()
+                    return
                 message: str | None = text
                 attached = images or []
                 while message:
-                    if not self._wake_turn.run(unconfirmed, lambda: self.send(message, attached)):
-                        break
+                    self._preview_for(message)
+                    try:
+                        if not self._wake_turn.run(unconfirmed, lambda: self.send(message, attached)):
+                            break
+                    finally:
+                        self._preview_for()
                     if unconfirmed is not None:
                         try:
                             unconfirmed.unlink()
@@ -2593,6 +2693,11 @@ class Interactive:
                     finished = True
             finally:
                 with self.queue_lock:
+                    if contract_turn:
+                        contract.finish(contract_turn, finished)
+                    self._last_result = "completed" if finished else "failed"
+                    self._managed = None
+                    self._tools = 0
                     self.return_pending()
                     if unconfirmed is not None:
                         self.renderer.notice(f"Wake unconfirmed; check {unconfirmed} before retrying.", "warn")
@@ -2605,7 +2710,7 @@ class Interactive:
                     self.stopping = False
                     self.renderer.close_line()
                     self.busy = False
-                    if (self._wake_ready() or self._chat_ready()) and self.prompt is not None:
+                    if self.prompt is not None and (self._wake_ready() or self._chat_ready() or self._contract_ready()):
                         # The next read will redraw. Invalidating the closing prompt races its event loop.
                         self.prompt.interrupt_for_wake()
                     else:
@@ -2687,6 +2792,8 @@ class Interactive:
             return self.send_wren(text)
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
         before = self.agent.meta.get("output_tokens", 0), self.agent.meta.get("model_latency_s", 0)
+        request_id = text.request_id if isinstance(text, _PhoneText) and images else None
+        text = str(text)  # Keep terminal-only metadata and raw bytes out of stored input text.
         asked, at, sent = text, len(self.agent.items), time.time()
 
         def record(commit: str | None) -> None:
@@ -2724,7 +2831,8 @@ class Interactive:
                 self.agent.save_meta()
 
         try:
-            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
+            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped,
+                                                **({"request_id": request_id} if request_id else {}))
         except (Cancelled, KeyboardInterrupt):
             self.agent.tools_gate = None
             self._said = ""
