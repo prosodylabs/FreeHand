@@ -13,7 +13,7 @@ import threading
 from typing import Callable
 from uuid import uuid4
 
-CAPABILITIES = dict.fromkeys("attach submit lookup observe inspect control recover enrol release".split(), True)
+CAPABILITIES = dict.fromkeys("attach submit lookup observe inspect control recover enrol release model_switch".split(), True)
 RETAIN = 96  # Even a whole ring, plus a recovery snapshot, fits a 64 KiB reply.
 BINDING = {"project_id", "ownership_revision"}
 KINDS = ("owner_turn", "athena_guidance", "work_event")
@@ -43,12 +43,15 @@ def valid_text(value: object, limit: int) -> bool:
 
 class SessionContract:
     def __init__(self, directory: Path, inspect: Callable[[], dict], *, lock=None,
-                 notify: Callable[[], None] | None = None, interrupt: Callable[[], None] | None = None):
+                 notify: Callable[[], None] | None = None, interrupt: Callable[[], None] | None = None,
+                 get_model: Callable[[], dict] | None = None,
+                 set_model: Callable[[str, str | None, bool, bool], dict] | None = None):
         import fcntl  # The authenticated listener is Linux-only.
 
         self.sid, self.inspect = directory.name, inspect
         self.lock = lock or threading.RLock()
         self.notify, self.interrupt = notify, interrupt
+        self.get_model, self.set_model = get_model, set_model
         self.root = directory / ".state/session-contract"
         self.db: sqlite3.Connection | None = None
         self.recovery: str | None = None
@@ -205,7 +208,7 @@ class SessionContract:
             # Side effects only after the transaction commits, even when the peer drops the ACK.
             if op == "session.control" and args["action"] == "interrupt" and self.interrupt:
                 self.interrupt()
-            if self.notify and (op == "session.submit" or op == "session.recover"
+            if self.notify and (op == "session.submit" or op == "session.recover" or op == "session.set_model"
                                 or (op == "session.control" and args["action"] == "resume")):
                 self.notify()
             return dict(envelope, ok=True, **data)
@@ -237,6 +240,12 @@ class SessionContract:
                         **({"snapshot": snapshot} if gap else {}))
         elif op == "session.control":
             self._control(args, ui)
+        elif op == "session.model":
+            require(not args)
+            require(self.get_model is not None, "unsupported")
+            return self.get_model()
+        elif op == "session.set_model":
+            return self._set_model(args, ui)
         elif op == "session.recover" and args:
             require(set(args) - BINDING == {"requestId", "outcome"})
             self._check_binding(args)
@@ -307,6 +316,33 @@ class SessionContract:
                 if action in ("pause", "resume"):
                     self.db.execute("UPDATE session SET paused=?", (action == "pause",))
         self._event(action)
+
+    def _set_model(self, args: dict, ui: dict) -> dict:
+        require(self.set_model is not None, "unsupported")
+        require(set(args) - BINDING <= {"model", "reasoning_effort", "allow_paid_fallback", "persist_default"})
+        if BINDING & set(args):
+            self._check_binding(args, project=True)
+        model = args.get("model")
+        require(valid_text(model, 256))
+        effort = args.get("reasoning_effort")
+        if effort is not None:
+            require(valid_text(effort, 32))
+        allow_paid = args.get("allow_paid_fallback", False)
+        persist_default = args.get("persist_default", False)
+        require(type(allow_paid) is bool and type(persist_default) is bool)
+        snapshot = self._snapshot(ui)
+        # Allow deterministic switch even while waiting_capacity (e.g. cloud quota hit -> full local).
+        settled = not (snapshot["busy"] or snapshot["pending"] or snapshot["outstanding_tools"]
+                       or snapshot["unresolved_effects"] or self.recovery)
+        require(settled, "unsettled")
+        try:
+            result = self.set_model(model, effort, allow_paid, persist_default)
+        except Refused:
+            raise
+        except Exception as exc:
+            raise Refused(str(exc) or "model_switch_failed") from exc
+        self._event("model_changed", model)
+        return result
 
     def ready(self) -> bool:
         with self.lock:

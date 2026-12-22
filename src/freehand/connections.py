@@ -249,6 +249,92 @@ def model_menu(settings: dict | None = None) -> dict[str, dict]:
     return result
 
 
+def model_info(agent: Any, settings: dict | None = None) -> dict[str, Any]:
+    """Secret-free description of the session's active model route and configured menu choices."""
+    data = session.load_settings() if settings is None else settings
+    menu = model_menu(data)
+    cfg = agent.cfg
+    model = str(cfg.get("model") or "")
+    plan = subscriptions.route(cfg)
+    item = menu.get(model)
+    if item:
+        route = item["route"]
+    elif plan in ("neon", "astra"):
+        route = {"neon": "google", "astra": "openai"}[plan]
+    elif str(cfg.get("api_base") or "").rstrip("/") == subscriptions.OPENROUTER:
+        route = "openrouter"
+    else:
+        route = "custom"
+    paid_fallback = bool(cfg.get("openrouter_credits") or (cfg.get("max_fallback_usd") or 0) > 0)
+    available = [
+        {
+            "model": name,
+            "label": entry["label"],
+            "route": entry["route"],
+            "connection": entry["connection"],
+            "subscription": bool(entry["subscription"]),
+            "paid_fallback": entry["route"] == "openrouter",
+        }
+        for name, entry in menu.items()
+    ]
+    return {
+        "model": model,
+        "route": route,
+        "provider": cfg.get("provider"),
+        "connection_id": cfg.get("connection_id"),
+        "reasoning_effort": cfg.get("reasoning_effort"),
+        "efforts": list(session.model_efforts(cfg)),
+        "subscription": bool(plan),
+        "paid_fallback": paid_fallback,
+        "available_models": available,
+    }
+
+
+def apply_model(agent: Any, model: str, *, effort: str | None = None,
+                persist_default: bool = False, allow_paid_fallback: bool = False) -> dict[str, Any]:
+    """Deterministically switch a session's model/route with zero LLM tokens."""
+    with agent._session_lock(), session._settings_lock():
+        agent.sync()
+        data = materialize(session.read_settings())
+        choice = model_menu(data).get(model)
+        require(choice, "That model is no longer in the menu. Open the picker again.")
+        if choice["route"] == "openrouter" and not allow_paid_fallback:
+            raise WorkbenchError("Paid fallback route is disallowed.")
+        activate(data, choice["connection"])
+        data["model"] = model
+        session.sync_connection(data)
+        fresh = session.new_config(Path(agent.cfg["workdir"]), interactive=True, settings=data)
+        if choice["subscription"]:
+            require(subscriptions.route(fresh), "The subscription connection has changed. Check its settings.")
+        fresh.update(session.model_changes(fresh, model))
+        if effort is not None:
+            offered = session.model_efforts(fresh)
+            require(offered and effort in offered, f"Unsupported reasoning effort for {model}.")
+            fresh["reasoning_effort"] = effort
+        if not allow_paid_fallback:
+            fresh["openrouter_credits"] = False
+            fresh["max_fallback_usd"] = 0
+        path = agent.h / "config.json"
+        disk = json.loads(path.read_text(encoding="utf-8"))
+        keys = (*session.CONNECTION_SETTINGS, "accounts", "model_defaults", "connection_id",
+                "reasoning_effort", "context_window", "openrouter_credits", "max_fallback_usd")
+        if subscriptions.route(fresh) != "neon":
+            agent.close_neon()
+        if agent.provider.name != fresh["provider"]:
+            agent.switch_api(model, fresh["provider"])
+        for target in (disk, agent.cfg):
+            for key in keys:
+                target.pop(key, None)
+                if key in fresh:
+                    target[key] = fresh[key]
+        if isinstance(agent.meta, dict) and agent.meta.get("quota_resume_at"):
+            agent.meta.pop("quota_resume_at", None)
+        session._atomic_write_json(path, disk)
+        if persist_default:
+            session.write_settings(data)
+        return model_info(agent, data)
+
+
 def choose_model(agent: Any, model: str) -> None:
     """Use the saved route in this session and as the default. Keep session-only settings such as credits."""
     with agent._session_lock(), session._settings_lock():

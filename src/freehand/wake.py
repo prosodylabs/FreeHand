@@ -231,7 +231,9 @@ class WakeServer:
                  recover: Callable[[], None] | None = None, *,
                  on_chat: Callable[[phonechat.PhoneText], str] | None = None,
                  inspect: Callable[[], dict] | None = None, queue_lock=None,
-                 notify: Callable[[], None] | None = None, interrupt: Callable[[], None] | None = None) -> None:
+                 notify: Callable[[], None] | None = None, interrupt: Callable[[], None] | None = None,
+                 get_model: Callable[[], dict] | None = None,
+                 set_model: Callable[[str, str | None, bool, bool], dict] | None = None) -> None:
         self.session_dir = Path(session_dir)
         self.path = socket_path(self.session_dir)
         self._on_wake = on_wake
@@ -239,7 +241,8 @@ class WakeServer:
         self.chat = (phonechat.OwnerChat(self.session_dir.name, on_chat, inspect)
                      if on_chat and phonechat.enabled() else None)
         self.contract: SessionContract | None = None
-        self._options = dict(lock=queue_lock, notify=notify, interrupt=interrupt)
+        self._options = dict(lock=queue_lock, notify=notify, interrupt=interrupt,
+                             get_model=get_model, set_model=set_model)
         self._stop = threading.Event()
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
