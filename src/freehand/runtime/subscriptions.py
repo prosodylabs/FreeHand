@@ -897,6 +897,24 @@ def _has_agy_conversation_db(home: str, cid: Any) -> bool:
     return not db.is_symlink() and db.is_file()
 
 
+def _agy_db_stamp(home: str, cid: Any) -> tuple[int, int] | None:
+    if not isinstance(cid, str) or cid in (".", "..") or not _SAFE_CID.fullmatch(cid):
+        return None
+    conv_dir = _agy_data_dir(home) / "conversations"
+    db = conv_dir / f"{cid}.db"
+    if conv_dir.is_symlink() or db.is_symlink() or not db.is_file():
+        return None
+    try:
+        st = db.stat()
+        wal = conv_dir / f"{cid}.db-wal"
+        if not wal.is_symlink() and wal.is_file():
+            wst = wal.stat()
+            return (max(st.st_mtime_ns, wst.st_mtime_ns), st.st_size + wst.st_size)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def _parse_banner_reset(match: re.Match[str] | None) -> float | None:
     if not match:
         return None
@@ -913,6 +931,17 @@ def _midturn_continue_blocks() -> list[dict[str, Any]]:
             "Continue from where the previous Antigravity subscription profile reached its quota limit mid-turn. "
             "Your earlier steps and tool results are in the conversation above; do not repeat already-completed "
             "workspace changes."
+        ),
+    }]
+
+
+def _midturn_resume_blocks(reason: str) -> list[dict[str, Any]]:
+    return [{
+        "type": "text",
+        "text": (
+            f"Continue from where the Antigravity ACP stream {reason} mid-turn. "
+            "Your earlier steps, tool calls, and results are preserved in the conversation above; "
+            "do not repeat already-completed workspace changes or external actions."
         ),
     }]
 
@@ -1011,6 +1040,8 @@ def neon(agent: Any) -> str | None:
     rolled_homes: set[str] = set()
     banner_unconfirmed_homes: set[str] = set()
     continue_from: tuple[str, str] | None = None
+    continue_reason: str = "quota"
+    transient_recoveries = 0
     pending_home: str | None = None
     prior_reply_parts: list[str] = []
     turn_counted = False
@@ -1156,12 +1187,14 @@ def neon(agent: Any) -> str | None:
         start = time.monotonic()
         if transport == "acp":
             if continue_from is not None:
-                blocks = _midturn_continue_blocks()
+                blocks = (_midturn_continue_blocks() if continue_reason == "quota"
+                          else _midturn_resume_blocks(continue_reason))
                 fallback_blocks = None  # Never fall back to session/new after workspace actions started.
             else:
                 prefix = extra_prefix if (resume or fork_from) else handoff
                 blocks = _acp_blocks(last_item, prefix=prefix)
                 fallback_blocks = _acp_blocks(last_item, prefix=handoff) if (resume or fork_from) else None
+            pre_db_stamp = _agy_db_stamp(home, resume) if resume else None
             try:
                 result = _acp(agent, home, model_id, mode, resume, fork_from, blocks, fallback_blocks=fallback_blocks)
             except neon_acp.ProtocolError as exc:
@@ -1180,6 +1213,7 @@ def neon(agent: Any) -> str | None:
                         nxt = _peek_profile()
                         if nxt is not None:
                             continue_from = (home, cid)
+                            continue_reason = "quota"
                             pending_home = nxt
                             agent.observe("transport_fallback",
                                           message="Antigravity profile hit quota mid-turn; switching to another "
@@ -1188,8 +1222,34 @@ def neon(agent: Any) -> str | None:
                             continue
                         if not banner_unconfirmed_homes and not credits_enabled(agent.cfg):
                             continue_from = (home, cid)
+                            continue_reason = "quota"
                             continue
                         _save_agy_conversation(agent, home, cid)
+                cid = exc.conversation_id or (continue_from[1] if continue_from else "")
+                post_db_stamp = _agy_db_stamp(home, cid) if (exc.timed_out or exc.disconnected) else None
+                turn_persisted = (
+                    post_db_stamp is not None
+                    and (pre_db_stamp is None or post_db_stamp != pre_db_stamp
+                         or exc.mutated or bool(exc.partial_text) or continue_from is not None)
+                )
+                if (exc.timed_out or exc.disconnected) and not exc.quota_exhausted and turn_persisted:
+                    _record_agy_tools(agent, exc.tools)
+                    reason_label = "timed out" if exc.timed_out else "disconnected"
+                    if transient_recoveries < 1 and not exc.has_children and not exc.has_wakes:
+                        transient_recoveries += 1
+                        neon_acp.close(agent)
+                        if exc.partial_text:
+                            prior_reply_parts.append(exc.partial_text)
+                        continue_from = (home, cid)
+                        continue_reason = reason_label
+                        pending_home = home
+                        agent.journal("agy_acp_recover", reason=reason_label, conversation_id=cid)
+                        agent.observe("transport_fallback",
+                                      message=f"Antigravity ACP {reason_label} mid-turn; resuming saved "
+                                              "conversation without replaying completed steps.",
+                                      preserve_output=True)
+                        continue
+                    _save_agy_conversation(agent, home, cid)
                 if cross_profile and not exc.mutated and continue_from is None and fallback_blocks is not None:
                     # Cross-profile trajectory rejected before any workspace mutation: start fresh with handoff.
                     neon_acp.close(agent)
@@ -1270,6 +1330,7 @@ def neon(agent: Any) -> str | None:
                         if pre_text:
                             prior_reply_parts.append(pre_text)
                         continue_from = (home, cid)
+                        continue_reason = "quota"
                         pending_home = nxt
                         agent.observe("transport_fallback",
                                       message="Antigravity profile hit quota mid-turn; switching to another "
@@ -1280,6 +1341,7 @@ def neon(agent: Any) -> str | None:
                         if pre_text:
                             prior_reply_parts.append(pre_text)
                         continue_from = (home, cid)
+                        continue_reason = "quota"
                         continue
                     _save_agy_conversation(agent, home, cid)
             raise AntigravityError(f"{quota_banner.group().strip()} Check the workspace before retrying. "

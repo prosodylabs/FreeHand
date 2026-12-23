@@ -183,6 +183,64 @@ for line in sys.stdin:
             if prompt == "native-quota":
                 send(id=req["id"], error=dict(code=429, message="RESOURCE_EXHAUSTED: quota exceeded"))
                 continue
+        if prompt == "spawn-command":
+            import subprocess, time
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"])
+            try:
+                (home / "waiting").touch()
+                while not (home / "release").exists():
+                    time.sleep(0.02)
+            finally:
+                child.terminate()
+                try:
+                    child.wait(timeout=3)
+                except Exception:
+                    child.kill()
+        if prompt == "write_db_and_reply":
+            import sqlite3
+            conv_dir = home / ".gemini" / "antigravity-cli" / "conversations"
+            conv_dir.mkdir(parents=True, exist_ok=True)
+            with sqlite3.connect(str(conv_dir / f"{sid}.db")) as con:
+                con.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, label TEXT)")
+                con.execute("INSERT INTO steps (label) VALUES (?)", ("turn1",))
+        if prompt == "silent_disconnect_no_db_write":
+            break
+        if prompt.strip().endswith("timeout_after_db") or (
+                (home / "timeout_on_continue").exists() and "Continue from where" in prompt):
+            import sqlite3
+            update("agent_message_chunk", content=text("Partial before timeout."))
+            update("tool_call", toolCallId="mut-timeout", kind="edit", title="Edit before timeout",
+                   status="completed", content=[dict(type="diff", path="work.py", oldText="a\\n", newText="b\\n")])
+            conv_dir = home / ".gemini" / "antigravity-cli" / "conversations"
+            conv_dir.mkdir(parents=True, exist_ok=True)
+            with sqlite3.connect(str(conv_dir / f"{sid}.db")) as con:
+                con.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, label TEXT)")
+                con.execute("INSERT INTO steps (label) VALUES (?)", ("timeout-step",))
+            (home / "stalled").touch()
+            continue
+        if prompt.strip().endswith("disconnect_after_db") or (
+                (home / "disconnect_on_continue").exists() and "Continue from where" in prompt):
+            import sqlite3
+            update("agent_message_chunk", content=text("Partial before drop."))
+            update("tool_call", toolCallId="mut-drop", kind="edit", title="Edit before drop",
+                   status="completed", content=[dict(type="diff", path="work.py", oldText="a\\n", newText="c\\n")])
+            conv_dir = home / ".gemini" / "antigravity-cli" / "conversations"
+            conv_dir.mkdir(parents=True, exist_ok=True)
+            with sqlite3.connect(str(conv_dir / f"{sid}.db")) as con:
+                con.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, label TEXT)")
+                con.execute("INSERT INTO steps (label) VALUES (?)", ("drop-step",))
+            break
+        if prompt.strip().endswith("quota_drop_after_db"):
+            import sqlite3
+            update("tool_call", toolCallId="mut-qdrop", kind="edit", title="Edit before quota drop",
+                   status="completed", content=[dict(type="diff", path="work.py", oldText="a\\n", newText="q\\n")])
+            conv_dir = home / ".gemini" / "antigravity-cli" / "conversations"
+            conv_dir.mkdir(parents=True, exist_ok=True)
+            with sqlite3.connect(str(conv_dir / f"{sid}.db")) as con:
+                con.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, label TEXT)")
+                con.execute("INSERT INTO steps (label) VALUES (?)", ("quota-drop-step",))
+            print("RESOURCE_EXHAUSTED: quota exceeded", file=sys.stderr, flush=True)
+            break
         if prompt == "hang":
             continue
         if prompt == "disconnect":
@@ -1619,3 +1677,244 @@ def test_midturn_banner_chains_across_three_profiles(neon, tmp_path, monkeypatch
     assert any(r["method"] == "session/resume" and r["params"]["sessionId"] == "conversation-first"
                for r in p3_records)
     assert not any(r["method"] == "session/new" for r in p3_records)
+
+
+def _write_parent_steps_db(home: Path, cid: str, rows: list[tuple[int, int, int, int]]) -> Path:
+    conv_dir = home / ".gemini" / "antigravity-cli" / "conversations"
+    conv_dir.mkdir(parents=True, exist_ok=True)
+    db_path = conv_dir / f"{cid}.db"
+    with sqlite3.connect(str(db_path)) as con:
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS steps ("
+            "idx INTEGER PRIMARY KEY, step_type INTEGER, step_format INTEGER, status INTEGER)"
+        )
+        con.execute("DELETE FROM steps")
+        con.executemany("INSERT INTO steps (idx, step_type, step_format, status) VALUES (?, ?, ?, ?)", rows)
+    return db_path
+
+
+def test_parent_running_step_extends_silent_acp_wait(neon):
+    a, homes, _ = neon
+    a.cfg["stream_idle_timeout_ms"] = 600
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(a.submit, "native-wait")
+        try:
+            wait_until(lambda: (homes[0] / "waiting").exists(), 4, "waiting marker")
+            _write_parent_steps_db(homes[0], "conversation-first", [(10, 132, 0, 2)])
+            # Exceed two full idle windows while silent; running_step keeps the stream alive.
+            wait_until(
+                lambda: any(
+                    json.loads(ln).get("kind") == "agy_active_wait"
+                    and json.loads(ln).get("reason") == "running_step"
+                    for ln in (a.h / "log/journal.jsonl").read_text().splitlines()
+                ) if (a.h / "log/journal.jsonl").exists() else False,
+                4,
+                "agy_active_wait journal",
+            )
+            assert not fut.done()
+            (homes[0] / "release").touch()
+            assert fut.result(timeout=6) == ("replied", "answer")
+        finally:
+            (homes[0] / "release").touch()
+    events = (homes[0] / "events").read_text().splitlines()
+    assert events.count("session/prompt") == 1
+    assert "session/cancel" not in events
+
+
+def test_child_progress_active_wait_boundaries(tmp_path, monkeypatch):
+    clock = 1_800_000_000.0
+    monkeypatch.setattr(neon_acp.time, "time", lambda: clock)
+    cid = "conv-active-1"
+    # Pre-existing running step (e.g. passive watch from prior turn) must NOT extend a new turn.
+    db_path = _write_parent_steps_db(tmp_path, cid, [(1, 132, 0, 2)])
+    os.utime(db_path, (clock - 5, clock - 5))
+    watch = neon_acp._ChildProgress(str(tmp_path), cid)
+    assert watch.active_wait(300.0) == (0.0, None)
+
+    # Planner / UserInput / Checkpoint / SystemMessage running steps must NOT extend.
+    clock += 10
+    _write_parent_steps_db(tmp_path, cid, [(1, 132, 0, 2), (2, 14, 0, 2), (3, 15, 0, 2),
+                                           (4, 23, 0, 2), (5, 101, 0, 2)])
+    os.utime(db_path, (clock, clock))
+    assert watch.active_wait(300.0) == (0.0, None)
+
+    # New tool/command running step (132, status=2) extends up to timeout, bounded by max_wait_s.
+    _write_parent_steps_db(tmp_path, cid, [(1, 132, 0, 2), (6, 132, 0, 2)])
+    os.utime(db_path, (clock, clock))
+    assert watch.active_wait(300.0, max_wait_s=7200.0) == (300.0, "running_step")
+    assert watch.active_wait(300.0, max_wait_s=20.0) == (10.0, "running_step")
+
+    # Stale DB mtime older than turn start is ignored.
+    os.utime(db_path, (watch.started - 5, watch.started - 5))
+    assert watch.active_wait(300.0) == (0.0, None)
+
+    # Once the step finishes (status=3), running_step stops extending.
+    _write_parent_steps_db(tmp_path, cid, [(1, 132, 0, 2), (6, 132, 0, 3)])
+    os.utime(db_path, (clock, clock))
+    assert watch.active_wait(300.0) == (0.0, None)
+
+    # Advancing parent task log extends once per growth, then stops when quiet.
+    tasks_dir = tmp_path / ".gemini" / "antigravity-cli" / "brain" / cid / ".system_generated" / "tasks"
+    tasks_dir.mkdir(parents=True)
+    tlog = tasks_dir / "task-6.log"
+    tlog.write_text("line 1\n", encoding="utf-8")
+    clock += 100
+    os.utime(tlog, (clock, clock))
+    assert watch.active_wait(300.0) == (300.0, "task_log")
+    # Without new writes, the same stamp does not re-extend.
+    assert watch.active_wait(300.0) == (0.0, None)
+    # Symlinked task logs are ignored.
+    real_other = tmp_path / "other.log"
+    real_other.write_text("x\n", encoding="utf-8")
+    link_log = tasks_dir / "task-9.log"
+    link_log.symlink_to(real_other)
+    os.utime(real_other, (clock + 5, clock + 5))
+    assert watch.active_wait(300.0) == (0.0, None)
+
+    # Wall-clock cap stops all active-wait extensions.
+    _write_parent_steps_db(tmp_path, cid, [(6, 132, 0, 2)])
+    os.utime(db_path, (clock, clock))
+    clock = watch.started + 7201
+    assert watch.active_wait(300.0, max_wait_s=7200.0) == (0.0, None)
+
+
+def test_active_command_child_extends_wait_and_cancel_still_aborts(neon, monkeypatch):
+    # Verify MCP helper classifier directly.
+    assert neon_acp._is_idle_mcp_helper_argv(["python3", "/usr/local/bin/agy-shell-mcp.py"])
+    assert not neon_acp._is_idle_mcp_helper_argv(["bash", "-lc", "sleep 60"])
+
+    a, homes, _ = neon
+    a.cfg["stream_idle_timeout_ms"] = 600
+    # 1. Live non-MCP child command keeps silent ACP turn alive and finishes cleanly.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(a.submit, "spawn-command")
+        try:
+            wait_until(lambda: (homes[0] / "waiting").exists(), 4, "spawn-command waiting")
+            wait_until(
+                lambda: any(
+                    json.loads(ln).get("kind") == "agy_active_wait"
+                    and json.loads(ln).get("reason") == "running_command"
+                    for ln in (a.h / "log/journal.jsonl").read_text().splitlines()
+                ) if (a.h / "log/journal.jsonl").exists() else False,
+                4,
+                "running_command active wait",
+            )
+            assert not fut.done()
+            (homes[0] / "release").touch()
+            assert fut.result(timeout=6) == ("replied", "answer")
+        finally:
+            (homes[0] / "release").touch()
+
+    # 2. Manual cancel still interrupts immediately during an active wait.
+    (homes[0] / "waiting").unlink(missing_ok=True)
+    (homes[0] / "release").unlink(missing_ok=True)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(a.submit, "spawn-command")
+        try:
+            wait_until(lambda: (homes[0] / "waiting").exists(), 4, "second spawn-command waiting")
+            a.cancel()
+            with pytest.raises(agent.Cancelled):
+                fut.result(timeout=6)
+        finally:
+            (homes[0] / "release").touch()
+
+
+def test_midturn_acp_timeout_recovers_via_resume_and_keeps_queued_user_turn(neon_terminal):
+    drv, home = neon_terminal
+    app = drv.app
+    app.agent.cfg["mid_turn_steering"] = "off"
+    app.agent.cfg["stream_idle_timeout_ms"] = 700
+    drv.send("timeout_after_db\r")
+    wait_until(lambda: (home / "stalled").exists(), 4, "initial ACP stall")
+    drv.send("queued follow-up\r")
+    wait_until(lambda: "queued follow-up" in app.queued, 4, "queued follow-up")
+    drv.wait_idle(timeout=15)
+
+    assert "Not sent:" not in drv.out
+    assert not app.prompt.buffer.text
+    records = [json.loads(ln) for ln in (home / "meta.jsonl").read_text().splitlines()]
+    methods = [r["method"] for r in records]
+    assert methods.count("session/new") == 1
+    assert any(r["method"] == "session/resume" and r["params"]["sessionId"] == "conversation-first" for r in records)
+    prompts = [r["params"]["prompt"][0]["text"] for r in records if r["method"] == "session/prompt"]
+    assert len(prompts) == 3
+    assert prompts[0].endswith("timeout_after_db")
+    assert "timed out mid-turn" in prompts[1] and "timeout_after_db" not in prompts[1]
+    assert prompts[2] == "queued follow-up"
+
+    assistant_replies = [it["content"] for it in app.agent.items if it.get("role") == "assistant"]
+    assert assistant_replies == ["Partial before timeout.\n\nanswer", "answer"]
+    journal = [json.loads(ln) for ln in (app.agent.h / "log/journal.jsonl").read_text().splitlines()]
+    assert any(e["kind"] == "agy_acp_recover" and e.get("reason") == "timed out" for e in journal)
+    assert any(e["kind"] == "agy_tool" and e.get("title") == "Edit before timeout" for e in journal)
+
+
+def test_midturn_acp_disconnect_recovers_once_and_bounds_retries(neon):
+    a, homes, _ = neon
+    observed = []
+    a.observer = lambda kind, data: observed.append((kind, data))
+
+    # 1. Single mid-turn disconnect with persisted DB recovers transparently via session/resume.
+    status, reply = a.submit("disconnect_after_db")
+    assert status == "replied" and reply == "Partial before drop.\n\nanswer"
+    assert a.meta["turn"] == 1
+    assert a.meta["antigravity"]["id"] == "conversation-first"
+    assert any(k == "transport_fallback" and d.get("preserve_output") for k, d in observed)
+    journal = [json.loads(ln) for ln in (a.h / "log/journal.jsonl").read_text().splitlines()]
+    assert any(e["kind"] == "agy_acp_recover" and e.get("reason") == "disconnected" for e in journal)
+    assert any(e["kind"] == "agy_tool" and e.get("title") == "Edit before drop" for e in journal)
+
+    # 2. If the resumed attempt also disconnects, stop after 1 recovery and preserve cid for next turn.
+    (homes[0] / "disconnect_on_continue").touch()
+    st2, err2 = a.submit("disconnect_after_db")
+    assert st2 == "error" and "disconnected" in err2.lower()
+    assert a.meta["antigravity"]["id"] == "conversation-first"
+    # Removing the fault lets the next user turn resume conversation-first natively.
+    (homes[0] / "disconnect_on_continue").unlink()
+    assert a.submit("continue") == ("replied", "answer")
+    records = [json.loads(ln) for ln in (homes[0] / "meta.jsonl").read_text().splitlines()]
+    assert [r["method"] for r in records].count("session/new") == 1
+
+
+def test_midturn_acp_recovery_safety_gates(neon, monkeypatch):
+    a, homes, remaining = neon
+    monkeypatch.setattr(subs, "login_status", lambda h: (True, subs.cooldowns.account_key("neon", h)))
+
+    # 1. Running native child prevents automatic recovery (fail closed, preserve cid).
+    NativeWorker(homes[0], parent="conversation-first", state="RUNNING")
+    st, err = a.submit("disconnect_after_db")
+    assert st == "error" and "disconnected" in err.lower()
+    assert a.meta["antigravity"]["id"] == "conversation-first"
+    records = [json.loads(ln) for ln in (homes[0] / "meta.jsonl").read_text().splitlines()]
+    assert not any(r["method"] == "session/resume" for r in records)
+
+    # Clean native child index for next gates.
+    (homes[0] / ".gemini/antigravity-cli/conversation_summaries.db").unlink()
+    a.close_neon()
+    a.meta.pop("antigravity", None)
+    (homes[0] / "meta.jsonl").unlink()
+    (homes[0] / "events").unlink()
+
+    # 2. Turn 2 disconnect BEFORE writing to the existing Turn 1 DB must NOT send a blind "Continue" prompt.
+    assert a.submit("write_db_and_reply") == ("replied", "answer")
+    st2, err2 = a.submit("silent_disconnect_no_db_write")
+    assert st2 == "error" and "disconnected" in err2.lower()
+    records2 = [json.loads(ln) for ln in (homes[0] / "meta.jsonl").read_text().splitlines()]
+    assert not any(
+        r["method"] == "session/prompt" and "Continue from where" in r["params"]["prompt"][0]["text"]
+        for r in records2
+    )
+
+    # 3. Quota-exhausted disconnect with all profiles exhausted (credits on) must NOT trigger transient same-profile retry.
+    a.close_neon()
+    a.meta.pop("antigravity", None)
+    a.agy_balances.clear()
+    remaining[homes[1]] = 0
+    (homes[0] / "meta.jsonl").unlink()
+    st3, err3 = a.submit("quota_drop_after_db")
+    assert st3 == "error"
+    records3 = [json.loads(ln) for ln in (homes[0] / "meta.jsonl").read_text().splitlines()]
+    assert not any(
+        r["method"] == "session/prompt" and "disconnected mid-turn" in r["params"]["prompt"][0]["text"]
+        for r in records3
+    )

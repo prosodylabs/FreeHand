@@ -44,7 +44,9 @@ class ProtocolError(Exception):
     def __init__(self, message: str, *, code: int | None = None, detail: str = "",
                  mutated: bool = False, quota_exhausted: bool = False,
                  conversation_id: str = "", tools: list[dict] | None = None,
-                 has_children: bool = False, has_wakes: bool = False) -> None:
+                 has_children: bool = False, has_wakes: bool = False,
+                 timed_out: bool = False, disconnected: bool = False,
+                 partial_text: str = "") -> None:
         super().__init__(message)
         self.code = code
         self.detail = detail
@@ -54,6 +56,9 @@ class ProtocolError(Exception):
         self.tools = list(tools) if tools else []
         self.has_children = has_children
         self.has_wakes = has_wakes
+        self.timed_out = timed_out
+        self.disconnected = disconnected
+        self.partial_text = partial_text
 
 
 def _is_quota_error(code: int | None, detail: str, message: str, stderr_tail: collections.deque) -> bool:
@@ -277,14 +282,97 @@ def _usage(data: dict) -> dict[str, int]:
     return out
 
 
-class _ChildProgress:
-    """ACP streams the parent only. Check native children locally when that stream falls silent."""
+_SAFE_CID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_MCP_HELPER_RE = re.compile(r"(?:^|/)(?:[^/\s]*mcp[^/\s]*)(?:\.py)?$", re.I)
 
-    def __init__(self, home: str, parent: str) -> None:
+
+def _proc_children(pid: int) -> list[int]:
+    task_dir = Path("/proc") / str(pid) / "task"
+    if not task_dir.is_dir():
+        return []
+    found: list[int] = []
+    seen: set[int] = set()
+    try:
+        for tid in task_dir.iterdir():
+            try:
+                raw = (tid / "children").read_text(encoding="ascii", errors="ignore").split()
+            except OSError:
+                continue
+            for token in raw:
+                if token.isdecimal():
+                    cid = int(token)
+                    if cid not in seen:
+                        seen.add(cid)
+                        found.append(cid)
+    except OSError:
+        return []
+    return found
+
+
+def _is_idle_mcp_helper_argv(argv: list[str]) -> bool:
+    if not argv:
+        return False
+    return any(_MCP_HELPER_RE.search(arg) for arg in argv[:3])
+
+
+def _is_idle_mcp_helper(pid: int) -> bool:
+    try:
+        raw = (Path("/proc") / str(pid) / "cmdline").read_bytes()
+    except OSError:
+        return False
+    argv = [part.decode("utf-8", errors="ignore") for part in raw.split(b"\0") if part]
+    return _is_idle_mcp_helper_argv(argv)
+
+
+def _active_command_children(pid: int | None) -> set[int]:
+    """Return live non-MCP child command PIDs executing under the ACP process (Linux /proc)."""
+    if not pid or pid <= 1 or os.name != "posix" or not Path("/proc").is_dir():
+        return set()
+    uid = os.getuid()
+    queue_pids: collections.deque[tuple[int, int]] = collections.deque((c, 1) for c in _proc_children(pid))
+    visited: set[int] = {pid}
+    active: set[int] = set()
+    budget = 64
+    while queue_pids and budget > 0:
+        cid, depth = queue_pids.popleft()
+        if cid in visited or cid <= 1:
+            continue
+        visited.add(cid)
+        budget -= 1
+        proc_dir = Path("/proc") / str(cid)
+        try:
+            if proc_dir.stat().st_uid != uid:
+                continue
+            stat_text = (proc_dir / "stat").read_text(encoding="ascii", errors="ignore")
+            state = stat_text.rsplit(")", 1)[1].split()[0]
+        except (OSError, IndexError):
+            continue
+        if state in ("Z", "X", "x"):
+            continue
+        if depth == 1 and _is_idle_mcp_helper(cid):
+            for grand in _proc_children(cid):
+                queue_pids.append((grand, depth + 1))
+            continue
+        active.add(cid)
+    return active
+
+
+def _has_active_command_child(pid: int | None, *, ignore_pids: frozenset[int] | set[int] = frozenset()) -> bool:
+    """Detect live non-MCP child commands started during this turn under the ACP process."""
+    return bool(_active_command_children(pid) - set(ignore_pids))
+
+
+class _ChildProgress:
+    """ACP streams the parent only. Check native children and local running tasks when silent."""
+
+    def __init__(self, home: str, parent: str, *, proc_pid: int | None = None) -> None:
         self.root = (Path(home) if home else Path.home()) / ".gemini" / "antigravity-cli"
         self.parent = parent
         self.started = time.time()
         self.steps: dict[str, int] = {}
+        self._task_stamps: dict[str, tuple[int, int]] = {}
+        self._initial_running_steps: set[int] = self._query_parent_running_steps(check_fresh=False)
+        self._initial_child_pids: set[int] = _active_command_children(proc_pid)
 
     def _children(self) -> list[str]:
         # The summary index can lag or stay RUNNING after cancellation. Use it only to establish ownership.
@@ -327,6 +415,74 @@ class _ChildProgress:
         self.steps[cid] = index
         return stamp.st_mtime
 
+    def _query_parent_running_steps(self, *, check_fresh: bool = True) -> set[int]:
+        if not isinstance(self.parent, str) or not _SAFE_CID.fullmatch(self.parent):
+            return set()
+        conv_dir = self.root / "conversations"
+        db_path = conv_dir / f"{self.parent}.db"
+        if self.root.is_symlink() or conv_dir.is_symlink() or db_path.is_symlink() or not db_path.is_file():
+            return set()
+        if check_fresh:
+            try:
+                latest_mtime = db_path.stat().st_mtime
+                wal_path = conv_dir / f"{self.parent}.db-wal"
+                if not wal_path.is_symlink() and wal_path.is_file():
+                    latest_mtime = max(latest_mtime, wal_path.stat().st_mtime)
+            except OSError:
+                return set()
+            if latest_mtime < int(self.started):
+                return set()
+        try:
+            db = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=0.02)
+        except sqlite3.Error:
+            return set()
+        try:
+            rows = db.execute(
+                "SELECT idx FROM steps WHERE status = 2 AND step_format = 0 "
+                "AND step_type NOT IN (14, 15, 23, 101) LIMIT 64"
+            ).fetchall()
+            return {idx for idx, in rows if type(idx) is int}
+        except sqlite3.Error:
+            return set()
+        finally:
+            db.close()
+
+    def _parent_running_step(self) -> bool:
+        """True when the parent conversation DB has a new active non-planner step started in this turn."""
+        return bool(self._query_parent_running_steps(check_fresh=True) - self._initial_running_steps)
+
+    def _task_log_advanced_at(self) -> float | None:
+        """Return newest mtime if any parent background task log grew after turn start."""
+        if not isinstance(self.parent, str) or not _SAFE_CID.fullmatch(self.parent):
+            return None
+        try:
+            tasks_dir = self.root.resolve() / "brain" / self.parent / ".system_generated" / "tasks"
+            if tasks_dir.is_symlink() or not tasks_dir.is_dir():
+                return None
+            latest = 0.0
+            for idx, path in enumerate(tasks_dir.iterdir()):
+                if idx >= 64:
+                    break
+                if path.suffix != ".log" or path.is_symlink() or not path.is_file():
+                    continue
+                st = path.stat()
+                if st.st_mtime <= self.started:
+                    continue
+                stamp = (st.st_mtime_ns, st.st_size)
+                if stamp != self._task_stamps.get(path.name):
+                    self._task_stamps[path.name] = stamp
+                    if st.st_mtime > latest:
+                        latest = st.st_mtime
+            return latest or None
+        except OSError:
+            return None
+
+    def has_running_child(self) -> bool:
+        try:
+            return bool(self._children())
+        except (OSError, ValueError, sqlite3.Error):
+            return False
+
     def remaining(self, timeout: float) -> float:
         try:
             children = self._children()
@@ -343,6 +499,30 @@ class _ChildProgress:
             return 0.0
         age = max(0.0, time.time() - latest)
         return max(0.0, timeout - age)
+
+    def active_wait(self, timeout: float, *, proc_pid: int | None = None,
+                    max_wait_s: float = 7200.0) -> tuple[float, str | None]:
+        """Extend silent ACP waits only when primary local evidence proves active work."""
+        subagent = self.remaining(timeout)
+        if subagent > 0:
+            return subagent, "subagent"
+        if max_wait_s <= 0:
+            return 0.0, None
+        elapsed = max(0.0, time.time() - self.started)
+        budget = max_wait_s - elapsed
+        if budget <= 0:
+            return 0.0, None
+        if self._parent_running_step():
+            return min(timeout, budget), "running_step"
+        task_at = self._task_log_advanced_at()
+        if task_at:
+            age = max(0.0, time.time() - task_at)
+            rem = max(0.0, timeout - age)
+            if rem > 0:
+                return min(rem, budget), "task_log"
+        if _has_active_command_child(proc_pid, ignore_pids=self._initial_child_pids):
+            return min(timeout, budget), "running_command"
+        return 0.0, None
 
 
 class Client:
@@ -369,8 +549,9 @@ class Client:
             raise ProtocolError("Antigravity CLI (`agy`) was not found on PATH.") from None
         self.close = weakref.finalize(self, _stop, self.proc)
         threading.Thread(target=_read, args=(self.proc, self.inbox), daemon=True, name="neon-acp").start()
-        threading.Thread(target=_read_stderr, args=(self.proc, self.stderr_tail), daemon=True,
-                         name="neon-acp-err").start()
+        self._stderr_thread = threading.Thread(target=_read_stderr, args=(self.proc, self.stderr_tail), daemon=True,
+                                               name="neon-acp-err")
+        self._stderr_thread.start()
 
     def _send(self, **msg: Any) -> None:
         self.proc.stdin.write((json.dumps({"jsonrpc": "2.0", **msg}) + "\n").encode())
@@ -398,14 +579,22 @@ class Client:
             take_wake = None
         self._send(id=primary, method=method, params=params)
         timeout = float(agent.cfg.get("stream_idle_timeout_ms") or 300000) / 1000 if update else 35
+        raw_max_wait = agent.cfg.get("acp_active_wait_max_s", 7200)
+        max_wait = float(raw_max_wait) if raw_max_wait is not None else 7200.0
         deadline = time.monotonic() + timeout
         while True:
             agent._check_cancel()
             if time.monotonic() > deadline:
-                remaining = children.remaining(timeout) if children and self.proc.poll() is None else 0
+                if children and self.proc.poll() is None:
+                    remaining, reason = children.active_wait(timeout, proc_pid=self.proc.pid, max_wait_s=max_wait)
+                else:
+                    remaining, reason = 0.0, None
                 if remaining <= 0:
-                    raise ProtocolError(f"ACP timed out during {method}.")
-                agent.journal("agy_subagent_progress", remaining_s=round(remaining, 3))
+                    raise ProtocolError(f"ACP timed out during {method}.", timed_out=True)
+                if reason == "subagent":
+                    agent.journal("agy_subagent_progress", remaining_s=round(remaining, 3))
+                else:
+                    agent.journal("agy_active_wait", reason=reason, remaining_s=round(remaining, 3))
                 deadline = time.monotonic() + remaining
             # The prompt thread is the only writer. Drain buffered replies first: an already finished
             # turn must leave the notice for normal idle dispatch. Never steer during session setup.
@@ -427,9 +616,10 @@ class Client:
             except queue.Empty:
                 continue
             if msg is None:
+                self._stderr_thread.join(timeout=0.25)
                 hint = self.stderr_tail[-1] if self.stderr_tail else ""
                 suffix = f" ({hint})" if hint else ""
-                raise ProtocolError(f"ACP disconnected during {method}{suffix}.", detail=hint)
+                raise ProtocolError(f"ACP disconnected during {method}{suffix}.", detail=hint, disconnected=True)
             if "method" in msg:
                 body = msg.get("params") if isinstance(msg.get("params"), dict) else {}
                 if "id" in msg:
@@ -654,7 +844,7 @@ class Client:
                             agent.cfg["context_window"] = got["context_size"]
                         agent.notify_route()
 
-        children = _ChildProgress(self.identity.home, self.session)
+        children = _ChildProgress(self.identity.home, self.session, proc_pid=self.proc.pid)
         params = {"sessionId": self.session, "prompt": blocks}
         wakes: dict[int, tuple[str, Path]] = {}
         try:
@@ -662,10 +852,12 @@ class Client:
         except ProtocolError as exc:
             close_thought()
             # Neither child actions nor a concurrent prompt may be replayed on another profile.
-            exc.has_children = exc.has_children or bool(children.steps)
+            exc.has_children = exc.has_children or bool(children.steps) or children.has_running_child()
             exc.has_wakes = exc.has_wakes or bool(agent.acp_receipts)
             exc.mutated = exc.mutated or mutated or exc.has_children or exc.has_wakes
             exc.conversation_id = exc.conversation_id or self.session
+            if not exc.partial_text and parts:
+                exc.partial_text = "".join(parts).strip()
             if not exc.tools:
                 exc.tools = [tools[k] for k in tool_order if k in tools]
             exc.quota_exhausted = exc.quota_exhausted or _is_quota_error(
