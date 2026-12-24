@@ -241,11 +241,61 @@ def serialize(items: list[dict[str, Any]], provider: Any) -> str:
     return "\n\n".join(lines)
 
 
-def prompt(items: list[dict[str, Any]], provider: Any, previous: str = "", split: bool = False) -> str:
-    result = "<conversation>\n" + serialize(items, provider) + "\n</conversation>\n\n"
+def prompt(items: list[dict[str, Any]], provider: Any, previous: str = "", split: bool = False,
+           omitted: int = 0) -> str:
+    body = serialize(items, provider)
+    if omitted > 0:
+        note = f"[Earlier {omitted} message(s) omitted to fit summary budget]"
+        body = f"{note}\n\n{body}" if body else note
+    result = "<conversation>\n" + body + "\n</conversation>\n\n"
     if previous:
         result += "<previous-summary>\n" + previous + "\n</previous-summary>\n\n"
     return result + (SPLIT_FORMAT if split else FORMAT)
+
+
+def fit_prompt(items: list[dict[str, Any]], provider: Any, previous: str, split: bool,
+               max_input_tokens: int) -> tuple[str | None, int]:
+    """Fit a summary prompt inside *max_input_tokens* by trimming oldest items locally first."""
+    content = prompt(items, provider, previous, split)
+    if estimate(content) <= max_input_tokens:
+        return content, 0
+    if max_input_tokens <= 0:
+        return None, len(items)
+
+    # First drop oldest items from the front until the serialized prompt fits.
+    dropped = 0
+    trimmed = list(items)
+    while trimmed:
+        trimmed.pop(0)
+        dropped += 1
+        candidate = prompt(trimmed, provider, previous, split, omitted=dropped)
+        if estimate(candidate) <= max_input_tokens:
+            return candidate, dropped
+
+    # Even with all items dropped, previous summary or a single giant item may still exceed budget.
+    # Try preserving as much of the tail of the latest serialized item + previous summary as fits.
+    tail_src = serialize(items[-1:], provider) if items else ""
+    wrapper = prompt([], provider, "", split, omitted=len(items))
+    avail_tokens = max_input_tokens - estimate(wrapper) - 32
+    if avail_tokens < 64:
+        return None, len(items)
+    avail_chars = avail_tokens * 4
+    kept_prev = previous
+    if kept_prev and len(kept_prev) > avail_chars // 2:
+        half = max(128, avail_chars // 2)
+        kept_prev = "[... earlier summary trimmed ...]\n" + kept_prev[-half:]
+    rem_chars = avail_chars - len(kept_prev)
+    body = f"[Earlier {len(items)} message(s) trimmed to fit summary budget]"
+    if tail_src and rem_chars > 128:
+        excerpt = tail_src[-max(128, rem_chars - 128):]
+        body += "\n\n[... truncated ...]\n" + excerpt
+    result = "<conversation>\n" + body + "\n</conversation>\n\n"
+    if kept_prev:
+        result += "<previous-summary>\n" + kept_prev + "\n</previous-summary>\n\n"
+    result += SPLIT_FORMAT if split else FORMAT
+    if estimate(result) <= max_input_tokens:
+        return result, len(items)
+    return None, len(items)
 
 
 def overflow(exc: Any) -> bool:

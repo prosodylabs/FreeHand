@@ -420,3 +420,98 @@ def test_fallback_summarizes_once_on_overflow_then_retries(tmp_path):
     assert a.run_turn(interactive=True) == ("replied", "finished")
     assert seen == [False, True, False]
 
+
+def test_overflow_trim_first_fits_oversized_history_for_summary(tmp_path):
+    # History exceeds the model window so an untrimmed summary request would have cap < 256.
+    a, mod = agent(tmp_path, compaction={"enabled": False, "keep_recent_tokens": 200}, context_window=4000)
+    a.items = [
+        user("ancient turn 1\n" + "a" * 16000),
+        say("ancient reply 1\n" + "b" * 16000),
+        user("middle turn 2\n" + "c" * 2400),
+        say("middle reply 2\n" + "d" * 2400),
+        user("recent turn\n" + "e" * 1200),
+    ]
+    a.save_transcript()
+    seen = []
+    summary_prompts = []
+
+    def respond():
+        seen.append(a._compacting)
+        if a._compacting:
+            summary_prompts.append(c.text(a._summary_request.items[0]["content"]))
+            assert a._summary_request.cfg["max_output_tokens"] >= 256
+            return {"status": "completed", "output": [say("trimmed checkpoint")],
+                    "usage": {"input_tokens": 1200, "output_tokens": 50}}
+        return {"status": "completed", "output": [say("recovered")],
+                "usage": {"input_tokens": 400, "output_tokens": 20}}
+
+    a.call_model = respond
+    assert a.run_turn(interactive=True) == ("replied", "recovered")
+    assert seen[0] is True and seen[-1] is False
+    assert any("omitted to fit summary budget" in p for p in summary_prompts)
+    assert any("middle turn 2" in p for p in summary_prompts)
+    assert "trimmed checkpoint" in c.text(a.items[0]["content"])
+    assert "recent turn" in c.text(a.items[1]["content"])
+    assert len(list(a.out_dir.glob("compaction-*.json"))) == 1
+
+
+def test_overflow_local_trim_fallback_when_summary_cannot_fit_or_fails(tmp_path):
+    # Even if summarization itself fails on overflow (or context_window is tiny), overflow recovers via local trim.
+    a, mod = agent(tmp_path, compaction={"enabled": False, "keep_recent_tokens": 200}, context_window=4000)
+    a.items = [
+        user(c.PREFIX + "retained prior summary" + c.SUFFIX),
+        user("old turn\n" + "x" * 24000),
+        say("old reply\n" + "y" * 16000),
+        user("current task\n" + "z" * 1200),
+    ]
+    a.save_transcript()
+    original = copy.deepcopy(a.items)
+    seen = []
+    main_calls = 0
+
+    def respond():
+        nonlocal main_calls
+        seen.append(a._compacting)
+        if a._compacting:
+            raise mod.ModelError(400, "prompt is too long")
+        main_calls += 1
+        if main_calls == 1:
+            raise mod.ModelError(400, "prompt is too long")
+        return {"status": "completed", "output": [say("recovered after local trim")],
+                "usage": {"input_tokens": 300, "output_tokens": 20}}
+
+    a.call_model = respond
+    assert a.run_turn(interactive=True) == ("replied", "recovered after local trim")
+    # Proactive fallback summary fails -> main call overflows -> overflow summary fails -> local trim -> main succeeds.
+    assert seen == [True, False, True, False]
+    head = c.text(a.items[0]["content"])
+    assert head.startswith(c.PREFIX) and "retained prior summary" in head and "trimmed locally" in head
+    assert a.items[1] == original[-1]
+    archives = list(a.out_dir.glob("compaction-*.json"))
+    assert len(archives) == 1 and json.loads(archives[0].read_text())["items"] == original
+
+
+def test_overflow_relaxes_keep_recent_when_normal_prepare_cannot_cut(tmp_path):
+    # Last turn is smaller than keep_recent_tokens, so normal prepare returns None; force=True relaxes to 0.
+    a, mod = agent(tmp_path, compaction={"enabled": False, "keep_recent_tokens": 50000}, context_window=20000)
+    a.items = [
+        user("huge old turn\n" + "x" * 40000),
+        say("old reply"),
+        user("recent small turn"),
+    ]
+    a.save_transcript()
+    assert c.prepare(a.items, 50000) is None
+    seen = []
+
+    def respond():
+        seen.append(a._compacting)
+        if len(seen) == 1:
+            raise mod.ModelError(400, "maximum context length exceeded")
+        return {"status": "completed", "output": [say("checkpoint" if a._compacting else "done")],
+                "usage": {"input_tokens": 200, "output_tokens": 20}}
+
+    a.call_model = respond
+    assert a.run_turn(interactive=True) == ("replied", "done")
+    assert seen == [False, True, False]
+    assert "recent small turn" in c.text(a.items[1]["content"])
+

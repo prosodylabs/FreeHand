@@ -1574,6 +1574,8 @@ class Agent:
         if not force and (limit is None or before <= limit):
             return False
         prepared = _compaction.prepare(self.items, opts["keep_recent_tokens"])
+        if prepared is None and force and opts["keep_recent_tokens"] > 0:
+            prepared = _compaction.prepare(self.items, 0)
         if prepared is None:
             return False
         self._check_cancel()
@@ -1583,6 +1585,8 @@ class Agent:
         reason = "overflow" if force else "threshold" if opts["enabled"] else "fallback"
         self.observe("compaction_start", tokens_before=before, reason=reason)
         summary = ""
+        trimmed_for_summary = 0
+        local_trim_fallback = False
         try:
             self._compacting = True
             request = self._summary_request = _compaction.SummaryRequest(self)
@@ -1593,10 +1597,23 @@ class Agent:
             for messages, previous, split in tasks:
                 if not messages and not previous:
                     continue
-                content = _compaction.prompt(messages, self.provider, previous, split)
-                request.items = [self.provider.user([{"type": "input_text", "text": content}])]
-                cap = int(original_cfg.get("max_output_tokens") or 16384)
                 window = original_cfg.get("context_window")
+                max_out = int(original_cfg.get("max_output_tokens") or 16384)
+                if window:
+                    # Leave headroom for system prompt, safety buffer, and at least 256 (prefer 1024) output tokens.
+                    prompt_est = _compaction.estimate(request.prompt)
+                    preferred_out = min(max_out, 1024)
+                    budget = int(window) - prompt_est - 1024 - preferred_out
+                    if budget < 256:
+                        budget = int(window) - prompt_est - 1024 - 256
+                    content, omitted = _compaction.fit_prompt(messages, self.provider, previous, split, budget)
+                    trimmed_for_summary += omitted
+                    if content is None:
+                        raise ValueError("not enough context space to generate a summary")
+                else:
+                    content = _compaction.prompt(messages, self.provider, previous, split)
+                request.items = [self.provider.user([{"type": "input_text", "text": content}])]
+                cap = max_out
                 if window:
                     cap = min(cap, int(window) - _compaction.estimate(request.items)
                               - _compaction.estimate(request.prompt) - 1024)
@@ -1624,10 +1641,26 @@ class Agent:
         except Cancelled:
             raise
         except (ModelError, _auth.NeedLogin, ValueError, OSError) as exc:
-            # Keep the error out of model context; the person's original history remains authoritative.
             error = self.failure_text(exc) if isinstance(exc, ModelError) else str(exc)
-            self.compaction_event("compaction_failed", error=error)
-            return False
+            if force and prepared["kept"]:
+                # On actual overflow, drop the oldest messages locally rather than deadlocking at the ceiling.
+                dropped_count = len(original) - len(prepared["kept"])
+                note = (f"Context overflow recovery: {dropped_count} earlier message(s) were trimmed locally "
+                        f"because automatic summarization failed ({error[:200]}). "
+                        f"Inspect the compaction archive if earlier context is needed.")
+                prev = (prepared.get("previous") or "").strip()
+                if prev:
+                    max_prev_chars = max(512, (int(original_cfg.get("context_window") or 32768) // 8) * 4)
+                    if len(prev) > max_prev_chars:
+                        prev = prev[-max_prev_chars:]
+                    summary = f"{prev}\n\n{note}"
+                else:
+                    summary = note
+                local_trim_fallback = True
+            else:
+                # Keep the error out of model context; the person's original history remains authoritative.
+                self.compaction_event("compaction_failed", error=error)
+                return False
         finally:
             self._compacting = False
             self._summary_request = None
@@ -1654,9 +1687,14 @@ class Agent:
         self.edited_pending = True
         self.save_transcript()
         self.save_meta()
+        extra_fields: dict[str, Any] = {}
+        if trimmed_for_summary:
+            extra_fields["trimmed_summary_items"] = trimmed_for_summary
+        if local_trim_fallback:
+            extra_fields["local_trim_fallback"] = True
         self.compaction_event("compaction", tokens_before=before, estimated_tokens_after=self.context_est,
                               old_items=len(original), new_items=len(replacement), archive=str(archive),
-                              reason=reason, fallback=not opts["enabled"])
+                              reason=reason, fallback=not opts["enabled"], **extra_fields)
         return True
 
     # ---- tools ------------------------------------------------------------------------------------------------------ #
