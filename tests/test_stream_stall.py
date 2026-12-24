@@ -202,3 +202,16 @@ def test_only_reply_data_resets_the_stall_watch():
     watch.fired = True
     with pytest.raises(providers.StreamStalled, match="only keep-alives and no reply data for 60 s"):
         list(watch.lines(io.BytesIO(body)))
+
+
+def test_loopback_queue_wait_header_extends_only_pre_first_data_limit():
+    hdrs = {"X-Athena-Queue-Wait-S": "14400"}
+    assert providers._queue_wait_limit("http://127.0.0.1:8010/v1/chat/completions", hdrs) == 14400.0
+    assert providers._queue_wait_limit("http://localhost:8010/v1/chat/completions", {"X-Athena-Queue-Wait-S": "99999"}) == 14400.0
+    assert providers._queue_wait_limit("https://api.openai.com/v1/responses", hdrs) is None
+    assert providers._queue_wait_limit("http://127.0.0.1:8010/v1/chat/completions", {"X-Athena-Queue-Wait-S": "bad"}) is None
+
+    watch = providers._StallWatch(None, 60, first_data_limit=14400)
+    assert watch._active_limit() == 14400.0
+    watch.data()
+    assert watch._active_limit() == 60.0

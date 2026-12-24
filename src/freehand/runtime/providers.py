@@ -575,15 +575,21 @@ class _StallWatch:
     belongs to the reply; once none has come for *limit* seconds (stall_timeout) the call's sockets are cut, and
     what the blocked read then reports becomes the timeout a silent connection would have raised."""
 
-    def __init__(self, tracker: _SocketTracker, limit: float) -> None:
+    def __init__(self, tracker: _SocketTracker, limit: float, *, first_data_limit: float | None = None) -> None:
         self._tracker, self._limit = tracker, limit
+        self._first_limit = max(limit, float(first_data_limit)) if first_data_limit is not None else limit
+        self._got_data = False
         self._seen = time.monotonic()
         self._lock = threading.Lock()
         self._done = threading.Event()
         self.fired = False
 
     def data(self) -> None:
+        self._got_data = True
         self._seen = time.monotonic()
+
+    def _active_limit(self) -> float:
+        return self._limit if self._got_data else self._first_limit
 
     def lines(self, lines: Any) -> Iterator[bytes]:
         """The lines of an SSE body, counting as data the `data:` lines of everything but a ping or keepalive event."""
@@ -599,11 +605,11 @@ class _StallWatch:
             raise self.error()
 
     def error(self) -> StreamStalled:
-        return StreamStalled(f"only keep-alives and no reply data for {self._limit:g} s")
+        return StreamStalled(f"only keep-alives and no reply data for {self._active_limit():g} s")
 
     def _run(self) -> None:
         while True:
-            left = self._seen + self._limit - time.monotonic()
+            left = self._seen + self._active_limit() - time.monotonic()
             if left > 0:
                 if self._done.wait(left):
                     return
@@ -616,7 +622,7 @@ class _StallWatch:
             return
 
     def start(self) -> _StallWatch:
-        self.data()
+        self._seen = time.monotonic()
         threading.Thread(target=self._run, name="stream-stall-watch", daemon=True).start()
         return self
 
@@ -740,6 +746,23 @@ def _capture_kv_budget(agent: Any, headers: Any) -> None:
     }
 
 
+def _queue_wait_limit(url: str, headers: Any) -> float | None:
+    """Allow local gateway streams to wait out Slurm queueing before first token; ignore remote headers."""
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    if host not in ("127.0.0.1", "localhost", "::1") or headers is None:
+        return None
+    raw = headers.get("X-Athena-Queue-Wait-S")
+    if not raw:
+        return None
+    try:
+        secs = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(secs) or secs <= 0:
+        return None
+    return min(secs, 14400.0)
+
+
 def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], read_stream: Any) -> dict[str, Any]:
     """POST a JSON body; read a stream when one was asked for (the ChatGPT route sends no Content-Type), else JSON."""
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST", headers=headers)
@@ -755,7 +778,8 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
                     ctype = resp.headers.get("Content-Type") or ""
                     if "event-stream" in ctype or (body.get("stream") and "json" not in ctype):
                         try:
-                            with _StallWatch(tracker, stall_timeout(agent)) as watch:
+                            queue_limit = _queue_wait_limit(url, resp.headers)
+                            with _StallWatch(tracker, stall_timeout(agent), first_data_limit=queue_limit) as watch:
                                 return read_stream(watch.lines(resp))
                         except StreamFailure as exc:
                             if exc.retry_after is None:
