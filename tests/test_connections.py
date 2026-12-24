@@ -284,3 +284,41 @@ def test_gateway_model_options_apply_even_when_route_uses_another_protocol(clien
 def test_send_reasoning_setting_reaches_new_sessions(client):
     session.save_setting("send_reasoning", True)
     assert session.new_config(client.hub.cwd, interactive=True)["send_reasoning"] is True
+
+
+def test_model_info_includes_per_model_efforts(client):
+    from freehand.runtime import subscriptions
+    data = {
+        "connections": {
+            "neon": {
+                "name": "Google Neon",
+                "config": {
+                    "provider": "openai-chat",
+                    "api_base": subscriptions.OPENROUTER,
+                    "auth": "api_key",
+                    "api_key_env": subscriptions.KEY,
+                    "subscription_route": "neon",
+                    "model": "google/gemini-4-neon",
+                },
+                "models": ["google/gemini-4-neon", "google/gemini-4-carbon"],
+            },
+            "gw": {
+                "name": "Gateway",
+                "config": {"provider": "openai-chat", "api_base": "http://127.0.0.1:8010/v1", "auth": "none", "model": "deepseek-v4.1-flash"},
+                "models": ["deepseek-v4.1-flash", "qwen4-35b-a3b"],
+            },
+        },
+        "model_menu": {
+            "google/gemini-4-neon": {"connection": "neon", "label": "Neon", "route": "google"},
+            "google/gemini-4-carbon": {"connection": "neon", "label": "Carbon", "route": "google"},
+            "deepseek-v4.1-flash": {"connection": "gw", "label": "DeepSeek", "route": "kaya"},
+        },
+    }
+    class _FakeAgent:
+        cfg = {"provider": "openai-chat", "api_base": "http://127.0.0.1:8010/v1", "auth": "none",
+               "model": "deepseek-v4.1-flash", "connection_id": "gw", "reasoning_effort": "xhigh"}
+    info = connections.model_info(_FakeAgent(), settings=data)
+    by_model = {row["model"]: row for row in info["available_models"]}
+    assert by_model["google/gemini-4-neon"]["efforts"] == ["low", "medium", "high", "xhigh"]
+    assert by_model["google/gemini-4-carbon"]["efforts"] == ["low", "medium", "high"]
+    assert isinstance(by_model["deepseek-v4.1-flash"]["efforts"], list)

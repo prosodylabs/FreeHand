@@ -266,17 +266,20 @@ def model_info(agent: Any, settings: dict | None = None) -> dict[str, Any]:
     else:
         route = "custom"
     paid_fallback = bool(cfg.get("openrouter_credits") or (cfg.get("max_fallback_usd") or 0) > 0)
-    available = [
-        {
+    profiles = data.get("connections") if isinstance(data.get("connections"), dict) else {}
+    available = []
+    for name, entry in menu.items():
+        profile = profiles.get(entry["connection"])
+        entry_cfg = dict(profile["config"], model=name) if isinstance(profile, dict) and isinstance(profile.get("config"), dict) else dict(cfg, model=name)
+        available.append({
             "model": name,
             "label": entry["label"],
             "route": entry["route"],
             "connection": entry["connection"],
             "subscription": bool(entry["subscription"]),
             "paid_fallback": entry["route"] == "openrouter",
-        }
-        for name, entry in menu.items()
-    ]
+            "efforts": list(session.model_efforts(entry_cfg, name)),
+        })
     return {
         "model": model,
         "route": route,
