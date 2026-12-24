@@ -704,6 +704,42 @@ def _hook_httpx_sockets(client: Any, tracker: _SocketTracker) -> None:
         backend.connect_tcp = connect_tcp
 
 
+def _capture_kv_budget(agent: Any, headers: Any) -> None:
+    """Record adaptive shared-KV budget headers emitted by a local gateway, if present."""
+    if not headers or agent is None:
+        return
+    raw_pool = headers.get("X-Athena-KV-Pool")
+    if raw_pool is None:
+        return
+
+    def _int(name: str, default: int = 0) -> int:
+        raw = headers.get(name)
+        try:
+            return int(raw) if raw is not None else default
+        except (TypeError, ValueError):
+            return default
+
+    pool = _int("X-Athena-KV-Pool")
+    if pool <= 0:
+        return
+    share = _int("X-Athena-KV-Share", pool)
+    reserve = _int("X-Athena-KV-Reserve", 0)
+    usable = _int("X-Athena-KV-Usable", max(1, pool - reserve))
+    hard = _int("X-Athena-KV-Hard-Ceiling", max(1, pool - reserve))
+    agent._kv_budget = {
+        "model": str(headers.get("X-Athena-KV-Model") or (agent.cfg.get("model") if hasattr(agent, "cfg") else "")),
+        "pool_tokens": pool,
+        "active_sessions": max(1, _int("X-Athena-KV-Sessions", 1)),
+        "equal_share_tokens": max(1, share),
+        "reserve_per_session": max(0, reserve),
+        "global_used_tokens": max(0, _int("X-Athena-KV-Used", 0)),
+        "usable_pool_tokens": max(1, usable),
+        "hard_session_ceiling": max(1, hard),
+        "alert_level": str(headers.get("X-Athena-KV-Alert") or "ok"),
+        "updated_at": time.time(),
+    }
+
+
 def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], read_stream: Any) -> dict[str, Any]:
     """POST a JSON body; read a stream when one was asked for (the ChatGPT route sends no Content-Type), else JSON."""
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST", headers=headers)
@@ -714,6 +750,7 @@ def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], r
             with _abortable_opener(tracker).open(req, timeout=response_timeout(agent)) as resp:
                 agent._response_started = True
                 agent._resp = resp
+                _capture_kv_budget(agent, resp.headers)
                 try:
                     ctype = resp.headers.get("Content-Type") or ""
                     if "event-stream" in ctype or (body.get("stream") and "json" not in ctype):
@@ -1150,6 +1187,9 @@ class Chat:
         host = (urllib.parse.urlparse(base).hostname or "").lower()
         if "openrouter.ai" in host:
             headers["x-session-id"] = str(uuid.UUID(agent.meta["session_id"]))
+        elif host in ("127.0.0.1", "localhost", "::1") and getattr(agent, "h", None):
+            # Local gateways share KV across sessions and match the hook's freehand:<session> lease ID.
+            headers["x-session-id"] = f"freehand:{agent.h.name}"
         body = self.body(agent)
         if "openrouter.ai" in host and str(body.get("model") or "").endswith(":batch"):
             return self.send_openrouter_batch(agent, base, headers, body)

@@ -774,6 +774,8 @@ class Agent:
         self._fallback_effort: str | None = None
         self._compacting = False
         self._summary_request: Any = None
+        self._kv_budget: dict[str, Any] | None = None
+        self._last_kv_share: int | None = None
         self.request_ends: list[int] = []               # message counts of the last requests (Claude cache points)
         self.observer: Callable[[str, dict[str, Any]], Any] | None = None   # a display: model calls, tools, edits, logs
         self.pre_bash_hook: Callable[[str], str | None] | None = None
@@ -1756,13 +1758,110 @@ class Agent:
             finally:
                 fcntl.flock(f, fcntl.LOCK_UN)
 
+    def live_kv_budget(self) -> dict[str, Any] | None:
+        """Latest shared-KV budget for the active model (from gateway headers or hook state file)."""
+        model = str(self.cfg.get("model") or "")
+        if not model:
+            return None
+        candidates: list[dict[str, Any]] = []
+        if isinstance(self._kv_budget, dict):
+            candidates.append(self._kv_budget)
+        disk = read_json(self.state_dir / "kv-budget.json", None)
+        if isinstance(disk, dict):
+            candidates.append(disk)
+        cutoff = now() - 600.0
+        best: dict[str, Any] | None = None
+        best_ts = -1.0
+        for item in candidates:
+            if item.get("model") and str(item["model"]) != model:
+                continue
+            pool = item.get("pool_tokens")
+            share = item.get("equal_share_tokens")
+            if not isinstance(pool, int) or pool <= 0 or not isinstance(share, int) or share <= 0:
+                continue
+            ts = float(item.get("updated_at") or 0.0)
+            if ts and ts < cutoff:
+                continue
+            if ts >= best_ts:
+                best, best_ts = item, ts
+        return best
+
+    def kv_budget_alert(self) -> str | None:
+        """Live adaptive KV alert (warn/trim/critical) or share-expansion notice for the model."""
+        budget = self.live_kv_budget()
+        if not budget:
+            self._last_kv_share = None
+            return None
+        pool = int(budget["pool_tokens"])
+        sessions = max(1, int(budget.get("active_sessions") or 1))
+        share = max(1, int(budget["equal_share_tokens"]))
+        reserve = max(0, int(budget.get("reserve_per_session") or 0))
+        usable = max(1, int(budget.get("usable_pool_tokens") or max(1, pool - reserve)))
+        hard = max(1, int(budget.get("hard_session_ceiling") or max(1, pool - reserve)))
+        used = int(self.context_est or self.meta.get("last_context_tokens") or 0)
+        global_used = max(used, int(budget.get("global_used_tokens") or 0))
+
+        parts: list[str] = []
+        prev_share = self._last_kv_share
+        self._last_kv_share = share
+        if prev_share is not None and share > prev_share:
+            parts.append(
+                f"[harness] KV share expanded: {sessions} active session(s) on {pool:,} KV; "
+                f"your equal share increased {prev_share:,} -> {share:,} tokens (+{reserve:,} reserve)."
+            )
+
+        trim_needed = max(0, used - share)
+        pct = 100.0 * used / share if share else 0.0
+        tpath = self.h / "transcript.json"
+        if used >= hard or (sessions > 1 and used >= share + reserve) or global_used >= usable:
+            level = "critical"
+            parts.append(
+                f"[harness] KV alert (critical): {sessions} session(s) share {pool:,} KV "
+                f"(global {global_used:,}/{usable:,}; equal share {share:,} + {reserve:,} reserve). "
+                f"You are at {used:,} tokens ({trim_needed:,} over share). "
+                f"Edit {tpath} now to trim old output so your {reserve:,}-token management reserve stays intact."
+            )
+        elif used >= share:
+            level = "trim"
+            parts.append(
+                f"[harness] KV alert (trim): {sessions} session(s) share {pool:,} KV "
+                f"(equal share {share:,} + {reserve:,} reserve). You are at {used:,}/{share:,} "
+                f"({trim_needed:,} over equal share). Trim {tpath} to free ~{trim_needed:,}+ tokens."
+            )
+        elif used >= int(0.80 * share) or global_used >= int(0.85 * usable):
+            level = "warn"
+            parts.append(
+                f"[harness] KV alert (warn): {sessions} session(s) share {pool:,} KV "
+                f"(equal share {share:,} + {reserve:,} reserve; global {global_used:,}/{usable:,}). "
+                f"You are at {used:,}/{share:,} ({pct:.0f}% of equal share); plan to trim {tpath} soon."
+            )
+        else:
+            level = "ok"
+
+        if not parts:
+            return None
+        self.journal("kv_budget_alert", level=level, active_sessions=sessions, pool_tokens=pool,
+                     equal_share_tokens=share, reserve_per_session=reserve, session_tokens=used,
+                     global_used_tokens=global_used, expanded=bool(prev_share is not None and share > prev_share))
+        return "\n".join(parts)
+
     # ---- loop ----------------------------------------------------------------------------------------------------------- #
     def status_line(self) -> str:
         m = self.meta
         cost = f" | ${m['cost_usd']:.2f}" if m.get("cost_known", True) else ""
-        window = f" / {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
-        return (f"[harness] turn {m['turn']} | context {m['last_context_tokens']:,}{window} tokens | total in {m['input_tokens']:,} "
-                f"(cached {m['cached_tokens']:,}) out {m['output_tokens']:,}{cost} | "
+        budget = self.live_kv_budget()
+        if budget:
+            share = int(budget["equal_share_tokens"])
+            sessions = max(1, int(budget.get("active_sessions") or 1))
+            pool = int(budget["pool_tokens"])
+            reserve = max(0, int(budget.get("reserve_per_session") or 0))
+            window = f" / {share:,}"
+            shared = f" ({sessions} session{'s' if sessions != 1 else ''} on {pool:,} KV, +{reserve:,} reserve)"
+        else:
+            window = f" / {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
+            shared = ""
+        return (f"[harness] turn {m['turn']} | context {m['last_context_tokens']:,}{window} tokens{shared} | "
+                f"total in {m['input_tokens']:,} (cached {m['cached_tokens']:,}) out {m['output_tokens']:,}{cost} | "
                 f"{(now() - m['t0']) / 60:.1f} min elapsed")
 
     def finish(self, status: str, summary: str) -> None:
@@ -2097,6 +2196,9 @@ class Agent:
             self.flush_notes()                                 # so transcript.json is exactly what the next call sends
             if self.cfg.get("status_line", True):
                 self.append_note(self.status_line())
+            kv_alert = self.kv_budget_alert()
+            if kv_alert:
+                self.append_note(kv_alert)
             self.save_transcript()
             self.save_meta()
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
