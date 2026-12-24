@@ -1347,6 +1347,8 @@ class Agent:
             label = time.strftime("%d %b %H:%M:%S %Z", time.localtime(when))
             reason = f"{plan} quota exhausted. Paused until {label}."
             self.meta["quota_resume_at"] = when
+            self.meta["quota_plan"] = plan
+            self.meta["quota_reason"] = reason
             self.notify_route()
             self.journal("subscription_wait", plan=plan, retry_at=when)
             self.save_transcript()
@@ -1359,6 +1361,8 @@ class Agent:
             finally:
                 self._set_abort(None)
                 self.meta.pop("quota_resume_at", None)
+                self.meta.pop("quota_plan", None)
+                self.meta.pop("quota_reason", None)
                 self.notify_route()
                 self.save_meta()
             self._check_cancel()

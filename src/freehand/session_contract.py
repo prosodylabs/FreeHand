@@ -172,7 +172,7 @@ class SessionContract:
         elif readiness == "idle":
             readiness = "busy" if busy or tools else "queued" if pending else "idle"
         state = "waiting_capacity" if waiting else "ready" if readiness == "idle" else readiness
-        return dict(capabilities=CAPABILITIES, binding=self._binding(s), ownership_revision=s["revision"],
+        snap = dict(capabilities=CAPABILITIES, binding=self._binding(s), ownership_revision=s["revision"],
                     shared=self._shared(s), state=state, readiness=readiness, busy=busy,
                     active_turn=current["turn"] if current else ui.get("active_turn"), outstanding_tools=tools,
                     interrupt_requested=bool(current and current["interrupted"]),
@@ -181,6 +181,15 @@ class SessionContract:
                     last_turn_result=s["last_result"] or ui.get("last_turn_result"),
                     can_start_turn=state == "ready" and not (tools or busy or pending),
                     event_seq=self.db.execute("SELECT coalesce(max(seq),0) FROM events").fetchone()[0])
+        if waiting or ui.get("quota_paused") is True:
+            snap["quota_paused"] = True
+            reset_at = ui.get("quota_reset_at")
+            reason = ui.get("quota_reason")
+            plan = ui.get("quota_plan")
+            snap["quota_reset_at"] = reset_at if isinstance(reset_at, str) and reset_at.strip() else None
+            snap["quota_reason"] = reason if isinstance(reason, str) and reason.strip() else None
+            snap["quota_plan"] = plan if isinstance(plan, str) and plan.strip() else None
+        return snap
 
     def receive(self, req: dict) -> dict:
         envelope = {k: req.get(k) for k in ("session_id", "op", "version")}

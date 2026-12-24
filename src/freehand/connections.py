@@ -329,6 +329,8 @@ def apply_model(agent: Any, model: str, *, effort: str | None = None,
                     target[key] = fresh[key]
         if isinstance(agent.meta, dict) and agent.meta.get("quota_resume_at"):
             agent.meta.pop("quota_resume_at", None)
+            agent.meta.pop("quota_plan", None)
+            agent.meta.pop("quota_reason", None)
         session._atomic_write_json(path, disk)
         if persist_default:
             session.write_settings(data)

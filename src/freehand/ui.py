@@ -2367,12 +2367,27 @@ class Interactive:
                     readiness = "idle"
                 draft = bool(self.prefill or (self.prompt is not None and self.prompt.buffer.text))
                 agent = self._managed or self.agent
-                waiting = isinstance(agent.meta, dict) and bool(agent.meta.get("quota_resume_at"))
+                meta = agent.meta if isinstance(agent.meta, dict) else {}
+                quota_resume = meta.get("quota_resume_at")
+                waiting = bool(quota_resume)
                 unresolved = any((self.dir / ".state/wakes").glob("*.unconfirmed.json"))
-                return dict(readiness=readiness, busy=bool(self.busy), draft=draft, pending=pending,
+                snap = dict(readiness=readiness, busy=bool(self.busy), draft=draft, pending=pending,
                             unresolved_effects=unresolved,
                             outstanding_tools=self._tools, waiting_capacity=waiting, last_turn_result=self._last_result,
                             active_turn=f"local-{self.turns_started}" if self.busy else None)
+                if waiting:
+                    if isinstance(quota_resume, (int, float)):
+                        reset_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(quota_resume)))
+                    elif isinstance(quota_resume, str) and quota_resume.strip():
+                        reset_iso = quota_resume.strip()
+                    else:
+                        reset_iso = None
+                    plan = meta.get("quota_plan") if isinstance(meta.get("quota_plan"), str) else None
+                    reason = meta.get("quota_reason") if isinstance(meta.get("quota_reason"), str) else None
+                    if not reason:
+                        reason = f"{plan} quota exhausted" if plan else "quota_exhausted"
+                    snap.update(quota_paused=True, quota_reset_at=reset_iso, quota_reason=reason, quota_plan=plan)
+                return snap
 
         def request_interrupt() -> None:
             # Cooperate at a turn boundary. Agent.cancel() would also kill a running command.

@@ -412,6 +412,8 @@ def test_neon_waits_until_first_reset_and_skips_longer_cooldowns(tmp_path, monke
         waits.append(seconds)
         assert seconds == 86400
         assert a.meta["quota_resume_at"] == resets[homes[1]]
+        assert a.meta["quota_plan"] == "Antigravity Gemini"
+        assert "Antigravity Gemini quota exhausted" in a.meta["quota_reason"]
         assert subs.select_profile(a) == (None, resets[homes[1]])
         clock[0] += seconds
 
@@ -422,6 +424,8 @@ def test_neon_waits_until_first_reset_and_skips_longer_cooldowns(tmp_path, monke
     assert waits == [86400] and probes == homes + [homes[1]]
     assert tasks == [(homes[1], "once")]
     assert "quota_resume_at" not in a.meta
+    assert "quota_plan" not in a.meta
+    assert "quota_reason" not in a.meta
 
 
 @pytest.mark.parametrize("credits", [False, True])

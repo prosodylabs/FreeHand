@@ -251,3 +251,31 @@ def test_new_config_routes_non_openrouter_models_from_model_menu_when_openrouter
         assert cfg["connection_id"] == expected_conn
         assert cfg.get("subscription_route") == expected_sub
 
+
+def test_session_inspect_surfaces_quota_pause_fields_only_when_waiting(tmp_path):
+    w = SessionContract(tmp_path, idle)
+    try:
+        # Normal idle snapshot has no extra quota keys.
+        base = call(w, "inspect")
+        assert base["ok"] and base["waiting_capacity"] is False
+        assert not ({"quota_paused", "quota_reset_at", "quota_reason", "quota_plan"} & set(base))
+
+        # When waiting_capacity / quota_paused is active, surface structured quota metadata.
+        w.inspect = lambda: dict(
+            idle(),
+            waiting_capacity=True,
+            quota_paused=True,
+            quota_reset_at="2026-12-24T10:15:16Z",
+            quota_reason="Antigravity Gemini quota exhausted. Paused until 24 Dec 18:15:16 AWST.",
+            quota_plan="Antigravity Gemini",
+        )
+        paused = call(w, "inspect")
+        assert paused["ok"] and paused["state"] == "waiting_capacity"
+        assert paused["waiting_capacity"] is True
+        assert paused["quota_paused"] is True
+        assert paused["quota_reset_at"] == "2026-12-24T10:15:16Z"
+        assert "Antigravity Gemini quota exhausted" in paused["quota_reason"]
+        assert paused["quota_plan"] == "Antigravity Gemini"
+    finally:
+        w.close()
+
