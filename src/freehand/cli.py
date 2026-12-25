@@ -1532,14 +1532,15 @@ def main(argv: list[str] | None = None) -> int:
                                     ("api_key_env", args.api_key_env)) if v}
     if args.credits:
         overrides["openrouter_credits"] = "once" if args.credits == "once" else (args.credits == "on")
-    if (args.session_model or "").casefold() == "carbon":
+    if (args.session_model or "").casefold() in ("carbon", "helium"):
+        alias = (args.session_model or "").casefold()
         if args.cont or args.resume is not None:
-            print("Use /model carbon in the resumed session to switch its connection.", file=sys.stderr)
+            print(f"Use /model {alias} in the resumed session to switch its connection.", file=sys.stderr)
             return 2
-        overrides["model"] = subscriptions.CARBON
+        overrides["model"] = subscriptions.CARBON if alias == "carbon" else subscriptions.HELIUM
         cfg = session.new_config(cwd, interactive=False, overrides=overrides)
         if subscriptions.route(cfg) != "neon":
-            print("Carbon needs a saved Antigravity subscription connection.", file=sys.stderr)
+            print(f"{alias.capitalize()} needs a saved Antigravity subscription connection.", file=sys.stderr)
             return 2
     elif subscriptions.is_argon(args.session_model):
         model = subscriptions.argon_model(args.session_model)

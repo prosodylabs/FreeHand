@@ -132,6 +132,7 @@ CONTEXT_WINDOWS = {"gpt-6.2-astra": 1050000, "gpt-6.2-sol": 1050000, "gpt-6.1-te
                    "claude-sonnet-4-5": 200000, "claude-opus-4-5": 200000,
                    # Mainstream third-party models when GET /models omits a context window.
                    "gemini-4-neon": 1048576, "gemini-4-hydrogen": 1048576, "gemini-4-carbon": 1048576,
+                   "gemini-helium": 1048576, "gemini-4-helium": 1048576,
                    "gemini-4-argon": 1048576, "gemini-3.8-flash": 1048576, "gemini-3.1-pro-preview": 1048576,
                    "gemini-2.5-pro": 1048576, "gemini-2.5-flash": 1048576,
                    "deepseek-v4-pro": 1048576, "deepseek-v4.1-flash": 1048576, "deepseek-v4-flash": 1048576,
@@ -570,11 +571,11 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
             if choice:
                 if argon:
                     cid = choice["connection"] if choice["route"] == "openrouter" else None
-                elif selected == subscriptions.CARBON:
+                elif selected in (subscriptions.CARBON, subscriptions.HELIUM):
                     cid = choice["connection"] if choice["route"] == "google" else None
                 elif choice["route"] != "openrouter":
                     cid = choice["connection"]
-        elif argon or selected == subscriptions.CARBON:
+        elif argon or selected in (subscriptions.CARBON, subscriptions.HELIUM):
             matches = subscriptions.argon_route if argon else subscriptions.route
             cid = next((k for k, p in (settings.get("connections") or {}).items()
                         if isinstance(p, dict) and isinstance(p.get("config"), dict)

@@ -1317,6 +1317,8 @@ class Controller:
             if connections.model_menu():
                 if value.casefold() == "carbon":
                     value = subscriptions.CARBON
+                elif value.casefold() == "helium":
+                    value = subscriptions.HELIUM
                 try:
                     connections.choose_model(self.agent, value)
                 except (ValueError, SessionBusy) as exc:

@@ -29,7 +29,12 @@ KEY = "OPENROUTER_API_KEY"
 ASTRA = "gpt-6.3-astra"
 NEON = "google/gemini-4-neon"
 CARBON = "google/gemini-4-carbon"
-AGY_EFFORTS = {NEON: ("low", "medium", "high", "xhigh"), CARBON: ("low", "medium", "high")}
+HELIUM = "google/gemini-helium"
+AGY_EFFORTS = {
+    NEON: ("low", "medium", "high", "xhigh"),
+    CARBON: ("low", "medium", "high"),
+    HELIUM: ("low", "medium", "high", "xhigh"),
+}
 ARGON_NORMAL = "google/gemini-4-argon"
 ARGON = ARGON_NORMAL + ":batch"
 ARGON_MODELS = (ARGON, ARGON_NORMAL)

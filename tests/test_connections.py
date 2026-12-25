@@ -300,7 +300,7 @@ def test_model_info_includes_per_model_efforts(client):
                     "subscription_route": "neon",
                     "model": "google/gemini-4-neon",
                 },
-                "models": ["google/gemini-4-neon", "google/gemini-4-carbon"],
+                "models": ["google/gemini-4-neon", "google/gemini-4-carbon", "google/gemini-helium"],
             },
             "gw": {
                 "name": "Gateway",
@@ -311,6 +311,7 @@ def test_model_info_includes_per_model_efforts(client):
         "model_menu": {
             "google/gemini-4-neon": {"connection": "neon", "label": "Neon", "route": "google"},
             "google/gemini-4-carbon": {"connection": "neon", "label": "Carbon", "route": "google"},
+            "google/gemini-helium": {"connection": "neon", "label": "Helium", "route": "google"},
             "deepseek-v4.1-flash": {"connection": "gw", "label": "DeepSeek", "route": "kaya"},
         },
     }
@@ -321,4 +322,10 @@ def test_model_info_includes_per_model_efforts(client):
     by_model = {row["model"]: row for row in info["available_models"]}
     assert by_model["google/gemini-4-neon"]["efforts"] == ["low", "medium", "high", "xhigh"]
     assert by_model["google/gemini-4-carbon"]["efforts"] == ["low", "medium", "high"]
+    assert by_model["google/gemini-helium"]["efforts"] == ["low", "medium", "high", "xhigh"]
+    assert by_model["google/gemini-helium"]["route"] == "google"
+    assert by_model["google/gemini-helium"]["subscription"] is True
+    assert by_model["google/gemini-helium"]["paid_fallback"] is False
+    assert session.context_window("google/gemini-helium") == 1048576
+    assert subscriptions.HELIUM.removeprefix("google/") + "-xhigh" == "gemini-helium-xhigh"
     assert isinstance(by_model["deepseek-v4.1-flash"]["efforts"], list)
