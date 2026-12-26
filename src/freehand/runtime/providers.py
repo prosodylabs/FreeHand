@@ -237,7 +237,11 @@ class Responses:
 
     def pair_calls(self, items: list[dict[str, Any]], text: str) -> int:
         """Each output goes after the run of calls and outputs its call belongs to."""
-        have = {it.get("call_id") for it in items if it.get("type") == "function_call_output"}
+        have = {
+            it.get("call_id")
+            for it in items
+            if it.get("type") == "function_call_output" and isinstance(it.get("call_id"), str) and it.get("call_id")
+        }
         out: list[dict[str, Any]] = []
         pending: list[Any] = []
         added = 0
@@ -248,8 +252,9 @@ class Responses:
                 pending = []
             if it:
                 out.append(it)
-            if it.get("type") == "function_call" and it.get("call_id") not in have:
-                pending.append(it.get("call_id"))
+            cid = it.get("call_id")
+            if it.get("type") == "function_call" and isinstance(cid, str) and cid and cid not in have:
+                pending.append(cid)
         items[:] = out
         return added
 
@@ -279,8 +284,19 @@ class Responses:
         return kept, calls, text
 
     def open_calls(self, items: list[dict[str, Any]]) -> list[str]:
-        answered = {i.get("call_id") for i in items if i.get("type") == "function_call_output"}
-        return [i.get("call_id") for i in items if i.get("type") == "function_call" and i.get("call_id") not in answered]
+        answered = {
+            i.get("call_id")
+            for i in items
+            if i.get("type") == "function_call_output" and isinstance(i.get("call_id"), str) and i.get("call_id")
+        }
+        return [
+            i["call_id"]
+            for i in items
+            if i.get("type") == "function_call"
+            and isinstance(i.get("call_id"), str)
+            and i.get("call_id")
+            and i["call_id"] not in answered
+        ]
 
     def strip_images(self, items: list[dict[str, Any]]) -> int:
         removed = 0
@@ -312,9 +328,14 @@ class Responses:
     @staticmethod
     def sendable(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """What of the transcript can go out. With store=false a reasoning item verifies only by its encrypted content,
-        so one without it (cut off, or written by hand) would fail every later request; it stays in the transcript."""
-        return [it for it in items if not (isinstance(it, dict) and it.get("type") == "reasoning"
-                                           and not it.get("encrypted_content"))]
+        so one without it (cut off, or written by hand) would fail every later request; it stays in the transcript.
+        Malformed, missing-call_id, orphaned, or duplicate function_call_output items (e.g. after a self-edited
+        context or cross-API conversion) are also cleaned on the wire so OpenAI Responses never rejects the turn."""
+        filtered = [
+            it for it in items
+            if isinstance(it, dict) and not (it.get("type") == "reasoning" and not it.get("encrypted_content"))
+        ]
+        return _sanitize_responses_items(filtered, missing_output="[harness] tool output missing or trimmed")
 
     def body(self, agent: Any, plan: bool) -> dict[str, Any]:
         cfg = agent.cfg
@@ -1073,9 +1094,18 @@ class Chat:
         return [msg], calls, _text(msg.get("content"))
 
     def open_calls(self, items: list[dict[str, Any]]) -> list[str]:
-        answered = {i.get("tool_call_id") for i in items if i.get("role") == "tool"}
-        return [c.get("id") for i in items if i.get("role") == "assistant" for c in i.get("tool_calls") or []
-                if c.get("id") not in answered]
+        answered = {
+            i.get("tool_call_id")
+            for i in items
+            if i.get("role") == "tool" and isinstance(i.get("tool_call_id"), str) and i.get("tool_call_id")
+        }
+        return [
+            c["id"]
+            for i in items
+            if i.get("role") == "assistant"
+            for c in i.get("tool_calls") or []
+            if isinstance(c, dict) and isinstance(c.get("id"), str) and c.get("id") and c["id"] not in answered
+        ]
 
     def strip_images(self, items: list[dict[str, Any]]) -> int:
         removed = 0
@@ -1589,10 +1619,22 @@ class Anthropic:
         return ([{"role": "assistant", "content": blocks}] if blocks else []), calls, text
 
     def open_calls(self, items: list[dict[str, Any]]) -> list[str]:
-        answered = {b.get("tool_use_id") for i in items if i.get("role") == "user" and isinstance(i.get("content"), list)
-                    for b in i["content"] if isinstance(b, dict) and b.get("type") == "tool_result"}
-        return [b.get("id") for i in items if i.get("role") == "assistant" and isinstance(i.get("content"), list)
-                for b in i["content"] if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id") not in answered]
+        answered = {
+            b.get("tool_use_id")
+            for i in items
+            if i.get("role") == "user" and isinstance(i.get("content"), list)
+            for b in i["content"]
+            if isinstance(b, dict) and b.get("type") == "tool_result"
+            and isinstance(b.get("tool_use_id"), str) and b.get("tool_use_id")
+        }
+        return [
+            b["id"]
+            for i in items
+            if i.get("role") == "assistant" and isinstance(i.get("content"), list)
+            for b in i["content"]
+            if isinstance(b, dict) and b.get("type") == "tool_use"
+            and isinstance(b.get("id"), str) and b.get("id") and b["id"] not in answered
+        ]
 
     def strip_images(self, items: list[dict[str, Any]]) -> int:
         removed = 0
@@ -2115,6 +2157,78 @@ def chat_to_responses(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def _sanitize_responses_items(
+    items: list[dict[str, Any]],
+    *,
+    missing_output: str | None = None,
+) -> list[dict[str, Any]]:
+    """Ensure Responses-format tool call/output pairs are valid for strict APIs.
+
+    Drops malformed/duplicate function_call items, drops orphaned or duplicate
+    function_call_output items (whose call_id has no preceding valid call),
+    re-attaches a null/empty call_id output only when it immediately follows an
+    unanswered call in the same call/output run (e.g. a trimmed tool result),
+    and optionally pairs any remaining unanswered calls.
+    """
+    seen_calls_scan: set[str] = set()
+    has_valid_output: set[str] = set()
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        t = it.get("type")
+        cid = it.get("call_id")
+        if t == "function_call":
+            name = it.get("name")
+            if isinstance(cid, str) and cid.strip() and isinstance(name, str) and name.strip() and cid not in seen_calls_scan:
+                seen_calls_scan.add(cid)
+        elif t == "function_call_output":
+            if isinstance(cid, str) and cid in seen_calls_scan:
+                has_valid_output.add(cid)
+
+    out: list[dict[str, Any]] = []
+    seen_calls: set[str] = set()
+    emitted_outputs: set[str] = set()
+    pending_unanswered: list[str] = []
+
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        t = it.get("type")
+        if t == "function_call":
+            cid = it.get("call_id")
+            name = it.get("name")
+            if not (isinstance(cid, str) and cid.strip() and isinstance(name, str) and name.strip()):
+                continue
+            if cid in seen_calls:
+                continue
+            seen_calls.add(cid)
+            if cid not in has_valid_output:
+                pending_unanswered.append(cid)
+            args = it.get("arguments")
+            if not isinstance(args, str):
+                it = {**it, "arguments": json.dumps(args) if args is not None else "{}"}
+            out.append(it)
+        elif t == "function_call_output":
+            cid = it.get("call_id")
+            raw_out = it.get("output")
+            clean_out = "" if raw_out is None else raw_out
+            if isinstance(cid, str) and cid.strip():
+                if cid in seen_calls and cid not in emitted_outputs:
+                    emitted_outputs.add(cid)
+                    out.append(it if raw_out is not None else {**it, "output": clean_out})
+            elif pending_unanswered:
+                repaired_id = pending_unanswered.pop(0)
+                emitted_outputs.add(repaired_id)
+                out.append({**it, "call_id": repaired_id, "output": clean_out})
+        else:
+            pending_unanswered.clear()
+            out.append(it)
+
+    if missing_output is not None:
+        Responses().pair_calls(out, missing_output)
+    return out
+
+
 def convert(items: list[dict[str, Any]], src: str, dst: str) -> list[dict[str, Any]] | None:
     """*items* in the transcript format of *dst*, or None when *src* or *dst* is unknown."""
     if src == dst and src in PROVIDERS:
@@ -2123,7 +2237,10 @@ def convert(items: list[dict[str, Any]], src: str, dst: str) -> list[dict[str, A
                CHAT: chat_to_responses, COPILOT: chat_to_responses}.get(src)
     from_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_anthropic,
                  CHAT: responses_to_chat, COPILOT: responses_to_chat}.get(dst)
-    return from_resp(to_resp(items)) if to_resp and from_resp else None
+    if not to_resp or not from_resp:
+        return None
+    canonical = _sanitize_responses_items(to_resp(items), missing_output="[harness] tool output missing or trimmed")
+    return from_resp(canonical)
 
 def get(name: str | None) -> Any:
     try:

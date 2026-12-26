@@ -837,3 +837,51 @@ def test_a_tool_result_that_is_already_a_string_goes_out_unchanged():
     agent = SimpleNamespace(cfg={"api_base": "https://gateway.example/v1", "model": "m", "send_reasoning": "auto"},
                             prompt="sys", items=items, tools=[])
     assert [m for m in chat.body(agent)["messages"] if m["role"] == "tool"] == items
+
+
+def test_convert_and_responses_sendable_repair_missing_call_id_and_orphan_tool_outputs():
+    # Self-trimmed Chat transcript: orphan tool outputs, null tool_call_id right after a call,
+    # null tool_call_id with no preceding call, and an unanswered call.
+    chat_items = [
+        {"role": "user", "content": "start"},
+        {"role": "tool", "tool_call_id": "orphan_1", "content": "stale output"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_a", "type": "function", "function": {"name": "bash", "arguments": '{"command":"ls"}'}}]},
+        {"role": "tool", "content": "[trimmed]"},
+        {"role": "assistant", "content": "thinking"},
+        {"role": "tool", "tool_call_id": None, "content": "[stray trimmed]"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_b", "type": "function", "function": {"name": "bash", "arguments": '{"command":"pwd"}'}}]},
+        {"role": "user", "content": "continue"},
+    ]
+    converted = providers.convert(chat_items, providers.CHAT, providers.RESPONSES)
+    fcos = [it for it in converted if it.get("type") == "function_call_output"]
+    fcs = [it for it in converted if it.get("type") == "function_call"]
+    assert [it["call_id"] for it in fcs] == ["call_a", "call_b"]
+    assert [(it["call_id"], it["output"]) for it in fcos] == [
+        ("call_a", "[trimmed]"),
+        ("call_b", "[harness] tool output missing or trimmed"),
+    ]
+    assert all(it.get("call_id") for it in fcos)
+
+    # Even without convert() (already in Responses format), Responses.sendable() strips
+    # missing-call_id, orphaned, and duplicate function_call_output items without mutating the transcript.
+    dirty_responses = [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "go"}]},
+        {"type": "function_call_output", "call_id": "orphan_before", "output": "bad"},
+        {"type": "function_call", "call_id": "call_1", "name": "bash", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": None, "output": "[trimmed]"},
+        {"type": "function_call_output", "call_id": "call_1", "output": "real"},
+        {"type": "function_call_output", "call_id": "call_1", "output": "dup"},
+        {"type": "function_call_output", "call_id": None, "output": "stray"},
+        {"type": "function_call", "call_id": "call_2", "name": "bash", "arguments": "{}"},
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "now"}]},
+    ]
+    sent = providers.Responses.sendable(dirty_responses)
+    sent_fcos = [it for it in sent if it.get("type") == "function_call_output"]
+    assert [(it["call_id"], it["output"]) for it in sent_fcos] == [
+        ("call_1", "real"),
+        ("call_2", "[harness] tool output missing or trimmed"),
+    ]
+    assert len(dirty_responses) == 9
+
