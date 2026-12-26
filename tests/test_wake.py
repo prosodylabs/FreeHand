@@ -284,3 +284,37 @@ def test_busy_untracked_wake_persists_durably_across_turn_error_and_unpauses(tmp
         gate.set()
         drv.quit()
         srv.close()
+
+
+def test_has_unresolved_wakes_ignores_terminal_and_superseded(tmp_path):
+    from freehand.ui import _has_unresolved_wakes
+
+    sdir = tmp_path / "sess"
+    wakes = sdir / ".state" / "wakes"
+    receipts = sdir / ".state" / "wake-receipts"
+    log_dir = sdir / "log"
+    wakes.mkdir(parents=True)
+    receipts.mkdir(parents=True)
+    log_dir.mkdir(parents=True)
+
+    assert not _has_unresolved_wakes(sdir)
+
+    key_active = "a" * 32
+    active = wakes / f"{key_active}.unconfirmed.json"
+    active.write_text('{"source":"x","text":"hi"}')
+    (receipts / f"{key_active}.json").write_text('{"state":"started"}')
+    assert _has_unresolved_wakes(sdir)
+
+    # Terminal receipt clears unresolved_effects even if the historical file stays on disk.
+    (receipts / f"{key_active}.json").write_text('{"state":"failed"}')
+    assert not _has_unresolved_wakes(sdir)
+
+    # Legacy or stuck-started unconfirmed file strictly older than a newer journal write is historical.
+    legacy = wakes / "1798000000-deadbeef.unconfirmed.json"
+    legacy.write_text('{"source":"x","text":"old"}')
+    assert _has_unresolved_wakes(sdir)
+    journal = log_dir / "journal.jsonl"
+    journal.write_text('{"kind":"turn"}\n')
+    os.utime(legacy, ns=(journal.stat().st_mtime_ns - 10_000_000, journal.stat().st_mtime_ns - 10_000_000))
+    assert not _has_unresolved_wakes(sdir)
+

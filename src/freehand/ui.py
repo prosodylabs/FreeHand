@@ -122,6 +122,35 @@ NOT_VERBS = {"anything", "billing", "ceiling", "evening", "everything", "morning
              "spring", "string", "thing", "things"}
 
 
+def _has_unresolved_wakes(session_dir: Path) -> bool:
+    """Only treat unconfirmed wakes as active unresolved effects if non-terminal and not superseded by a later turn."""
+    wakes = session_dir / ".state" / "wakes"
+    if not wakes.is_dir():
+        return False
+    journal = session_dir / "log" / "journal.jsonl"
+    try:
+        journal_mtime = journal.stat().st_mtime_ns if journal.is_file() else 0
+    except OSError:
+        journal_mtime = 0
+    for path in wakes.glob("*.unconfirmed.json"):
+        key = path.name.partition(".")[0]
+        if re.fullmatch(r"[0-9a-f]{32}", key):
+            receipt = session_dir / ".state" / "wake-receipts" / f"{key}.json"
+            try:
+                state = json.loads(receipt.read_text(encoding="utf-8")).get("state")
+            except (OSError, ValueError, AttributeError):
+                state = None
+            if state in ("completed", "failed"):
+                continue
+        try:
+            if journal_mtime and path.stat().st_mtime_ns < journal_mtime:
+                continue
+        except OSError:
+            continue
+        return True
+    return False
+
+
 def compaction_note(data: dict[str, Any]) -> str:
     if data.get("error"):
         return "Context compaction skipped: " + str(data["error"])
@@ -2370,7 +2399,7 @@ class Interactive:
                 meta = agent.meta if isinstance(agent.meta, dict) else {}
                 quota_resume = meta.get("quota_resume_at")
                 waiting = bool(quota_resume)
-                unresolved = any((self.dir / ".state/wakes").glob("*.unconfirmed.json"))
+                unresolved = _has_unresolved_wakes(self.dir)
                 snap = dict(readiness=readiness, busy=bool(self.busy), draft=draft, pending=pending,
                             unresolved_effects=unresolved,
                             outstanding_tools=self._tools, waiting_capacity=waiting, last_turn_result=self._last_result,
