@@ -382,7 +382,7 @@ def _token_stamp(home: str) -> tuple[int, int] | None:
 def login_status(home: str) -> tuple[bool, Path | None]:
     """Bind a cached zero to the CLI sign-in. Never read or copy Antigravity's credential files."""
     try:
-        status = subprocess.run(["agy", "login", "--status"], env=profile_env(home), timeout=5,
+        status = subprocess.run(["agy", "login", "--status"], env=profile_env(home), timeout=12,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         match = re.search(rb"[^\s@]+@[^\s@]+", status.stdout or b"")
         if status.returncode == 0 and match:
@@ -406,9 +406,16 @@ def _profiles(agent: Any, homes: list[str]) -> Iterator[tuple[str, Path | None, 
         agent._check_cancel()
         stamp = _token_stamp(home)
         if home not in agent._profile_keys or (stamp is not None and stamps.get(home) != stamp):
-            agent._profile_keys[home] = login_status(home)[1]
-            stamps[home] = stamp
-        key = agent._profile_keys[home]
+            ok, detected = login_status(home)
+            if ok:
+                agent._profile_keys[home] = detected
+                stamps[home] = stamp
+                key = detected
+            else:
+                # Transient CLI timeout/error: retain any prior known key and retry on the next turn.
+                key = agent._profile_keys.get(home)
+        else:
+            key = agent._profile_keys[home]
         if key and key in checked:
             continue
         checked.add(key)
@@ -450,9 +457,8 @@ def select_profile(agent: Any, *, skip_homes: set[str] | None = None) -> tuple[s
         agent.agy_balances[home] = ("exhausted" if empty else "available", until)
         if hasattr(agent, "agy_windows"):
             agent.agy_windows[home] = details["windows"]
-        if cached and not until:
-            cooldowns.clear(key)
         if not empty:
+            cooldowns.clear(key)
             return home, None
         cooldowns.save(key, until)
         resets.append(until)
@@ -960,6 +966,14 @@ def _record_agy_tools(agent: Any, tools: list[dict[str, Any]] | None) -> None:
                       **({"diff": tool["diff"]} if tool.get("diff") else {}))
 
 
+def _merge_wakes(dest: list[tuple[str, Path]], incoming: list[tuple[str, Path]] | None) -> None:
+    seen = {receipt for _, receipt in dest}
+    for item in incoming or ():
+        if item[1] not in seen:
+            dest.append(item)
+            seen.add(item[1])
+
+
 def _save_agy_conversation(agent: Any, home: str, cid: str) -> None:
     if not _has_agy_conversation_db(home, cid):
         return
@@ -1049,6 +1063,7 @@ def neon(agent: Any) -> str | None:
     transient_recoveries = 0
     pending_home: str | None = None
     prior_reply_parts: list[str] = []
+    prior_wakes: list[tuple[str, Path]] = []
     turn_counted = False
 
     def _peek_profile() -> str | None:
@@ -1071,9 +1086,10 @@ def neon(agent: Any) -> str | None:
                     break
                 neon_acp.close(agent)
                 if continue_from is not None:
-                    if not banner_unconfirmed_homes and not credits_enabled(agent.cfg):
+                    if not credits_enabled(agent.cfg):
                         if not agent.wait_or_fallback("Antigravity Gemini", reset):
                             rolled_homes.clear()
+                            banner_unconfirmed_homes.clear()
                             agent._profile_keys.clear()
                             if hasattr(agent, "_profile_stamps"):
                                 agent._profile_stamps.clear()
@@ -1083,7 +1099,7 @@ def neon(agent: Any) -> str | None:
                         "All Antigravity profiles reached quota mid-turn after workspace actions had already "
                         "started. Check the workspace before continuing; no task was replayed on OpenRouter."
                     )
-                if banner_unconfirmed_homes:
+                if banner_unconfirmed_homes and credits_enabled(agent.cfg):
                     raise AntigravityError(
                         "Antigravity reported quota reached, but exhaustion could not be verified across all "
                         "profiles. Check `agy usage --json` before retrying; no paid request was sent."
@@ -1095,6 +1111,7 @@ def neon(agent: Any) -> str | None:
                     agent.save_meta()
                     return None
                 rolled_homes.clear()
+                banner_unconfirmed_homes.clear()
                 agent._profile_keys.clear()  # A sign-in could have changed during a multi-day wait.
                 if hasattr(agent, "_profile_stamps"):
                     agent._profile_stamps.clear()
@@ -1203,20 +1220,32 @@ def neon(agent: Any) -> str | None:
             try:
                 result = _acp(agent, home, model_id, mode, resume, fork_from, blocks, fallback_blocks=fallback_blocks)
             except neon_acp.ProtocolError as exc:
+                cid = exc.conversation_id or (continue_from[1] if continue_from else "")
+                post_db_stamp = _agy_db_stamp(home, cid)
+                db_updated = post_db_stamp is not None and (pre_db_stamp is None or post_db_stamp != pre_db_stamp)
                 if exc.quota_exhausted and home not in rolled_homes:
                     neon_acp.close(agent)
                     rolled_homes.add(home)
                     _record_midturn_exhaustion(agent, home)
-                    if not exc.mutated and continue_from is None:
+                    if not exc.mutated and not exc.has_children and not exc.has_wakes and continue_from is None:
                         agent.observe("transport_fallback",
                                       message="Antigravity profile hit quota before making workspace changes; "
                                               "checking remaining profiles.")
                         continue
-                    cid = exc.conversation_id or (continue_from[1] if continue_from else "")
-                    if not exc.has_children and not exc.has_wakes and _has_agy_conversation_db(home, cid):
+                    # Native SQLite DB continuation never replays completed steps or steered wakes;
+                    # when a wake was steered, require an observed DB write before resuming elsewhere.
+                    can_continue_db = (
+                        not exc.has_running_child
+                        and _has_agy_conversation_db(home, cid)
+                        and (not exc.has_wakes or db_updated)
+                    )
+                    if can_continue_db:
                         _record_agy_tools(agent, exc.tools)
                         nxt = _peek_profile()
                         if nxt is not None:
+                            if exc.partial_text:
+                                prior_reply_parts.append(exc.partial_text)
+                            _merge_wakes(prior_wakes, exc.wakes)
                             continue_from = (home, cid)
                             continue_reason = "quota"
                             pending_home = nxt
@@ -1225,26 +1254,30 @@ def neon(agent: Any) -> str | None:
                                                   "profile to continue.",
                                           preserve_output=True)
                             continue
-                        if not banner_unconfirmed_homes and not credits_enabled(agent.cfg):
+                        if not credits_enabled(agent.cfg):
+                            if exc.partial_text:
+                                prior_reply_parts.append(exc.partial_text)
+                            _merge_wakes(prior_wakes, exc.wakes)
                             continue_from = (home, cid)
                             continue_reason = "quota"
                             continue
+                    if _has_agy_conversation_db(home, cid) and (db_updated or exc.mutated or continue_from is not None):
                         _save_agy_conversation(agent, home, cid)
-                cid = exc.conversation_id or (continue_from[1] if continue_from else "")
-                post_db_stamp = _agy_db_stamp(home, cid) if (exc.timed_out or exc.disconnected) else None
                 turn_persisted = (
                     post_db_stamp is not None
-                    and (pre_db_stamp is None or post_db_stamp != pre_db_stamp
-                         or exc.mutated or bool(exc.partial_text) or continue_from is not None)
+                    and (db_updated
+                         or (not exc.has_wakes
+                             and (exc.mutated or bool(exc.partial_text) or continue_from is not None)))
                 )
                 if (exc.timed_out or exc.disconnected) and not exc.quota_exhausted and turn_persisted:
                     _record_agy_tools(agent, exc.tools)
                     reason_label = "timed out" if exc.timed_out else "disconnected"
-                    if transient_recoveries < 1 and not exc.has_children and not exc.has_wakes:
+                    if transient_recoveries < 1 and not exc.has_running_child:
                         transient_recoveries += 1
                         neon_acp.close(agent)
                         if exc.partial_text:
                             prior_reply_parts.append(exc.partial_text)
+                        _merge_wakes(prior_wakes, exc.wakes)
                         continue_from = (home, cid)
                         continue_reason = reason_label
                         pending_home = home
@@ -1314,47 +1347,55 @@ def neon(agent: Any) -> str | None:
             cid = result.get("conversation_id") or (continue_from[1] if continue_from else "")
             mutated = bool(result.get("mutated"))
             has_children = bool(result.get("has_children"))
+            has_running_child = bool(result.get("has_running_child"))
             has_wakes = bool(result.get("has_wakes") or result.get("wakes"))
-            if transport == "acp" and not has_children and not has_wakes:
-                if not mutated and continue_from is None:
-                    nxt = _peek_profile()
-                    if nxt is not None:
-                        pending_home = nxt
-                        agent.observe("transport_fallback",
-                                      message="Antigravity profile hit quota before making workspace changes; "
-                                              "switching to another profile.")
-                        continue
-                    if not banner_unconfirmed_homes:
-                        agent.observe("transport_fallback",
-                                      message="Antigravity profile hit quota before making workspace changes; "
-                                              "checking remaining profiles.")
-                        continue
-                elif _has_agy_conversation_db(home, cid):
-                    nxt = _peek_profile()
-                    if nxt is not None:
-                        if pre_text:
-                            prior_reply_parts.append(pre_text)
-                        continue_from = (home, cid)
-                        continue_reason = "quota"
-                        pending_home = nxt
-                        agent.observe("transport_fallback",
-                                      message="Antigravity profile hit quota mid-turn; switching to another "
-                                              "profile to continue.",
-                                      preserve_output=True)
-                        continue
-                    if not banner_unconfirmed_homes and not credits_enabled(agent.cfg):
-                        if pre_text:
-                            prior_reply_parts.append(pre_text)
-                        continue_from = (home, cid)
-                        continue_reason = "quota"
-                        continue
-                    _save_agy_conversation(agent, home, cid)
+            if transport == "acp" and not mutated and not has_children and not has_wakes and continue_from is None:
+                nxt = _peek_profile()
+                if nxt is not None:
+                    pending_home = nxt
+                    agent.observe("transport_fallback",
+                                  message="Antigravity profile hit quota before making workspace changes; "
+                                          "switching to another profile.")
+                    continue
+                if not banner_unconfirmed_homes or not credits_enabled(agent.cfg):
+                    agent.observe("transport_fallback",
+                                  message="Antigravity profile hit quota before making workspace changes; "
+                                          "checking remaining profiles.")
+                    continue
+            elif transport == "acp" and not has_running_child and _has_agy_conversation_db(home, cid):
+                # Native SQLite DB continuation preserves already-processed steered wakes and tool steps
+                # inside <cid>.db without replaying anything.
+                nxt = _peek_profile()
+                if nxt is not None:
+                    if pre_text:
+                        prior_reply_parts.append(pre_text)
+                    _merge_wakes(prior_wakes, result.get("wakes"))
+                    continue_from = (home, cid)
+                    continue_reason = "quota"
+                    pending_home = nxt
+                    agent.observe("transport_fallback",
+                                  message="Antigravity profile hit quota mid-turn; switching to another "
+                                          "profile to continue.",
+                                  preserve_output=True)
+                    continue
+                if not credits_enabled(agent.cfg):
+                    if pre_text:
+                        prior_reply_parts.append(pre_text)
+                    _merge_wakes(prior_wakes, result.get("wakes"))
+                    continue_from = (home, cid)
+                    continue_reason = "quota"
+                    continue
+                _save_agy_conversation(agent, home, cid)
+            elif transport == "acp" and _has_agy_conversation_db(home, cid):
+                _save_agy_conversation(agent, home, cid)
             raise AntigravityError(f"{quota_banner.group().strip()} Check the workspace before retrying. "
                                    "No task was replayed.")
         break
     if prior_reply_parts:
         reply = "\n\n".join([*prior_reply_parts, reply])
-    wakes = result.get("wakes", []) if transport == "acp" else []
+    wakes = list(prior_wakes)
+    if transport == "acp":
+        _merge_wakes(wakes, result.get("wakes"))
     for text, _ in wakes:
         agent.items.append({"role": "user", "content": text})
         agent.journal("user", text=text, queued=True, steered=True)

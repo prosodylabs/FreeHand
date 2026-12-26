@@ -44,7 +44,8 @@ class ProtocolError(Exception):
     def __init__(self, message: str, *, code: int | None = None, detail: str = "",
                  mutated: bool = False, quota_exhausted: bool = False,
                  conversation_id: str = "", tools: list[dict] | None = None,
-                 has_children: bool = False, has_wakes: bool = False,
+                 has_children: bool = False, has_running_child: bool = False,
+                 has_wakes: bool = False, wakes: list[tuple[str, Path]] | None = None,
                  timed_out: bool = False, disconnected: bool = False,
                  partial_text: str = "") -> None:
         super().__init__(message)
@@ -55,7 +56,9 @@ class ProtocolError(Exception):
         self.conversation_id = conversation_id
         self.tools = list(tools) if tools else []
         self.has_children = has_children
+        self.has_running_child = has_running_child
         self.has_wakes = has_wakes
+        self.wakes = list(wakes) if wakes else []
         self.timed_out = timed_out
         self.disconnected = disconnected
         self.partial_text = partial_text
@@ -852,8 +855,12 @@ class Client:
         except ProtocolError as exc:
             close_thought()
             # Neither child actions nor a concurrent prompt may be replayed on another profile.
-            exc.has_children = exc.has_children or bool(children.steps) or children.has_running_child()
+            running_child = children.has_running_child()
+            exc.has_running_child = exc.has_running_child or running_child
+            exc.has_children = exc.has_children or bool(children.steps) or running_child
             exc.has_wakes = exc.has_wakes or bool(agent.acp_receipts)
+            if not exc.wakes and wakes:
+                exc.wakes = list(wakes.values())
             exc.mutated = exc.mutated or mutated or exc.has_children or exc.has_wakes
             exc.conversation_id = exc.conversation_id or self.session
             if not exc.partial_text and parts:
@@ -876,14 +883,17 @@ class Client:
                 pass
             raise
         close_thought()
-        has_children = bool(children.steps)
+        running_child = children.has_running_child()
+        has_children = bool(children.steps) or running_child
         has_wakes = bool(agent.acp_receipts)
         mutated = mutated or has_children or has_wakes
+        wake_list = list(wakes.values())
         if blocked_title is not None:
             raise ProtocolError(f"Tool approval required for {blocked_title}. Freehand did not grant it.",
                                 mutated=mutated, conversation_id=self.session,
                                 tools=[tools[k] for k in tool_order if k in tools],
-                                has_children=has_children, has_wakes=has_wakes)
+                                has_children=has_children, has_running_child=running_child,
+                                has_wakes=has_wakes, wakes=wake_list)
         if result.get("stopReason") != "end_turn":
             reason = _text(result.get("stopReason"))
             extra = f" ({reason})" if reason else ""
@@ -892,16 +902,18 @@ class Client:
                                 quota_exhausted=_is_quota_error(None, reason, reason, self.stderr_tail),
                                 conversation_id=self.session,
                                 tools=[tools[k] for k in tool_order if k in tools],
-                                has_children=has_children, has_wakes=has_wakes)
+                                has_children=has_children, has_running_child=running_child,
+                                has_wakes=has_wakes, wakes=wake_list)
         usage.update(_usage(result))
         return {
             "response": "".join(parts),
-            "wakes": list(wakes.values()),
+            "wakes": wake_list,
             "conversation_id": self.session,
             "usage": usage,
             "tools": [tools[k] for k in tool_order if k in tools],
             "mutated": mutated,
             "has_children": has_children,
+            "has_running_child": running_child,
             "has_wakes": has_wakes,
         }
 

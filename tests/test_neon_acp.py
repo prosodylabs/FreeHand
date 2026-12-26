@@ -158,6 +158,34 @@ for line in sys.stdin:
                                                           "subscription to increase your limits. Resets in 2h3m13s."))
                 send(id=req["id"], result=dict(stopReason="end_turn"))
                 continue
+            if prompt.endswith("steer-banner-db"):
+                import sqlite3
+                update("agent_message_chunk", content=text("Handled steered wake on first."))
+                update("tool_call", toolCallId="mut-steer-banner", kind="edit", title="Edit after steered wake",
+                       status="completed", content=[dict(type="diff", path="work.py", oldText="a\\n", newText="w\\n")])
+                conv_dir = home / ".gemini" / "antigravity-cli" / "conversations"
+                conv_dir.mkdir(parents=True, exist_ok=True)
+                with sqlite3.connect(str(conv_dir / f"{sid}.db")) as con:
+                    con.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, label TEXT)")
+                    con.execute("INSERT INTO steps (label) VALUES (?)", ("steered-wake-step",))
+                update("agent_message_chunk", content=text("⚠ Individual quota reached. Please upgrade your "
+                                                          "subscription to increase your limits. Resets in 2h3m13s."))
+                send(id=req["id"], result=dict(stopReason="end_turn"))
+                held = []
+                continue
+            if prompt.endswith("steer-quota-db"):
+                import sqlite3
+                update("agent_message_chunk", content=text("Handled steered wake before 429."))
+                update("tool_call", toolCallId="mut-steer-429", kind="edit", title="Edit before steered 429",
+                       status="completed", content=[dict(type="diff", path="work.py", oldText="a\\n", newText="q\\n")])
+                conv_dir = home / ".gemini" / "antigravity-cli" / "conversations"
+                conv_dir.mkdir(parents=True, exist_ok=True)
+                with sqlite3.connect(str(conv_dir / f"{sid}.db")) as con:
+                    con.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, label TEXT)")
+                    con.execute("INSERT INTO steps (label) VALUES (?)", ("steered-429-step",))
+                send(id=req["id"], error=dict(code=429, message="RESOURCE_EXHAUSTED: quota exceeded"))
+                held = []
+                continue
             if prompt.endswith("steer-review"):
                 prompt = "review"
             held = []
@@ -183,6 +211,23 @@ for line in sys.stdin:
             if prompt == "native-quota":
                 send(id=req["id"], error=dict(code=429, message="RESOURCE_EXHAUSTED: quota exceeded"))
                 continue
+        if prompt.strip().endswith("native-child-then-banner-db") and home.name == "first":
+            import sqlite3, time
+            (home / "waiting").touch()
+            while not (home / "release").exists():
+                time.sleep(0.02)
+            update("agent_message_chunk", content=text("Subagent done on first."))
+            update("tool_call", toolCallId="mut-subagent", kind="edit", title="Edit after subagent",
+                   status="completed", content=[dict(type="diff", path="work.py", oldText="a\\n", newText="s\\n")])
+            conv_dir = home / ".gemini" / "antigravity-cli" / "conversations"
+            conv_dir.mkdir(parents=True, exist_ok=True)
+            with sqlite3.connect(str(conv_dir / f"{sid}.db")) as con:
+                con.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, label TEXT)")
+                con.execute("INSERT INTO steps (label) VALUES (?)", ("post-subagent-step",))
+            update("agent_message_chunk", content=text("⚠ Individual quota reached. Please upgrade your "
+                                                      "subscription to increase your limits. Resets in 2h3m13s."))
+            send(id=req["id"], result=dict(stopReason="end_turn"))
+            continue
         if prompt == "spawn-command":
             import subprocess, time
             child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"])
@@ -1918,3 +1963,157 @@ def test_midturn_acp_recovery_safety_gates(neon, monkeypatch):
         r["method"] == "session/prompt" and "disconnected mid-turn" in r["params"]["prompt"][0]["text"]
         for r in records3
     )
+
+
+@pytest.mark.parametrize("notice,expected_prefix", [
+    ("steer-banner-db", "Handled steered wake on first."),
+    ("steer-quota-db", "Handled steered wake before 429."),
+])
+def test_midturn_quota_after_steered_wake_syncs_db_and_confirms_receipts(neon_terminal, monkeypatch, notice, expected_prefix):
+    drv, home = neon_terminal
+    second = home.parent / "second"
+    app = drv.app
+    monkeypatch.setattr(subs, "login_status", lambda h: (True, subs.cooldowns.account_key("neon", h)))
+
+    inbox = hold_for_wake(drv, home)
+    assert wake.send_wake(app.dir, notice, source="peer")["status"] == "queued"
+    wait_until(lambda: (home / "handoff").exists(), 4, "steered wake handed off")
+    drv.wait_idle(timeout=12)
+
+    assert app.agent.meta["status"] == "idle"
+    assert app.agent.meta["antigravity"]["id"] == "conversation-first"
+    assert app.agent.meta["antigravity"]["home"] == str(second)
+    assert not list(inbox.iterdir()), "steered wake receipt must be confirmed and removed after cross-profile completion"
+    assert not app.agent.acp_receipts
+
+    expected_wake = wake.format_wake_message(notice, source="peer")
+    assert [it["content"] for it in app.agent.items[1:]] == [expected_wake, f"{expected_prefix}\n\nanswer"]
+    p2_records = [json.loads(ln) for ln in (second / "meta.jsonl").read_text().splitlines()]
+    assert any(r["method"] == "session/resume" and r["params"]["sessionId"] == "conversation-first" for r in p2_records)
+    assert not any(r["method"] == "session/new" for r in p2_records)
+    journal = [json.loads(ln) for ln in (app.dir / "log/journal.jsonl").read_text().splitlines()]
+    assert any(e["kind"] == "agy_profile_switch" and e.get("midturn") and e.get("resumed") for e in journal)
+    assert any(e["kind"] == "user" and e.get("steered") and e["text"] == expected_wake for e in journal)
+
+
+def test_midturn_quota_banner_allows_finished_child_and_preserves_cid_when_running(neon, monkeypatch):
+    a, homes, _ = neon
+    monkeypatch.setattr(subs, "login_status", lambda h: (True, subs.cooldowns.account_key("neon", h)))
+    a.cfg["stream_idle_timeout_ms"] = 500
+
+    # 1. Historical completed native child does NOT block mid-turn cross-profile DB continuation.
+    worker = NativeWorker(homes[0], parent="conversation-first", state="RUNNING")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(a.submit, "native-child-then-banner-db")
+        try:
+            wait_until(lambda: (homes[0] / "waiting").exists(), 3)
+            for i in range(1, 15):
+                worker.step(i)
+                if "agy_subagent_progress" in (a.h / "log/journal.jsonl").read_text():
+                    break
+                time.sleep(0.1)
+            assert "agy_subagent_progress" in (a.h / "log/journal.jsonl").read_text()
+            db = sqlite3.connect(homes[0] / ".gemini/antigravity-cli/conversation_summaries.db")
+            try:
+                db.execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE'")
+                db.commit()
+            finally:
+                db.close()
+        finally:
+            (homes[0] / "release").touch()
+        status, reply = fut.result(timeout=6)
+    assert status == "replied" and reply == "Subagent done on first.\n\nanswer"
+    assert a.meta["antigravity"]["id"] == "conversation-first"
+    assert a.meta["antigravity"]["home"] == str(homes[1])
+
+    # 2. A STILL-RUNNING native child fails closed, NEVER touches profile 2, and preserves meta["antigravity"].
+    a.close_neon()
+    a.meta.pop("antigravity", None)
+    a.agy_balances.clear()
+    for h in homes:
+        for fname in ("events", "meta.jsonl", "waiting", "release"):
+            (h / fname).unlink(missing_ok=True)
+        key = a._profile_keys.get(str(h))
+        if key:
+            subs.cooldowns.clear(key)
+    db = sqlite3.connect(homes[0] / ".gemini/antigravity-cli/conversation_summaries.db")
+    try:
+        db.execute("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_RUNNING'")
+        db.commit()
+    finally:
+        db.close()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(a.submit, "native-child-then-banner-db")
+        try:
+            wait_until(lambda: (homes[0] / "waiting").exists(), 3)
+        finally:
+            (homes[0] / "release").touch()
+        st2, err2 = fut.result(timeout=6)
+    assert st2 == "error" and "quota reached" in err2.lower()
+    assert not (homes[1] / "events").exists()
+    assert a.meta["antigravity"]["id"] == "conversation-first"
+    assert a.meta["antigravity"]["home"] == str(homes[0])
+
+
+def test_midturn_unconfirmed_banner_waits_with_credits_off(neon, tmp_path, monkeypatch):
+    a, homes, remaining = neon
+    monkeypatch.setattr(subs, "login_status", lambda h: (True, subs.cooldowns.account_key("neon", h)))
+    # Both profiles emit unconfirmed banners (usage API lags >0%) while --credits off.
+    (homes[1] / "banner_on_continue").touch()
+    c = control.Controller(a.h, tmp_path)
+    c.agent.cfg.update(a.cfg)
+    session.set_credits(c.agent, False)
+    paused = threading.Event()
+    orig_observe = c.observe
+
+    def spy_observe(kind, data):
+        orig_observe(kind, data)
+        if kind == "retry" and data.get("layer") == "subscription":
+            paused.set()
+
+    c.agent.observer = spy_observe
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(c.agent.submit, "banner_after_edit_db")
+            assert paused.wait(5), "credits-off session must pause rather than error when all profiles hit banners"
+            (homes[1] / "banner_on_continue").unlink()
+            for h in homes:
+                key = c.agent._profile_keys.get(str(h))
+                if key:
+                    subs.cooldowns.clear(key)
+            c.refresh_quotas()
+            st, rep = fut.result(timeout=10)
+            assert st == "replied" and rep == "Progress on first.\n\nProgress on second.\n\nanswer"
+            assert c.agent.meta["antigravity"]["id"] == "conversation-first"
+    finally:
+        c.closed = True
+        c.agent.close_neon()
+        c._wake_server.close()
+
+
+def test_transient_login_status_failure_does_not_poison_profile_key_or_stale_cooldown(neon, monkeypatch):
+    a, homes, remaining = neon
+    key0 = subs.cooldowns.account_key("neon", "acct-0@example.com")
+    key1 = subs.cooldowns.account_key("neon", "acct-1@example.com")
+    # Seed a stale (>30m old) future cooldown on profile 1 (as from an old weekly zero before early refresh).
+    subs.cooldowns.save(key0, time.time() + 86400)
+    stale_mtime = time.time() - 3600
+    os.utime(key0, (stale_mtime, stale_mtime))
+    remaining[homes[1]] = 0
+    calls = {"n": 0}
+
+    def flaky_login(home):
+        calls["n"] += 1
+        if Path(home) == homes[0] and calls["n"] == 1:
+            return False, None  # transient startup timeout
+        return True, (key0 if Path(home) == homes[0] else key1)
+
+    monkeypatch.setattr(subs, "login_status", flaky_login)
+    # First turn: profile 1 login_status timed out, must NOT cache None permanently.
+    assert a.submit("hello") == ("replied", "answer")
+    assert str(homes[0]) not in a._profile_keys
+    # Second turn: login_status retries, resolves key0, and clears stale cooldown once quota is available.
+    assert a.submit("follow") == ("replied", "answer")
+    assert a._profile_keys[str(homes[0])] == key0
+    assert subs.cooldowns.read(key0) is None
+
