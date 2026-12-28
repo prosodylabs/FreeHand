@@ -61,6 +61,82 @@ def test_clipboard_image_on_macos(monkeypatch):
     assert inputs.clipboard_image() is None
 
 
+def test_clipboard_image_skips_xclip_without_display(monkeypatch):
+    calls: list[list[str]] = []
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(subprocess, "run", lambda args, **kw: calls.append(list(args)))
+    assert inputs.clipboard_image() is None
+    assert calls == []
+
+
+def test_copy_to_clipboard_headless_tmux_ssh_and_fallbacks(monkeypatch):
+    import base64
+
+    class CaptureOutput:
+        def __init__(self):
+            self.raw: list[str] = []
+            self.flushed = 0
+
+        def write_raw(self, data: str) -> None:
+            self.raw.append(data)
+
+        def flush(self) -> None:
+            self.flushed += 1
+
+    expected_osc = "\x1b]52;c;" + base64.b64encode(b"hello world").decode() + "\x07"
+
+    # 1. Headless Linux inside tmux (no SSH_CONNECTION, no DISPLAY): never runs xclip, emits OSC 52 cleanly.
+    calls: list[tuple[list[str], dict]] = []
+    monkeypatch.setattr(sys, "platform", "linux")
+    for var in ("SSH_CONNECTION", "SSH_TTY", "DISPLAY", "WAYLAND_DISPLAY"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("TMUX", "/tmp/tmux-1000/default,123,0")
+    monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append((list(cmd), kw)))
+    out = CaptureOutput()
+    tui.copy_to_clipboard("hello world", out)
+    assert calls == []
+    assert out.raw == [expected_osc] and out.flushed == 1
+
+    # 2. Linux inside tmux with an inherited local DISPLAY: silences stderr AND still emits OSC 52 for remote iTerm2.
+    calls.clear()
+    monkeypatch.setenv("DISPLAY", ":0")
+    out2 = CaptureOutput()
+    tui.copy_to_clipboard("hello world", out2)
+    assert len(calls) == 1 and calls[0][0] == ["xclip", "-selection", "clipboard"]
+    assert calls[0][1]["stdout"] is subprocess.DEVNULL and calls[0][1]["stderr"] is subprocess.DEVNULL
+    assert out2.raw == [expected_osc] and out2.flushed == 1
+
+    # 3. Local Linux outside tmux with both WAYLAND_DISPLAY and DISPLAY: wl-copy failure falls through to xclip.
+    calls.clear()
+    monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.setenv("DISPLAY", ":0")
+
+    def wl_fails(cmd, **kw):
+        calls.append((list(cmd), kw))
+        if cmd[0] == "wl-copy":
+            raise subprocess.CalledProcessError(1, cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", wl_fails)
+    out3 = CaptureOutput()
+    tui.copy_to_clipboard("hello world", out3)
+    assert [c[0][0] for c in calls] == ["wl-copy", "xclip"]
+    assert out3.raw == []
+
+    # 4. SSH session even with DISPLAY set: skips local clipboard binaries and uses OSC 52 only.
+    calls.clear()
+    monkeypatch.setenv("SSH_TTY", "/dev/pts/1")
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append((list(cmd), kw)))
+    out4 = CaptureOutput()
+    tui.copy_to_clipboard("hello world", out4)
+    assert calls == [] and out4.raw == [expected_osc]
+
+
 def test_replies_have_no_padding_around_them():
     buf = io.StringIO()
     r = ui.Renderer(Console(file=buf, force_terminal=False, width=60))

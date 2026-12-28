@@ -628,19 +628,48 @@ class LogControl(UIControl):
 
 
 def copy_to_clipboard(text: str, output: Any) -> None:
-    """pbcopy, xclip or wl-copy when there is one; otherwise OSC 52, which asks the terminal itself (also over ssh)."""
+    """Copy via an active local display clipboard when available, else (and inside tmux) via OSC 52."""
     import base64
     import shutil
     import subprocess
-    for cmd in (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"]):
-        if shutil.which(cmd[0]) and not os.environ.get("SSH_CONNECTION"):
-            try:
-                subprocess.run(cmd, input=text.encode(), timeout=2, check=True)
-                return
-            except (OSError, subprocess.SubprocessError):
-                break
-    output.write_raw("\x1b]52;c;" + base64.b64encode(text.encode()).decode() + "\x07")
-    output.flush()
+    import sys
+
+    in_ssh = bool(os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"))
+    in_tmux = bool(os.environ.get("TMUX"))
+    candidates: list[list[str]] = []
+    if not in_ssh:
+        if sys.platform == "darwin":
+            candidates.append(["pbcopy"])
+        else:
+            if os.environ.get("WAYLAND_DISPLAY"):
+                candidates.append(["wl-copy"])
+            if os.environ.get("DISPLAY"):
+                candidates.append(["xclip", "-selection", "clipboard"])
+                candidates.append(["xsel", "--clipboard", "--input"])
+
+    copied_locally = False
+    for cmd in candidates:
+        if not shutil.which(cmd[0]):
+            continue
+        try:
+            # Silence stdout/stderr so a broken display helper cannot corrupt the live TUI or hang on open pipes.
+            subprocess.run(
+                cmd,
+                input=text.encode(),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+                check=True,
+            )
+            copied_locally = True
+            break
+        except (OSError, subprocess.SubprocessError):
+            continue
+
+    # Inside tmux, an attached remote client (e.g. iTerm2 over SSH) relies on OSC 52 even if a local DISPLAY exists.
+    if not copied_locally or in_tmux:
+        output.write_raw("\x1b]52;c;" + base64.b64encode(text.encode()).decode() + "\x07")
+        output.flush()
 
 
 class ShellMark(Processor):
