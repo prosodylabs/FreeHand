@@ -1780,7 +1780,8 @@ class Interactive:
         self._managed: Agent | None = None
         self._tools = 0
         self._last_result: str | None = None
-        self._hinted_turn: int | None = None
+        self._coordinator_epoch: dict | None = None
+        self._hinted_call: tuple[int, int] | None = None
         self.agent.coordinator_context = self._coordinator_context
         self.agent.take_acp_wake = self._take_acp_wake
         self.agent.steerable = True                # someone types here: a message can steer a running response
@@ -2530,23 +2531,30 @@ class Interactive:
             self.prompt.interrupt_for_wake()
         return "started"
 
-    def _coordinator_context(self) -> tuple[str, str]:
+    def _coordinator_context(self, items: list[dict[str, Any]]) -> tuple[str, str]:
         with self.queue_lock:
             writer = self._wake_server.contract if self._wake_server else None
             binding = writer.active_binding() if writer else None
             if (not binding or self.stopping or self.quit_requested or self._wake_paused
                     or not coordinator.enabled(self.dir, binding)):
                 return "", ""
+            # Pin the first enabled assignment for the lifetime of this open terminal. Re-enrol at idle only.
+            if self._coordinator_epoch is None:
+                self._coordinator_epoch = binding
+            elif self._coordinator_epoch != binding:
+                return "", ""
             role = coordinator.ROLE.format(project=binding["project_id"])
+            call = (self.turns_started, self.agent.meta["turn"])
             if (not self.busy or self._managed or self._chat_pending or self.queued or not self._wake_pending
-                    or self._hinted_turn == self.turns_started):
+                    or (self._hinted_call and self._hinted_call[0] == call[0] and self._hinted_call != call)):
                 return role, ""
             # Wait for the whole tool batch. Only the ordinary idle path may read out the queued message.
-            items = self.agent.items
             last = next((i for i in reversed(items) if i.get("role") != "developer"), {})
-            if (last.get("type") == "function_call_output" and not self.agent.provider.open_calls(items)
+            if (last.get("type") == "function_call_output" and last.get("call_id")
+                    and any(i.get("type") == "function_call" and i.get("call_id") == last["call_id"] for i in items)
+                    and not self.agent.provider.open_calls(self.agent.items)
                     and self._wake_pending[0].is_delivered(self.dir / ".state/wakes")):
-                self._hinted_turn = self.turns_started
+                self._hinted_call = call
                 return role, coordinator.HINT
             return role, ""
 

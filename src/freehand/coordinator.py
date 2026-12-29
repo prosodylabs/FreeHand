@@ -7,6 +7,8 @@ import re
 import stat
 from pathlib import Path
 
+from freehand.phonechat import _unique_fields
+
 ROLE = """[project coordinator] You own the authorised outcome for {project}, not just this turn. On entry,
 return or compaction, read ~/projects/worktrees/{project}/AGENTS.md and ~/projects/worktrees/{project}/STATE.md
 as working notes. Check current objectives, owner, evidence, permissions and holds in Agents before acting.
@@ -34,7 +36,7 @@ def enabled(directory: Path, binding: dict) -> bool:
             if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o600
                     or st.st_size > 1024):
                 return False
-            data = json.loads(f.read(1025))
+            data = json.loads(f.read(1025), object_pairs_hook=_unique_fields)
         return (data == dict(version=1, session_id=directory.name, **binding)
                 and type(data['version']) is int and type(data['ownership_revision']) is int)
     except (OSError, RuntimeError, ValueError, TypeError):

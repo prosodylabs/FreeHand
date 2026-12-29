@@ -101,6 +101,7 @@ class SessionContract:
                 require(db.execute("SELECT sid FROM session").fetchone()[0] == self.sid)
                 require(db.execute("PRAGMA quick_check").fetchone()[0] == "ok")
                 # No caller can receive a Turn until 'started' commits. Only claims are safe to requeue.
+                self._ledger_identity = path.stat()
                 self.db = db
                 for row in db.execute("SELECT id FROM inputs WHERE state='claimed'").fetchall():
                     self._transition(row[0], "delivered")
@@ -148,10 +149,14 @@ class SessionContract:
             if self.db is None or self.recovery:
                 return None
             try:
+                path = self.root / "ledger.sqlite3"
+                if (self.root.is_symlink() or self.root.parent.is_symlink() or path.is_symlink()
+                        or not os.path.samestat(path.stat(), self._ledger_identity)):
+                    return None
                 row = self._session()
                 if row and row["sid"] == self.sid and not row["paused"]:
                     return self._binding(row)
-            except sqlite3.Error:
+            except (sqlite3.Error, OSError):
                 pass
             return None
 

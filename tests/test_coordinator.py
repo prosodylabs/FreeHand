@@ -215,4 +215,76 @@ def test_receipt_integrity_and_role_not_inherited(terminal):
     disabled = path.with_suffix('.off')
     path.rename(disabled)
     path.symlink_to(disabled)
-    assert not app._coordinator_context()[0]
+    assert not app._coordinator_context([])[0]
+
+
+@pytest.mark.parametrize('revoke', ['pause', 'unlink', 'advance', 'ledger', 'unchanged'])
+def test_recheck_on_transport_fallback(terminal, monkeypatch, revoke):
+    from freehand.runtime import providers
+    drv, _ = terminal([])
+    app = drv.app
+    control(app, 'enrol', brief='fixture')
+    path = enable(app)
+    sent = []
+    ledger = app.dir / '.state/session-contract/ledger.sqlite3'
+
+    def refuse(*args):
+        sent.append(args[-1])
+        if revoke == 'unlink':
+            path.unlink()
+        elif revoke == 'pause':
+            control(app, 'pause')
+        elif revoke == 'advance':
+            control(app, 'advance_binding', new_revision=4)
+            enable(app, ownership_revision=4)
+        elif revoke == 'ledger':
+            ledger.rename(ledger.with_suffix('.moved'))
+        raise OSError('fixture upgrade failed')
+
+    def post(agent, url, headers, body, parser):
+        sent.append(body)
+        return {'status': 'completed', 'output': []}
+
+    a = app.agent
+    monkeypatch.setattr(a.provider, 'steerable', lambda _: True)
+    monkeypatch.setattr(a.provider, 'send_ws', refuse)
+    monkeypatch.setattr(providers, '_post', post)
+    a.provider.send(a, None, 'none')
+    assert len(sent) == 2 and ROLE in sent[0]['instructions']
+    assert (ROLE in sent[1]['instructions']) == (revoke == 'unchanged')
+
+
+def test_same_call_retry_and_bad_notice(terminal):
+    drv, _ = terminal([])
+    app = drv.app
+    control(app, 'enrol', brief='fixture')
+    enable(app)
+    a = app.agent
+    directory = app.dir / '.state/wakes'
+    notice = wake.Notice('project:worker-done', 'Private result', wake_id='a' * 32).save(directory)
+    receipt = app.dir / '.state/wake-receipts' / ('a' * 32 + '.json')
+    record = receipt.read_text()
+    for bad in ('[' * 1500 + ']' * 1500, '{"state":"failed",' + record[1:], ' ' * 5000 + record):
+        receipt.write_text(bad)
+        assert not notice.is_delivered(directory)
+    receipt.write_text(record)
+
+    def hint():
+        return HINT in str(a.provider.body(a, False))
+
+    with app.queue_lock:
+        app.busy = True
+        app._wake_pending.append(notice)
+        try:
+            tool = call('bash', 1, command='true', description='Fixture', timeout_s=2)
+            out = a.provider.tool_result('call_bash_1', 'ok')
+            a.items = [out]
+            assert not hint()
+            a.items = [tool, out]
+            assert hint() and hint()
+            a.meta['turn'] += 1
+            assert not hint()
+        finally:
+            app.busy = False
+            app._wake_pending.clear()
+            notice.pending.unlink()

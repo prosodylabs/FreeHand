@@ -19,3 +19,7 @@ A tracked pending notice may add a generic advisory once per UI turn at a comple
 call, early receipt, body, new channel, synthetic user input, automatic task execution or terminal keystroke.
 The advisory does not imply completion. Managed subcontexts do not see the main queue's advisory. The normal
 queue owner still handles delivery. The assignment, hold and continuation rules remain with Agents.
+
+Only enable on a dedicated, single-project session. The primary history belongs to the original owner, not a new
+assignment. Never transfer it or opt in mid-turn. The first enabled revision is pinned until terminal reopen;
+transport retries revalidate binding and private opt-in. An already transmitted request cannot be withdrawn.

@@ -181,11 +181,14 @@ class Notice:
             receipt = _receipt(directory, self.wake_id)
             if not self.pending.is_file() or self.pending.is_symlink() or receipt.is_symlink():
                 return False
-            saved = json.loads(receipt.read_text(encoding="utf-8"))
+            if not receipt.is_file() or receipt.stat().st_size > 4096:
+                return False
+            saved = json.loads(receipt.read_text(encoding="utf-8"), object_pairs_hook=phonechat._unique_fields)
             return (isinstance(saved, dict) and saved.get("state") == "delivered"
+                    and isinstance(saved.get("delivered_at"), str)
                     and saved.get("session_id") == directory.parents[1].name and saved.get("wake_id") == self.wake_id
                     and saved.get("digest") == _digest(self.source, self.text))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return False
 
     def claim(self) -> Path | None:

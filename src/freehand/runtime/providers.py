@@ -344,7 +344,7 @@ class Responses:
         instructions = agent.prompt
         context = getattr(agent, "coordinator_context", None)
         if context and cfg["model"] == "gpt-6.3-astra":
-            role, hint = context()
+            role, hint = context(items)
             if role:
                 instructions += "\n\n" + role
             if hint:
@@ -392,6 +392,12 @@ class Responses:
                 agent._check_cancel()
                 # Corporate proxies or firewalls often block WebSocket upgrades or direct TCP; fall back to HTTP SSE.
                 agent.fallback_http(f"WebSocket connection failed ({exc}).")
+            # The failed upgrade may overlap a pause, opt-out or ownership transfer.
+            if getattr(agent, "coordinator_context", None) and cfg["model"] == "gpt-6.3-astra":
+                fresh = self.body(agent, kind == "chatgpt")
+                if fresh != body:
+                    body = fresh
+                    agent.sending(body, "input")
         agent._last_transport = "http"
         agent._response_started = False
         out = _post(agent, url, headers, body, lambda resp: read_stream(resp, agent._on_stream))
