@@ -18,6 +18,7 @@ import pytest
 
 from freehand import ui, wake
 from freehand.phonechat import Reply
+from repl_driver import wait_until
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux" or not hasattr(socket, "SO_PEERCRED"), reason="Linux peers")
 MESSAGE = {"op": "chat", "session_id": "one", "requestId": "ab" * 16, "message": "literal @notes [Image #1]\nhi 🦉"}
@@ -340,6 +341,8 @@ def test_terminal_to_authenticated_wake_and_back(tmp_path, monkeypatch):
                 rows = [json.loads(line) for line in (directory / "log/journal.jsonl").read_text().splitlines()]
                 users = [r["text"] for r in rows if r.get("kind") == "user" and not r.get("context_only")]
                 assert users[-2:] == ["Continue from phone", "Back at terminal"]
+                phone_row = next(r for r in rows if r.get("kind") == "user" and r.get("requestId") == request["requestId"])
+                assert phone_row["text"].endswith("Continue from phone") and phone_row["images"] == 0
             finally:
                 driver.send("\x15")
                 wait_until(lambda: not driver.app.prompt.buffer.text)
@@ -573,7 +576,6 @@ def test_busy_image_pty_native_turn_once(tmp_path, monkeypatch):
     from fakes import FakeResponses, say
     from freehand import session
     from pty_driver import Pty, environment
-    from repl_driver import wait_until
 
     release = threading.Event()
 

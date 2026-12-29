@@ -232,11 +232,37 @@ def _settings_lock() -> Iterator[None]:
                 fcntl.flock(f, fcntl.LOCK_UN)
 
 
-def _atomic_write_json(path: Path, data: Any) -> None:
+def _atomic_write_json(path: Path, data: Any, *, private: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
-    tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    if not private:
+        tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+        return
+    os.chmod(path.parent, 0o700)
+    if path.parent.resolve(strict=True) != path.parent or path.is_symlink():
+        raise OSError("refusing symbolic-link JSON storage path")
+    directory_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        os.fchmod(directory_fd, 0o700)
+        fd = os.open(tmp.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600,
+                     dir_fd=directory_fd)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(json.dumps(data, indent=1, ensure_ascii=False) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp.name, path.name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+            os.chmod(path, 0o600)
+            os.fsync(directory_fd)
+        finally:
+            try:
+                os.unlink(tmp.name, dir_fd=directory_fd)
+            except FileNotFoundError:
+                pass
+    finally:
+        os.close(directory_fd)
 
 
 def write_settings(data: dict[str, Any]) -> None:

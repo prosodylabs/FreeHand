@@ -10,6 +10,7 @@ import base64
 import html
 import json
 import re
+import os
 import time
 from pathlib import Path
 from typing import Any, Iterator
@@ -189,19 +190,52 @@ def stored_images(d: Path) -> list[Path]:
     return sorted(folder.iterdir()) if folder.is_dir() else []
 
 
-def store_image(d: Path, data: bytes) -> Path:
+def store_image(d: Path, data: bytes, *, private: bool = False) -> Path:
     folder = d / "images"
     folder.mkdir(parents=True, exist_ok=True)
-    ext = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}.get(image_mime(data), ".bin")
-    number = max((int(p.stem) for p in folder.iterdir() if p.stem.isdecimal()), default=0) + 1
-    while True:
-        path = folder / f"{number:04d}{ext}"
-        try:
-            with path.open("xb") as stream:
-                stream.write(data)
-            return path
-        except FileExistsError:                         # another writer may have chosen this number meanwhile
-            number += 1
+    if not private:
+        ext = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}.get(image_mime(data), ".bin")
+        number = max((int(p.stem) for p in folder.iterdir() if p.stem.isdecimal()), default=0) + 1
+        while True:
+            path = folder / f"{number:04d}{ext}"
+            try:
+                with path.open("xb") as stream:
+                    stream.write(data)
+                return path
+            except FileExistsError:                     # another writer may have chosen this number meanwhile
+                number += 1
+    os.chmod(folder, 0o700)
+    if folder.resolve(strict=True) != folder:
+        raise OSError("refusing symbolic-link image storage path")
+    directory_fd = os.open(folder, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        os.fchmod(directory_fd, 0o700)
+        ext = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}.get(image_mime(data), ".bin")
+        number = max((int(p.stem) for p in folder.iterdir() if p.stem.isdecimal()), default=0) + 1
+        while True:
+            name = f"{number:04d}{ext}"
+            try:
+                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600,
+                             dir_fd=directory_fd)
+            except FileExistsError:
+                number += 1
+                continue
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    os.fchmod(stream.fileno(), 0o600)
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.fsync(directory_fd)
+                return folder / name
+            except BaseException:
+                try:
+                    os.unlink(name, dir_fd=directory_fd)
+                except OSError:
+                    pass
+                raise
+    finally:
+        os.close(directory_fd)
 
 
 # ---- HTML -------------------------------------------------------------------------------------------------------- #

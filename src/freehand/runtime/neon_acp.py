@@ -578,12 +578,14 @@ class Client:
 
     def _call(self, agent: Any, method: str, params: dict, update: Any = None,
               children: _ChildProgress | None = None, wakes: dict[int, tuple[str, Path]] | None = None,
-              chats: dict[int, tuple[str, list[tuple[str, bytes]], str]] | None = None) -> dict:
+              chats: dict[int, tuple[str, list[tuple[str, bytes]], str]] | None = None,
+              acknowledged: dict[str, tuple[str, list[tuple[str, bytes]], str]] | None = None) -> dict:
         self.sequence += 1
         primary = self.sequence
         outstanding = {primary}
         latest_id = 0
         latest: dict | None = None
+        handoff_ready = True
         take_wake = agent.take_acp_wake if wakes is not None else None
         take_chat = agent.take_acp_chat if chats is not None else None
         if agent.cfg.get("mid_turn_steering") in (False, "off"):
@@ -614,6 +616,7 @@ class Client:
                 if wake is not None:
                     text, receipt = wake
                     agent.acp_receipts.add(receipt)
+                    agent.acp_prompt_order.append(("wake", wake))
                     self.sequence += 1
                     outstanding.add(self.sequence)
                     wakes[self.sequence] = wake
@@ -622,7 +625,7 @@ class Client:
                         "sessionId": self.session, "prompt": [{"type": "text", "text": text}],
                     })
                     agent.observe("agy_wake", text=text)
-            if take_chat and chats is not None and self.inbox.empty():
+            if (take_chat and chats is not None and self.inbox.empty() and handoff_ready):
                 chat = take_chat()
                 if chat is not None:
                     text, images, request_id = chat
@@ -635,14 +638,25 @@ class Client:
                             continue
                         prompt.append({"type": "image", "mimeType": mime,
                                        "data": base64.b64encode(data).decode("ascii")})
+                    try:
+                        agent._check_cancel()
+                    except BaseException:
+                        agent.release_acp_chat(request_id)
+                        raise
+                    if not self.inbox.empty():
+                        agent.release_acp_chat(request_id)
+                        continue
                     self.sequence += 1
                     outstanding.add(self.sequence)
                     chats[self.sequence] = chat
                     agent.acp_chats[request_id] = chat
-                    agent._check_cancel()
+                    agent.acp_chat_attempted.add(request_id)
                     self._send(id=self.sequence, method=method, params={
                         "sessionId": self.session, "prompt": prompt,
                     })
+                    agent.acp_prompt_order.append(("chat", chat))
+                    agent.observe("agy_chat_attempted", request_id=request_id)
+                    handoff_ready = False
             try:
                 msg = self.inbox.get(timeout=0.15)
             except queue.Empty:
@@ -703,14 +717,17 @@ class Client:
                 if key != primary and code in (-32601, -32602) and (wakes is not None or chats is not None):
                     # A peer rejecting the extra prompt must not cancel the original request. Leave
                     # the receipt for review, and defer later notices to the next turn.
-                    if wakes is not None:
+                    if wakes is not None and key in wakes:
                         wakes.pop(key, None)
                         take_wake = None
                     if chats is not None and key in chats:
                         chat = chats.pop(key)
                         agent.acp_chats.pop(chat[2], None)
+                        agent.acp_chat_attempted.discard(chat[2])
+                        agent.acp_chat_acknowledged.discard(chat[2])
                         agent.observe("agy_chat_rejected", request_id=chat[2])
                         take_chat = None
+                    handoff_ready = True
                     if outstanding:
                         continue
                     if latest is not None:
@@ -720,12 +737,22 @@ class Client:
                 raise ProtocolError(f"ACP failed during {method}{suffix}", code=code, detail=detail)
             if not isinstance(msg.get("result"), dict):
                 raise ProtocolError(f"ACP returned an invalid result during {method}.")
-            if method == "session/prompt" and chats is not None and key in chats:
-                agent.observe("agy_chat_complete", request_id=chats[key][2])
-            # agy replies end_turn to the previous ID as soon as the next prompt takes over the
-            # same stream. Wait for *all* IDs, and keep the newest prompt's usage even out of order.
             result = msg["result"]
-            if method == "session/prompt" and result.get("stopReason") != "end_turn":
+            if method == "session/prompt" and result.get("stopReason") == "end_turn":
+                handoff_ready = True
+                if key < self.sequence:
+                    agent.observe("agy_stream_handoff")
+            if method == "session/prompt" and chats is not None and key in chats:
+                chat = chats.pop(key)
+                if result.get("stopReason") == "end_turn":
+                    agent.acp_chat_acknowledged.add(chat[2])
+                    if acknowledged is not None:
+                        acknowledged[chat[2]] = chat
+                    agent.observe("agy_chat_stream_end", request_id=chat[2])
+                else:
+                    agent.observe("agy_chat_unconfirmed", request_id=chat[2])
+            if (method == "session/prompt" and result.get("stopReason") != "end_turn"
+                    and key not in (chats or {})):
                 return result
             if key > latest_id:
                 latest_id, latest = key, result
@@ -888,8 +915,14 @@ class Client:
         params = {"sessionId": self.session, "prompt": blocks}
         wakes: dict[int, tuple[str, Path]] = {}
         chats: dict[int, tuple[str, list[tuple[str, bytes]], str]] = {}
+        acknowledged_chats: dict[str, tuple[str, list[tuple[str, bytes]], str]] = {}
         try:
-            result = self._call(agent, "session/prompt", params, update, children, wakes, chats)
+            result = self._call(agent, "session/prompt", params, update, children, wakes, chats, acknowledged_chats)
+            missing = agent.acp_chat_attempted - agent.acp_chat_acknowledged
+            if missing:
+                raise ProtocolError("ACP ended with an unacknowledged phone chat; review before retrying.",
+                                    mutated=True, conversation_id=self.session,
+                                    chats=list(acknowledged_chats.values()))
         except ProtocolError as exc:
             close_thought()
             # Neither child actions nor a concurrent prompt may be replayed on another profile.
@@ -897,8 +930,8 @@ class Client:
             exc.has_running_child = exc.has_running_child or running_child
             exc.has_children = exc.has_children or bool(children.steps) or running_child
             exc.has_wakes = exc.has_wakes or bool(agent.acp_receipts)
-            exc.has_chats = bool(agent.acp_chats)
-            exc.chats = list(chats.values())
+            exc.has_chats = bool(agent.acp_chat_attempted or agent.acp_chats)
+            exc.chats = list(acknowledged_chats.values())
             exc.mutated = exc.mutated or exc.has_chats
             if not exc.wakes and wakes:
                 exc.wakes = list(wakes.values())
@@ -949,7 +982,8 @@ class Client:
         return {
             "response": "".join(parts),
             "wakes": wake_list,
-            "chats": list(chats.values()),
+            "chats": list(acknowledged_chats.values()),
+            "has_chats": bool(agent.acp_chat_attempted or agent.acp_chats),
             "conversation_id": self.session,
             "usage": usage,
             "tools": [tools[k] for k in tool_order if k in tools],

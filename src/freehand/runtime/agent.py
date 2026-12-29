@@ -765,6 +765,9 @@ class Agent:
         self.take_acp_wake: Callable[[], tuple[str, Path] | None] | None = None
         self.take_acp_chat: Callable[[], tuple[str, list[tuple[str, bytes]], str] | None] | None = None
         self.acp_chats: dict[str, tuple[str, list[tuple[str, bytes]], str]] = {}
+        self.acp_chat_attempted: set[str] = set()
+        self.acp_chat_acknowledged: set[str] = set()
+        self.acp_prompt_order: list[tuple[str, Any]] = []
         self.acp_receipts: set[Path] = set()  # claimed by this turn until a successful transcript commit
         self.agy_checking = False
         self.agy_home: str | None = None
@@ -2000,6 +2003,14 @@ class Agent:
             self.save_meta()
             return status, summary
 
+    def release_acp_chat(self, request_id: str) -> None:
+        self.acp_chats.pop(request_id, None)
+        self.acp_chat_attempted.discard(request_id)
+        self.acp_chat_acknowledged.discard(request_id)
+        self.acp_prompt_order = [entry for entry in self.acp_prompt_order
+                                 if entry[0] != "chat" or entry[1][2] != request_id]
+        self.observe("agy_chat_unsent", request_id=request_id)
+
     def interrupted(self) -> None:
         """The person stopped the turn. Close tool calls left without a result so the transcript stays valid.
         submit() calls this itself, under the session lock; call it only for a turn that did not go through it."""
@@ -2031,9 +2042,12 @@ class Agent:
             for path in self.acp_receipts:
                 self.observe("agy_wake_unconfirmed", message=f"Wake unconfirmed; check {path} before retrying.")
             self.acp_receipts.clear()
-            for request_id in self.acp_chats:
+            for request_id in list(self.acp_chats):
                 self.observe("agy_chat_unconfirmed", request_id=request_id)
             self.acp_chats.clear()
+            self.acp_chat_attempted.clear()
+            self.acp_chat_acknowledged.clear()
+            self.acp_prompt_order.clear()
             if self._openrouter:
                 self._consume_once_credits()
             self._openrouter = False

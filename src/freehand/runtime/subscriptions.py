@@ -1244,6 +1244,7 @@ def neon(agent: Any) -> str | None:
                     # when a wake was steered, require an observed DB write before resuming elsewhere.
                     can_continue_db = (
                         not exc.has_running_child
+                        and not exc.has_chats
                         and _has_agy_conversation_db(home, cid)
                         and (not exc.has_wakes or db_updated)
                     )
@@ -1279,7 +1280,8 @@ def neon(agent: Any) -> str | None:
                          or (not exc.has_wakes
                              and (exc.mutated or bool(exc.partial_text) or continue_from is not None)))
                 )
-                if (exc.timed_out or exc.disconnected) and not exc.quota_exhausted and turn_persisted:
+                if ((exc.timed_out or exc.disconnected) and not exc.quota_exhausted
+                        and turn_persisted and not exc.has_chats):
                     _record_agy_tools(agent, exc.tools)
                     reason_label = "timed out" if exc.timed_out else "disconnected"
                     if transient_recoveries < 1 and not exc.has_running_child:
@@ -1360,7 +1362,8 @@ def neon(agent: Any) -> str | None:
             has_children = bool(result.get("has_children"))
             has_running_child = bool(result.get("has_running_child"))
             has_wakes = bool(result.get("has_wakes") or result.get("wakes"))
-            if transport == "acp" and not mutated and not has_children and not has_wakes and continue_from is None:
+            has_chats = bool(result.get("has_chats") or result.get("chats"))
+            if transport == "acp" and not mutated and not has_children and not has_wakes and not has_chats and continue_from is None:
                 nxt = _peek_profile()
                 if nxt is not None:
                     pending_home = nxt
@@ -1373,7 +1376,7 @@ def neon(agent: Any) -> str | None:
                                   message="Antigravity profile hit quota before making workspace changes; "
                                           "checking remaining profiles.")
                     continue
-            elif transport == "acp" and not has_running_child and _has_agy_conversation_db(home, cid):
+            elif transport == "acp" and not has_running_child and not has_chats and _has_agy_conversation_db(home, cid):
                 # Native SQLite DB continuation preserves already-processed steered wakes and tool steps
                 # inside <cid>.db without replaying anything.
                 nxt = _peek_profile()
@@ -1410,17 +1413,31 @@ def neon(agent: Any) -> str | None:
     chats = list({chat[2]: chat for chat in [*prior_chats, *(result.get("chats") or [])]}.values())
     if transport == "acp":
         _merge_wakes(wakes, result.get("wakes"))
-    for text, _ in wakes:
-        agent.items.append({"role": "user", "content": text})
-        agent.journal("user", text=text, queued=True, steered=True)
-    for text, images, request_id in chats:
-        parts = [{"type": "input_text", "text": text}]
-        for _, data in images:
-            mime = providers.image_mime(data)
-            if mime:
-                parts.append({"type": "input_image", "image_url": {"url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"}})
-        agent.items.append(agent.provider.user(parts))
-        agent.journal("user", text=text, images=len(images), requestId=request_id, queued=True, steered=True)
+    ordered = list(agent.acp_prompt_order)
+    for item in [*wakes, *chats]:
+        if not any(existing is item for _, existing in ordered):
+            ordered.append(("wake" if len(item) == 2 else "chat", item))
+    for lane, item in ordered:
+        if lane == "wake":
+            if item not in wakes:
+                continue
+            text, _ = item
+            agent.items.append({"role": "user", "content": text})
+            agent.journal("user", text=text, queued=True, steered=True, receipt="wake")
+        else:
+            if item not in chats:
+                continue
+            text, images, request_id = item
+            parts = [{"type": "input_text", "text": text}]
+            for _, data in images:
+                mime = providers.image_mime(data)
+                if mime:
+                    parts.append({"type": "input_image",
+                                  "image_url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}",
+                                  "detail": "auto"})
+            agent.items.append(agent.provider.user(parts))
+            agent.journal("user", text=text, images=len(images), requestId=request_id, queued=True, steered=True,
+                          receipt="chat")
     agent.items.append({"role": "assistant", "content": reply})
     agent.journal("assistant", text=reply)
     agent.edited_pending = False
@@ -1439,7 +1456,10 @@ def neon(agent: Any) -> str | None:
     agent.save_meta()
     for _, _, request_id in chats:
         agent.acp_chats.pop(request_id, None)
+        agent.acp_chat_attempted.discard(request_id)
+        agent.acp_chat_acknowledged.discard(request_id)
     agent.observe("agy_chats_confirmed", request_ids=[chat[2] for chat in chats])
+    agent.acp_prompt_order.clear()
     for _, receipt in wakes:
         try:
             receipt.unlink()
