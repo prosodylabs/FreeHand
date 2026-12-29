@@ -142,6 +142,19 @@ class SessionContract:
             return dict(project_id=session["project"], ownership_revision=session["revision"])
         return None
 
+    def active_binding(self) -> dict | None:
+        """Read-only: never enrol, open a ledger or settle work just to assemble a request."""
+        with self.lock:
+            if self.db is None or self.recovery:
+                return None
+            try:
+                row = self._session()
+                if row and row["sid"] == self.sid and not row["paused"]:
+                    return self._binding(row)
+            except sqlite3.Error:
+                pass
+            return None
+
     def _check_binding(self, args: dict, *, project: bool = False) -> None:
         binding = self._binding(self._session())
         if binding is None:

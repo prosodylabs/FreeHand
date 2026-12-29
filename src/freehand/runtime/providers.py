@@ -341,9 +341,18 @@ class Responses:
         cfg = agent.cfg
         items = [{k: v for k, v in it.items() if k != "id"} if it.get("type") in self.UNSENT_ID and "id" in it else it
                  for it in self.sendable(agent.items)]
+        instructions = agent.prompt
+        context = getattr(agent, "coordinator_context", None)
+        if context and cfg["model"] == "gpt-6.3-astra":
+            role, hint = context()
+            if role:
+                instructions += "\n\n" + role
+            if hint:
+                items.append(self.note(hint))  # Wire only: never modify the transcript or claim the input.
         effort = cfg.get("reasoning_effort") or "medium"
         body: dict[str, Any] = {
-            "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt, "input": items, "tools": agent.tools,
+            "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": instructions,
+            "input": items, "tools": agent.tools,
             "parallel_tool_calls": bool(cfg.get("parallel_tool_calls", True)),
             "reasoning": {"effort": effort},
             "store": False, "include": ["reasoning.encrypted_content"],

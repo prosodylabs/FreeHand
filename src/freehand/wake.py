@@ -171,6 +171,23 @@ class Notice:
         _write(path, {"wake_id": self.wake_id, "session_id": path.parents[2].name,
                       "digest": _digest(self.source, self.text), "state": "delivered", "delivered_at": delivered})
 
+    def is_delivered(self, directory: Path) -> bool:
+        """Notice.load can repair receipts. Advisory hints must not, even on a partial write."""
+        if not self.wake_id or not re.fullmatch("[0-9a-f]{32}", self.wake_id):
+            return False
+        if self.pending != directory / (self.wake_id + ".pending.json"):
+            return False
+        try:
+            receipt = _receipt(directory, self.wake_id)
+            if not self.pending.is_file() or self.pending.is_symlink() or receipt.is_symlink():
+                return False
+            saved = json.loads(receipt.read_text(encoding="utf-8"))
+            return (isinstance(saved, dict) and saved.get("state") == "delivered"
+                    and saved.get("session_id") == directory.parents[1].name and saved.get("wake_id") == self.wake_id
+                    and saved.get("digest") == _digest(self.source, self.text))
+        except (OSError, ValueError):
+            return False
+
     def claim(self) -> Path | None:
         # A timeout or crash after submission does not mean the agent took no actions. Never auto-replay it.
         if self.pending is not None:

@@ -44,6 +44,7 @@ from rich.text import Text
 
 from freehand import (__version__, brand, cli, connections, export, hooks, inputs, meter, session, style, tui,
                       usercommands, wake)
+from freehand import coordinator
 from freehand.integrations import wren
 from freehand.phonechat import PhoneText as _PhoneText, Reply
 from freehand.runtime import auth, neon_acp, providers, subscriptions
@@ -1779,6 +1780,8 @@ class Interactive:
         self._managed: Agent | None = None
         self._tools = 0
         self._last_result: str | None = None
+        self._hinted_turn: int | None = None
+        self.agent.coordinator_context = self._coordinator_context
         self.agent.take_acp_wake = self._take_acp_wake
         self.agent.steerable = True                # someone types here: a message can steer a running response
         hooks.attach(self.agent, session_dir, self.cwd)
@@ -2527,6 +2530,26 @@ class Interactive:
             self.prompt.interrupt_for_wake()
         return "started"
 
+    def _coordinator_context(self) -> tuple[str, str]:
+        with self.queue_lock:
+            writer = self._wake_server.contract if self._wake_server else None
+            binding = writer.active_binding() if writer else None
+            if (not binding or self.stopping or self.quit_requested or self._wake_paused
+                    or not coordinator.enabled(self.dir, binding)):
+                return "", ""
+            role = coordinator.ROLE.format(project=binding["project_id"])
+            if (not self.busy or self._managed or self._chat_pending or self.queued or not self._wake_pending
+                    or self._hinted_turn == self.turns_started):
+                return role, ""
+            # Wait for the whole tool batch. Only the ordinary idle path may read out the queued message.
+            items = self.agent.items
+            last = next((i for i in reversed(items) if i.get("role") != "developer"), {})
+            if (last.get("type") == "function_call_output" and not self.agent.provider.open_calls(items)
+                    and self._wake_pending[0].is_delivered(self.dir / ".state/wakes")):
+                self._hinted_turn = self.turns_started
+                return role, coordinator.HINT
+            return role, ""
+
     def _take_acp_wake(self) -> tuple[str, Path] | None:
         with self.queue_lock:
             if self.stopping or self._wake_paused:
@@ -2696,6 +2719,7 @@ class Interactive:
         agent = Agent(directory)
         agent.log_to_stderr = False
         agent.permission_handler = self._request_permission
+        agent.coordinator_context = self._coordinator_context
         agent.observer = self.observe
         hooks.attach(agent, directory, self.cwd)
         agent.start()
