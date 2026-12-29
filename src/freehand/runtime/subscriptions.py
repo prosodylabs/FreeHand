@@ -1,6 +1,7 @@
 """Opt-in subscription routes. A paid fallback lasts one user turn, not the session."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -1064,6 +1065,7 @@ def neon(agent: Any) -> str | None:
     pending_home: str | None = None
     prior_reply_parts: list[str] = []
     prior_wakes: list[tuple[str, Path]] = []
+    prior_chats: list[tuple[str, list[tuple[str, bytes]], str]] = []
     turn_counted = False
 
     def _peek_profile() -> str | None:
@@ -1252,6 +1254,7 @@ def neon(agent: Any) -> str | None:
                             if exc.partial_text:
                                 prior_reply_parts.append(exc.partial_text)
                             _merge_wakes(prior_wakes, exc.wakes)
+                            prior_chats.extend(exc.chats)
                             continue_from = (home, cid)
                             continue_reason = "quota"
                             pending_home = nxt
@@ -1264,6 +1267,7 @@ def neon(agent: Any) -> str | None:
                             if exc.partial_text:
                                 prior_reply_parts.append(exc.partial_text)
                             _merge_wakes(prior_wakes, exc.wakes)
+                            prior_chats.extend(exc.chats)
                             continue_from = (home, cid)
                             continue_reason = "quota"
                             continue
@@ -1284,6 +1288,7 @@ def neon(agent: Any) -> str | None:
                         if exc.partial_text:
                             prior_reply_parts.append(exc.partial_text)
                         _merge_wakes(prior_wakes, exc.wakes)
+                        prior_chats.extend(exc.chats)
                         continue_from = (home, cid)
                         continue_reason = reason_label
                         pending_home = home
@@ -1376,6 +1381,7 @@ def neon(agent: Any) -> str | None:
                     if pre_text:
                         prior_reply_parts.append(pre_text)
                     _merge_wakes(prior_wakes, result.get("wakes"))
+                    prior_chats.extend(result.get("chats") or [])
                     continue_from = (home, cid)
                     continue_reason = "quota"
                     pending_home = nxt
@@ -1388,6 +1394,7 @@ def neon(agent: Any) -> str | None:
                     if pre_text:
                         prior_reply_parts.append(pre_text)
                     _merge_wakes(prior_wakes, result.get("wakes"))
+                    prior_chats.extend(result.get("chats") or [])
                     continue_from = (home, cid)
                     continue_reason = "quota"
                     continue
@@ -1400,11 +1407,20 @@ def neon(agent: Any) -> str | None:
     if prior_reply_parts:
         reply = "\n\n".join([*prior_reply_parts, reply])
     wakes = list(prior_wakes)
+    chats = list({chat[2]: chat for chat in [*prior_chats, *(result.get("chats") or [])]}.values())
     if transport == "acp":
         _merge_wakes(wakes, result.get("wakes"))
     for text, _ in wakes:
         agent.items.append({"role": "user", "content": text})
         agent.journal("user", text=text, queued=True, steered=True)
+    for text, images, request_id in chats:
+        parts = [{"type": "input_text", "text": text}]
+        for _, data in images:
+            mime = providers.image_mime(data)
+            if mime:
+                parts.append({"type": "input_image", "image_url": {"url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"}})
+        agent.items.append(agent.provider.user(parts))
+        agent.journal("user", text=text, images=len(images), requestId=request_id, queued=True, steered=True)
     agent.items.append({"role": "assistant", "content": reply})
     agent.journal("assistant", text=reply)
     agent.edited_pending = False
@@ -1421,6 +1437,9 @@ def neon(agent: Any) -> str | None:
         }
     agent.save_transcript()
     agent.save_meta()
+    for _, _, request_id in chats:
+        agent.acp_chats.pop(request_id, None)
+    agent.observe("agy_chats_confirmed", request_ids=[chat[2] for chat in chats])
     for _, receipt in wakes:
         try:
             receipt.unlink()

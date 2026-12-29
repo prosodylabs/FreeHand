@@ -763,6 +763,8 @@ class Agent:
         self.coordinator_context: Callable[[list[dict[str, Any]]], tuple[str, str]] | None = None
         self.mission_check: Callable[[], str] | None = None
         self.take_acp_wake: Callable[[], tuple[str, Path] | None] | None = None
+        self.take_acp_chat: Callable[[], tuple[str, list[tuple[str, bytes]], str] | None] | None = None
+        self.acp_chats: dict[str, tuple[str, list[tuple[str, bytes]], str]] = {}
         self.acp_receipts: set[Path] = set()  # claimed by this turn until a successful transcript commit
         self.agy_checking = False
         self.agy_home: str | None = None
@@ -2029,6 +2031,9 @@ class Agent:
             for path in self.acp_receipts:
                 self.observe("agy_wake_unconfirmed", message=f"Wake unconfirmed; check {path} before retrying.")
             self.acp_receipts.clear()
+            for request_id in self.acp_chats:
+                self.observe("agy_chat_unconfirmed", request_id=request_id)
+            self.acp_chats.clear()
             if self._openrouter:
                 self._consume_once_credits()
             self._openrouter = False

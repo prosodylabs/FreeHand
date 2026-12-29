@@ -1738,6 +1738,9 @@ class Interactive:
         self._wake_paused = False
         self._wake_server: wake.WakeServer | None = None
         self._chat_pending: deque[_PhoneText] = deque()
+        self._chat_paused = False
+        self._chat_inflight: _PhoneText | None = None
+        self._chat_uncertain: set[str] = set()
         self._phone_reply: Reply | None = None
         self._perm_lock = threading.RLock()
         self._pending_permission: dict[str, Any] | None = None
@@ -1785,6 +1788,7 @@ class Interactive:
         self._mission_hold = False
         self.agent.coordinator_context = self._coordinator_context
         self.agent.take_acp_wake = self._take_acp_wake
+        self.agent.take_acp_chat = self._take_acp_chat
         self.agent.steerable = True                # someone types here: a message can steer a running response
         hooks.attach(self.agent, session_dir, self.cwd)
         self.resumed = bool(self.agent.start())
@@ -1807,6 +1811,8 @@ class Interactive:
         self._phone_reply = message.reply if isinstance(message, _PhoneText) else None
 
     def observe(self, kind: str, data: dict[str, Any]) -> None:
+        if kind.startswith("agy_chat"):
+            self._chat_event(kind, data)
         if kind in ("tool_start", "tool_end"):
             with self.queue_lock:
                 self._tools = max(0, self._tools + (1 if kind == "tool_start" else -1))
@@ -2379,7 +2385,7 @@ class Interactive:
                 raise OSError("Chat pending in this session; try switching again after delivery.")
             self._wake_pending.clear()  # paused receipts stay with the old session
             self._wake_paused = False
-            self._chat_pending.clear()
+            self._pause_chats()
             previous, self._wake_server = self._wake_server, None
             if previous is not None and previous.contract is not None:
                 previous.contract.revoke_admission()
@@ -2408,7 +2414,7 @@ class Interactive:
                 if (self.stopping or self.quit_requested or self.setup_due or self.asking or self.first
                         or self.wren or self.prompt is None or self._pending_permission is not None):
                     readiness = "blocked"
-                elif self._wake_paused:
+                elif self._wake_paused or self._chat_paused:
                     readiness = "paused"
                 elif self.busy:
                     readiness = "busy"
@@ -2510,6 +2516,10 @@ class Interactive:
                 self.agent.queue_message(message)
                 self._revoke_admission()
                 return "queued"
+            if self._is_acp() and self.busy and not self._managed:
+                self._chat_pending.append(text)
+                self._revoke_admission()
+                return "queued"
             # ACP's live wake transport accepts notices, never user messages. Wait for a native turn instead.
             self._chat_pending.append(text)
             self._revoke_admission()
@@ -2522,7 +2532,9 @@ class Interactive:
         return bool(self._wake_server and self._wake_server.contract and self._wake_server.contract.ready())
 
     def _chat_ready(self) -> bool:
-        return bool(self._chat_pending) and not self.busy and not self.wren
+        return (bool(self._chat_pending) and self._chat_pending[0].request_id not in self._chat_uncertain
+                and not self.busy and not self.wren and not self._chat_paused
+                and not self.stopping and not self._managed and not self.setup_due and self.prompt is not None)
 
     def _wake_ready(self) -> bool:
         return bool(self._wake_pending) and not self.busy and not self._wake_paused and not self.wren
@@ -2644,6 +2656,77 @@ class Interactive:
                 return coordinator.RECONCILE
 
         agent.mission_check = check
+
+    def _chat_review_path(self, request_id: str) -> Path:
+        return self.dir / ".state" / "phone-chat" / f"{request_id}.json"
+
+    def _record_uncertain_chat(self, chat: _PhoneText) -> None:
+        path = self._chat_review_path(chat.request_id)
+        data = {"schema": "freehand-phone-chat-v1", "request_id": chat.request_id,
+                "session_id": self.dir.name, "message": str(chat), "state": "uncertain",
+                "reason": "acp_delivery_unconfirmed", "image_count": len(chat.images), "images": []}
+        try:
+            for index, (_, payload) in enumerate(chat.images, 1):
+                stored = export.store_image(self.dir, payload)
+                data["images"].append({"path": str(stored.relative_to(self.dir)), "sha256": hashlib.sha256(payload).hexdigest()})
+            session._atomic_write_json(path, data)
+            self._chat_uncertain.add(chat.request_id)
+            chat.reply.close()
+            self.renderer.notice(f"Phone chat delivery unconfirmed; review {path} before retrying.", "warn")
+        except OSError as exc:
+            self.renderer.notice(f"Phone chat delivery unconfirmed; preserve request {chat.request_id}: {exc}", "err")
+
+    def _take_acp_chat(self) -> tuple[str, list[tuple[str, bytes]], str] | None:
+        with self.queue_lock:
+            if (self.stopping or self._chat_paused or self._wake_paused or self._managed or self.wren
+                    or self.setup_due or self.agent.cfg.get("mid_turn_steering") in (False, "off")
+                    or not self._chat_pending or self._chat_inflight is not None
+                    or self._chat_pending[0].request_id in self._chat_uncertain):
+                return None
+            chat = self._chat_pending[0]
+            self._chat_inflight = chat
+            return str(chat), list(chat.images), chat.request_id
+
+    def _pause_chats(self, reason: str = "interrupted") -> None:
+        with self.queue_lock:
+            if self._chat_inflight is not None:
+                self._record_uncertain_chat(self._chat_inflight)
+                if self._chat_inflight in self._chat_pending:
+                    self._chat_pending.remove(self._chat_inflight)
+                self._chat_inflight = None
+            if self._chat_pending:
+                self._chat_paused = True
+                self.renderer.notice(f"Pending phone chats preserved ({reason}); start a new turn to resume.", "warn")
+
+    def _chat_event(self, kind: str, data: dict[str, Any]) -> None:
+        with self.queue_lock:
+            request_id = data.get("request_id")
+            chat = self._chat_inflight
+            if kind == "agy_chat_complete" and chat is not None and chat.request_id == request_id:
+                # The peer accepted the handoff and ended this extra prompt. Move it out of the FIFO so the next
+                # chat can use the same stream; the runtime retains it until the transcript commit.
+                if chat in self._chat_pending:
+                    self._chat_pending.remove(chat)
+                self._chat_inflight = None
+                return
+            if kind == "agy_chat_rejected" and chat is not None and chat.request_id == request_id:
+                self._chat_inflight = None
+                self._chat_paused = True
+                self.renderer.notice("Phone chat rejected by ACP; preserved for the next explicit turn.", "warn")
+            elif kind == "agy_chats_confirmed":
+                confirmed = set(data.get("request_ids") or [])
+                for item in list(self._chat_pending):
+                    if item.request_id in confirmed:
+                        self._chat_pending.remove(item)
+                        item.reply.close()
+                if chat is not None and chat.request_id in confirmed:
+                    self._chat_inflight = None
+            elif kind == "agy_chat_unconfirmed" and chat is not None and chat.request_id == request_id:
+                self._record_uncertain_chat(chat)
+                if chat in self._chat_pending:
+                    self._chat_pending.remove(chat)
+                self._chat_inflight = None
+                self._chat_paused = bool(self._chat_pending)
 
     def _take_acp_wake(self) -> tuple[str, Path] | None:
         with self.queue_lock:
@@ -2861,6 +2944,8 @@ class Interactive:
         (self._managed or self.agent).reset_cancel()
         with self.queue_lock:
             self._wake_paused = False
+            if not isinstance(text, _PhoneText) or self._chat_inflight is None:
+                self._chat_paused = False
             self.busy, self.stopping, self.quit_requested = True, False, False
             self._revoke_admission()
             self._arm_mission_check(self._managed or self.agent, text, project_wake)
@@ -2924,6 +3009,8 @@ class Interactive:
                     self._managed = None
                     self._tools = 0
                     self.return_pending()
+                    if not finished or self.stopping:
+                        self._pause_chats("turn ended")
                     for path in unconfirmed:
                         self.renderer.notice(f"Wake unconfirmed; check {path} before retrying.", "warn")
                     if self.stopping and not contract_turn:
@@ -2934,7 +3021,7 @@ class Interactive:
                     if self.stopping or self._wake_paused or self._mission_hold:
                         self._revoke_admission()
                     if (self.stopping or not finished) and self._chat_pending:
-                        self._chat_pending.clear()
+                        self._pause_chats()
                         self.renderer.notice("Pending phone chat not sent; review before retrying.", "warn")
                     self.stopping = False
                     self.renderer.close_line()
@@ -2957,7 +3044,9 @@ class Interactive:
             restored = []
             for message in pending:
                 if isinstance(message, _PhoneText):
-                    self.renderer.notice("Phone chat not sent; review before retrying.", "warn")
+                    if message.request_id not in {item.request_id for item in self._chat_pending}:
+                        self._chat_pending.append(message)
+                    self._chat_paused = True
                     continue
                 index = next((i for i, text in enumerate(queued) if self.sent_as.get(text, text) == message), None)
                 restored.append(queued.pop(index) if index is not None else message)

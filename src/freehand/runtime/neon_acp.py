@@ -1,6 +1,7 @@
 """Antigravity as an ACP v1 server. One child per active Freehand agent, never a shared account pool."""
 from __future__ import annotations
 
+import base64
 import collections
 import difflib
 import json
@@ -16,6 +17,10 @@ import weakref
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
+try:
+    from .providers import image_mime
+except ImportError:
+    from providers import image_mime
 
 VALID_TOOL_KINDS = frozenset({"read", "edit", "delete", "move", "search", "execute", "think", "fetch",
                               "switch_mode", "other"})
@@ -47,7 +52,7 @@ class ProtocolError(Exception):
                  has_children: bool = False, has_running_child: bool = False,
                  has_wakes: bool = False, wakes: list[tuple[str, Path]] | None = None,
                  timed_out: bool = False, disconnected: bool = False,
-                 partial_text: str = "") -> None:
+                 partial_text: str = "", chats: list | None = None) -> None:
         super().__init__(message)
         self.code = code
         self.detail = detail
@@ -62,6 +67,7 @@ class ProtocolError(Exception):
         self.timed_out = timed_out
         self.disconnected = disconnected
         self.partial_text = partial_text
+        self.chats = list(chats) if chats else []
 
 
 def _is_quota_error(code: int | None, detail: str, message: str, stderr_tail: collections.deque) -> bool:
@@ -571,15 +577,17 @@ class Client:
         self.close()
 
     def _call(self, agent: Any, method: str, params: dict, update: Any = None,
-              children: _ChildProgress | None = None, wakes: dict[int, tuple[str, Path]] | None = None) -> dict:
+              children: _ChildProgress | None = None, wakes: dict[int, tuple[str, Path]] | None = None,
+              chats: dict[int, tuple[str, list[tuple[str, bytes]], str]] | None = None) -> dict:
         self.sequence += 1
         primary = self.sequence
         outstanding = {primary}
         latest_id = 0
         latest: dict | None = None
         take_wake = agent.take_acp_wake if wakes is not None else None
+        take_chat = agent.take_acp_chat if chats is not None else None
         if agent.cfg.get("mid_turn_steering") in (False, "off"):
-            take_wake = None
+            take_wake = take_chat = None
         self._send(id=primary, method=method, params=params)
         timeout = float(agent.cfg.get("stream_idle_timeout_ms") or 300000) / 1000 if update else 35
         raw_max_wait = agent.cfg.get("acp_active_wait_max_s", 7200)
@@ -614,6 +622,27 @@ class Client:
                         "sessionId": self.session, "prompt": [{"type": "text", "text": text}],
                     })
                     agent.observe("agy_wake", text=text)
+            if take_chat and chats is not None and self.inbox.empty():
+                chat = take_chat()
+                if chat is not None:
+                    text, images, request_id = chat
+                    prompt = [{"type": "text", "text": text}]
+                    for _, data in images:
+                        mime = image_mime(data)
+                        if not mime:
+                            agent.observe("agy_chat_unconfirmed", request_id=request_id)
+                            take_chat = None
+                            continue
+                        prompt.append({"type": "image", "mimeType": mime,
+                                       "data": base64.b64encode(data).decode("ascii")})
+                    self.sequence += 1
+                    outstanding.add(self.sequence)
+                    chats[self.sequence] = chat
+                    agent.acp_chats[request_id] = chat
+                    agent._check_cancel()
+                    self._send(id=self.sequence, method=method, params={
+                        "sessionId": self.session, "prompt": prompt,
+                    })
             try:
                 msg = self.inbox.get(timeout=0.15)
             except queue.Empty:
@@ -671,11 +700,17 @@ class Client:
             if "error" in msg:
                 err = msg.get("error") if isinstance(msg.get("error"), dict) else {}
                 code = err.get("code") if isinstance(err.get("code"), int) else None
-                if key != primary and code in (-32601, -32602) and wakes is not None:
+                if key != primary and code in (-32601, -32602) and (wakes is not None or chats is not None):
                     # A peer rejecting the extra prompt must not cancel the original request. Leave
                     # the receipt for review, and defer later notices to the next turn.
-                    wakes.pop(key)
-                    take_wake = None
+                    if wakes is not None:
+                        wakes.pop(key, None)
+                        take_wake = None
+                    if chats is not None and key in chats:
+                        chat = chats.pop(key)
+                        agent.acp_chats.pop(chat[2], None)
+                        agent.observe("agy_chat_rejected", request_id=chat[2])
+                        take_chat = None
                     if outstanding:
                         continue
                     if latest is not None:
@@ -685,6 +720,8 @@ class Client:
                 raise ProtocolError(f"ACP failed during {method}{suffix}", code=code, detail=detail)
             if not isinstance(msg.get("result"), dict):
                 raise ProtocolError(f"ACP returned an invalid result during {method}.")
+            if method == "session/prompt" and chats is not None and key in chats:
+                agent.observe("agy_chat_complete", request_id=chats[key][2])
             # agy replies end_turn to the previous ID as soon as the next prompt takes over the
             # same stream. Wait for *all* IDs, and keep the newest prompt's usage even out of order.
             result = msg["result"]
@@ -850,8 +887,9 @@ class Client:
         children = _ChildProgress(self.identity.home, self.session, proc_pid=self.proc.pid)
         params = {"sessionId": self.session, "prompt": blocks}
         wakes: dict[int, tuple[str, Path]] = {}
+        chats: dict[int, tuple[str, list[tuple[str, bytes]], str]] = {}
         try:
-            result = self._call(agent, "session/prompt", params, update, children, wakes)
+            result = self._call(agent, "session/prompt", params, update, children, wakes, chats)
         except ProtocolError as exc:
             close_thought()
             # Neither child actions nor a concurrent prompt may be replayed on another profile.
@@ -859,6 +897,9 @@ class Client:
             exc.has_running_child = exc.has_running_child or running_child
             exc.has_children = exc.has_children or bool(children.steps) or running_child
             exc.has_wakes = exc.has_wakes or bool(agent.acp_receipts)
+            exc.has_chats = bool(agent.acp_chats)
+            exc.chats = list(chats.values())
+            exc.mutated = exc.mutated or exc.has_chats
             if not exc.wakes and wakes:
                 exc.wakes = list(wakes.values())
             exc.mutated = exc.mutated or mutated or exc.has_children or exc.has_wakes
@@ -908,6 +949,7 @@ class Client:
         return {
             "response": "".join(parts),
             "wakes": wake_list,
+            "chats": list(chats.values()),
             "conversation_id": self.session,
             "usage": usage,
             "tools": [tools[k] for k in tool_order if k in tools],
