@@ -1852,6 +1852,17 @@ class Interactive:
         if kind in ("tool_start", "tool_end"):
             with self.queue_lock:
                 self._tools = max(0, self._tools + (1 if kind == "tool_start" else -1))
+        if kind == "steer_continued":
+            with self.queue_lock:
+                self._said = ""
+                messages = data.get("messages") or []
+                phone_match = None
+                for candidate in reversed(messages):
+                    if hasattr(candidate, "request_id"):
+                        phone_match = next((item for item in self.queued if item is candidate), candidate)
+                        break
+                if isinstance(phone_match, _PhoneText):
+                    self._preview_for(phone_match)
         if kind == "delivered":
             with self.queue_lock:
                 candidate = data.get("message")
@@ -1864,12 +1875,16 @@ class Interactive:
                 self.agent.mission_check = None  # An owner steer supersedes the original scope.
                 self._set_mission_hold(coordinator.limited(data["text"]))
                 if delivered is not None:
-                    self.queued.remove(delivered)
+                    self.queued = [item for item in self.queued if item is not delivered]
                     self.sent_as.pop(delivered, None)
-                self._preview_for(delivered)
-                if isinstance(delivered, _PhoneText):
-                    # The journal commits delivery; a legacy preview remains open for its first delta.
+                if isinstance(delivered, _PhoneText) and self._phone_reply is delivered.reply:
+                    # Keep the live preview open if steer_continued already bound it.
                     self._commit_chat(delivered, close_reply=False)
+                else:
+                    self._preview_for(delivered)
+                    if isinstance(delivered, _PhoneText):
+                        # The journal commits delivery; a legacy preview remains open for its first delta.
+                        self._commit_chat(delivered, close_reply=False)
         if kind == "agy_wake":
             self._preview_for()
             self._wake_turn.steered_prompt_sent()
@@ -1877,13 +1892,16 @@ class Interactive:
             self._wake_turn.model_call()
             self._said, self._said_at = "", len(self.agent.items)
         elif kind == "stream" and data.get("event") == "response.output_text.delta":
-            self._said += (data.get("data") or {}).get("delta", "")
+            payload = data.get("data") or {}
+            if not (data.get("request_id") or payload.get("request_id")):
+                self._said += payload.get("delta", "")
         elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed"):
             if not (kind == "transport_fallback" and data.get("preserve_output")):
                 self._said = ""                               # the call streams the whole reply again
         if self._phone_reply is not None:
             if kind == "stream" and data.get("event") == "response.output_text.delta":
-                if not data.get("request_id") and not self._phone_reply_acp:
+                payload = data.get("data") or {}
+                if not (data.get("request_id") or payload.get("request_id")) and not self._phone_reply_acp:
                     self._phone_reply.update(self._said)
             elif kind in ("model_call", "retry", "tool_start", "compaction_start", "transport_fallback"):
                 if kind != "transport_fallback" or not data.get("preserve_output"):
@@ -2571,6 +2589,7 @@ class Interactive:
             retained.update(self._chat_acknowledged)
             retained.update(self._chat_settled)
             retained.update(self._chat_uncertain)
+            retained.update(self._chat_native)
             retained.update(item.request_id for item in self._chat_quarantined)
             if len(retained) >= 32:
                 return "full"
@@ -2908,21 +2927,23 @@ class Interactive:
         self._chat_paused = bool(self._chat_pending or self._chat_uncertain)
 
     def _record_uncertain_chat(self, chat: _PhoneText) -> bool:
-        if self._pending_chat(chat.request_id) is None:
-            self._chat_pending.appendleft(chat)
+        self._chat_native.discard(chat.request_id)
         self._chat_uncertain.add(chat.request_id)
         self._chat_known.add(chat.request_id)
         chat.reply.close()
         durable = self._write_chat_record(chat, "uncertain")
         if durable:
+            self._remove_pending_chat(chat.request_id)
             self.renderer.notice(f"Phone chat delivery unconfirmed; review {self._chat_review_path(chat.request_id)} before retrying.", "warn")
         else:
+            if self._pending_chat(chat.request_id) is None:
+                self._chat_pending.appendleft(chat)
             self.renderer.notice(f"Phone chat delivery unconfirmed; preserve request {chat.request_id} in memory.", "err")
         return durable
 
     def _trim_chat_review(self) -> None:
         protected = ({item.request_id for item in self._chat_pending} | set(self._chat_owned)
-                     | set(self._chat_acknowledged) | self._chat_uncertain)
+                     | set(self._chat_acknowledged) | self._chat_uncertain | self._chat_native)
         folder = self.dir / ".state" / "phone-chat"
         if folder.is_symlink() or not folder.is_dir():
             return
@@ -3051,6 +3072,7 @@ class Interactive:
         self._chat_acknowledged.pop(chat.request_id, None)
         self._chat_settled.pop(chat.request_id, None)
         self._chat_uncertain.discard(chat.request_id)
+        self._chat_native.discard(chat.request_id)
         self._chat_quarantined = deque(item for item in self._chat_quarantined
                                        if item.request_id != chat.request_id)
         while self._chat_quarantined and len(self._chat_pending) + len(self._chat_owned) < 32:
@@ -3403,7 +3425,9 @@ class Interactive:
             unconfirmed = receipts
             finished = False
             previous_gate = getattr(self.agent, "take_pending_gate", None)
-            self.agent.take_pending_gate = lambda: any(not isinstance(item, _PhoneText) for item in self.queued)
+            display: str | None = None
+            draining = False
+            self.agent.take_pending_gate = lambda: bool(self.queued) and draining
             try:
                 if self._managed:
                     try:
@@ -3415,7 +3439,6 @@ class Interactive:
                         self._managed.close_neon()
                     return
                 message: str | None = text
-                display: str | None = None
                 attached = images or []
                 sent_current = False
                 submit_not_started = False
@@ -3458,16 +3481,28 @@ class Interactive:
                             self._set_mission_hold(any(coordinator.limited(str(t)) for t in self.queued))
                     if self.queued:
                         display = self.queued[0]
+                        draining = True
                         if isinstance(display, _PhoneText):
                             message = display
                             attached = display.images
+                            self.renderer.user(display)
+                            with self.queue_lock:
+                                if self.queued and self.queued[0] is display:
+                                    self.queued.pop(0)
+                                self._remove_pending_chat(message.request_id)
+                                self._chat_native.add(message.request_id)
+                                self._phone_reply_acp = False
+                                self._acp_reply_output.clear()
+                                self._acp_reply_acked.clear()
+                                display = None
                         else:
                             message = self.sent_as.get(display, display)
                             attached = []
-                        self.renderer.user(display)
+                            self.renderer.user(display)
                     else:
                         message = None
                         display = None
+                        draining = False
                 else:
                     finished = True
             finally:

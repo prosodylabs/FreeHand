@@ -137,9 +137,9 @@ class Reply:
                 while time.monotonic() < deadline:
                     with self.changed:
                         self.changed.wait_for(lambda: self.closed or self.text != previous, 4)
-                        if self.closed:
-                            return
                         current = self.text
+                        if self.closed and current == previous:
+                            return
                     # A retry or a tool boundary replaces the provisional text, never the saved journal.
                     if current == previous:
                         send({})  # Heartbeat for the hub during a long model call.

@@ -507,10 +507,13 @@ class Responses:
                         if kind == "response.created":
                             with lock:
                                 if state["current"] is not None:      # a continuation: it carries what was steered in
+                                    accepted = list(state["accepted"])
                                     output.extend(self.user([{"type": "input_text", "text": t}])
-                                                  for t in state["accepted"])
-                                    consumed.extend(state["accepted"])
+                                                  for t in accepted)
+                                    consumed.extend(accepted)
                                     state["accepted"] = []
+                                    if accepted:
+                                        agent.observe("steer_continued", messages=accepted)
                                 state["current"] = (d.get("response") or {}).get("id")
                                 early, state["early"] = state["early"], []
                                 for text in early:

@@ -2035,7 +2035,15 @@ class Agent:
                 parts.append({"type": "input_image",
                               "image_url": f"data:{mime};base64:{base64.b64encode(data).decode('ascii')}",
                               "detail": "auto"})
-        self.items.append(self.provider.user(parts))
+        item = self.provider.user(parts)
+        self.items.append(item)
+        try:
+            self.save_transcript()
+            self.save_meta()
+        except BaseException:
+            if self.items and self.items[-1] is item:
+                self.items.pop()
+            raise
         self.journal("user", text=text, images=len(images), requestId=request_id, queued=True, steered=True,
                      receipt="chat")
         self.acp_chats.pop(request_id, None)
@@ -2043,8 +2051,6 @@ class Agent:
         self.acp_chat_acknowledged.discard(request_id)
         self.acp_chat_committed.add(request_id)
         self.acp_prompt_order = [entry for entry in self.acp_prompt_order if entry[1] is not chat]
-        self.save_transcript()
-        self.save_meta()
         self.observe("agy_chats_confirmed", request_ids=[request_id])
 
     def flush_acp_text_chats(self) -> None:
