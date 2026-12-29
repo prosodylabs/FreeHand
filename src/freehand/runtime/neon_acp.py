@@ -587,6 +587,8 @@ class Client:
         latest_id = 0
         latest: dict | None = None
         handoff_ready = True
+        stream_chat: str | None = None
+        chat_parts: dict[str, list[str]] = {}
         take_wake = agent.take_acp_wake if wakes is not None else None
         take_chat = agent.take_acp_chat if chats is not None else None
         if agent.cfg.get("mid_turn_steering") in (False, "off"):
@@ -647,6 +649,7 @@ class Client:
                     if not self.inbox.empty():
                         agent.release_acp_chat(request_id)
                         continue
+                    stream_chat = request_id
                     self.sequence += 1
                     outstanding.add(self.sequence)
                     chats[self.sequence] = chat
@@ -706,7 +709,11 @@ class Client:
                     item = body.get("update")
                     if isinstance(item, dict):
                         deadline = time.monotonic() + timeout
-                        update(item)
+                        produced = update(item)
+                        if stream_chat is not None and isinstance(produced, str):
+                            chat_parts.setdefault(stream_chat, []).append(produced)
+                        # A slow UI observer is not an ACP peer idle period.
+                        deadline = time.monotonic() + timeout
                 continue
             key = msg.get("id")
             if type(key) is not int or key not in outstanding:
@@ -726,6 +733,9 @@ class Client:
                         agent.acp_chats.pop(chat[2], None)
                         agent.acp_chat_attempted.discard(chat[2])
                         agent.acp_chat_acknowledged.discard(chat[2])
+                        chat_parts.pop(chat[2], None)
+                        if stream_chat == chat[2]:
+                            stream_chat = None
                         agent.observe("agy_chat_rejected", request_id=chat[2])
                         take_chat = None
                     handoff_ready = True
@@ -747,10 +757,17 @@ class Client:
                 chat = chats.pop(key)
                 if result.get("stopReason") == "end_turn":
                     agent.acp_chat_acknowledged.add(chat[2])
+                    if stream_chat == chat[2]:
+                        stream_chat = None
+                    output = "".join(chat_parts.pop(chat[2], []))
+                    if hasattr(agent, "acp_chat_output"):
+                        agent.acp_chat_output[chat[2]] = output
                     if acknowledged is not None:
                         acknowledged[chat[2]] = chat
-                    agent.observe("agy_chat_stream_end", request_id=chat[2])
+                    agent.observe("agy_chat_stream_end", request_id=chat[2],
+                                  output=output)
                 else:
+                    chat_parts.pop(chat[2], None)
                     agent.observe("agy_chat_unconfirmed", request_id=chat[2])
             if (method == "session/prompt" and result.get("stopReason") != "end_turn"
                     and key not in (chats or {})):
@@ -866,6 +883,7 @@ class Client:
                         boundary = False
                         parts.append(chunk)
                         agent._on_stream("response.output_text.delta", {"delta": chunk})
+                        return chunk
             elif kind in ("tool_call", "tool_call_update"):
                 close_thought()
                 key = _text(item.get("toolCallId"))
@@ -966,7 +984,7 @@ class Client:
         has_chats = bool(agent.acp_chat_attempted or agent.acp_chats or acknowledged_chats)
         if blocked_title is not None:
             raise ProtocolError(f"Tool approval required for {blocked_title}. Freehand did not grant it.",
-                                mutated=mutated, conversation_id=self.session,
+                                mutated=mutated or has_chats, conversation_id=self.session,
                                 tools=[tools[k] for k in tool_order if k in tools],
                                 has_children=has_children, has_running_child=running_child,
                                 has_wakes=has_wakes, wakes=wake_list, has_chats=has_chats,

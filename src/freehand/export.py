@@ -24,7 +24,7 @@ MAX_OUTPUT_LINES = 400
 
 def journal(d: Path) -> Iterator[dict[str, Any]]:
     try:
-        lines = (d / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+        lines = (d / "log" / "journal.jsonl").read_text(encoding="utf-8").split("\n")
     except FileNotFoundError:
         return
     for raw in lines:

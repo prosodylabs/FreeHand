@@ -10,6 +10,7 @@ import json
 import os
 import platform
 import re
+import stat
 import subprocess
 import time
 import uuid
@@ -235,16 +236,14 @@ def _settings_lock() -> Iterator[None]:
 def _private_directory(path: Path) -> int:
     """Create and open private storage without following a symbolic link."""
     missing = []
-    probe = path
-    while not probe.exists():
-        if probe.is_symlink():
+    for probe in (path, *path.parents):
+        try:
+            mode = probe.lstat().st_mode
+        except FileNotFoundError:
+            missing.append(probe)
+            continue
+        if not stat.S_ISDIR(mode) or stat.S_ISLNK(mode):
             raise OSError("refusing symbolic-link private storage path")
-        missing.append(probe)
-        if probe.parent == probe:
-            break
-        probe = probe.parent
-    if probe.is_symlink():
-        raise OSError("refusing symbolic-link private storage path")
     for directory in reversed(missing):
         directory.mkdir(mode=0o700)
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))

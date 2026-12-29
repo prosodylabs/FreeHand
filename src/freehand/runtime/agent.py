@@ -768,6 +768,7 @@ class Agent:
         self.acp_chat_attempted: set[str] = set()
         self.acp_chat_acknowledged: set[str] = set()
         self.acp_prompt_order: list[tuple[str, Any]] = []
+        self.acp_chat_output: dict[str, str] = {}
         self.acp_receipts: set[Path] = set()  # claimed by this turn until a successful transcript commit
         self.agy_checking = False
         self.agy_home: str | None = None
@@ -890,7 +891,8 @@ class Agent:
                         del self._inbox[index]
                         break
         for text in texts:
-            self.journal("user", text=text, queued=True, steered=True)
+            identity = {"requestId": text.request_id} if hasattr(text, "request_id") else {}
+            self.journal("user", text=text, queued=True, steered=True, **identity)
             self.observe("delivered", text=text, steered=True)
 
     def unqueue(self, text: str) -> bool:
@@ -2110,7 +2112,8 @@ class Agent:
                 if not hasattr(self, "_turn_inputs"):
                     self._turn_inputs = []
                 self._turn_inputs.append(self.items[-1])
-                self.journal("user", text=text, queued=True, images=len(images))
+                identity = {"requestId": text.request_id} if hasattr(text, "request_id") else {}
+                self.journal("user", text=text, queued=True, images=len(images), **identity)
                 self.observe("delivered", text=text, images=images)
             m["turn"] += 1
             if not overflow_compacted:

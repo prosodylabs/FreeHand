@@ -1301,7 +1301,8 @@ def neon(agent: Any) -> str | None:
                                       preserve_output=True)
                         continue
                     _save_agy_conversation(agent, home, cid)
-                if cross_profile and not exc.mutated and continue_from is None and fallback_blocks is not None:
+                if (cross_profile and not exc.mutated and not exc.has_chats and continue_from is None
+                    and fallback_blocks is not None):
                     # Cross-profile trajectory rejected before any workspace mutation: start fresh with handoff.
                     neon_acp.close(agent)
                     agent.observe("transport_fallback",

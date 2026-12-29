@@ -231,9 +231,11 @@ class OwnerChat:
         message = PhoneText(text)
         message.images = _images(req["images"]) if "images" in req else []
         message.request_id = key
-        self.seen.add(key)
         message.reply = Reply()
         status = self.on_chat(message)
+        if status in ("full", "storage"):
+            return {"ok": False, "error": "chat queue full" if status == "full" else "chat could not be preserved"}
+        self.seen.add(key)
         if self.latest:
             self.latest[1].close()
         self.latest = key, message.reply

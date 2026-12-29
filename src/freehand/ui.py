@@ -1743,6 +1743,7 @@ class Interactive:
         self._chat_inflight: _PhoneText | None = None
         self._chat_owned: dict[str, _PhoneText] = {}
         self._chat_acknowledged: dict[str, _PhoneText] = {}
+        self._chat_settled: dict[str, _PhoneText] = {}
         self._chat_stream_head: str | None = None
         self._chat_attempted: set[str] = set()
         self._chat_uncertain: set[str] = set()
@@ -1752,6 +1753,7 @@ class Interactive:
         self._chat_sequence = 0
         self._chat_native: set[str] = set()
         self._phone_reply: Reply | None = None
+        self._phone_reply_acp = False
         self._perm_lock = threading.RLock()
         self._pending_permission: dict[str, Any] | None = None
         self.sent_as: dict[str, str] = {}       # a queued message as typed -> as the model gets it (@ expanded)
@@ -1788,6 +1790,7 @@ class Interactive:
             self._chat_quarantined.clear()
             self._chat_owned.clear()
             self._chat_acknowledged.clear()
+            self._chat_settled.clear()
             self._chat_inflight = None
             self._chat_stream_head = None
             self._chat_attempted.clear()
@@ -1843,7 +1846,9 @@ class Interactive:
             if chat is None:
                 chat = next((item for item in self._chat_pending if item.request_id == request_id), None)
             if chat is not None:
-                self._preview_for(chat)
+                # A later claim must not close an earlier chat's socket before its ACK or rejection arrives.
+                self._phone_reply = chat.reply
+                self._phone_reply_acp = True
                 self._said = ""
                 self._said_at = len(self.agent.items)
 
@@ -1855,10 +1860,16 @@ class Interactive:
                 self._tools = max(0, self._tools + (1 if kind == "tool_start" else -1))
         if kind == "delivered":
             with self.queue_lock:
-                delivered = self.queued.pop(0) if self.queued else None
+                delivered = next((item for item in self.queued
+                                  if str(item) == str(data.get("text"))
+                                  or self.sent_as.get(item, item) == data.get("text")), None)
                 self.agent.mission_check = None  # An owner steer supersedes the original scope.
                 self._set_mission_hold(coordinator.limited(data["text"]))
-                self._preview_for(delivered if delivered == data.get("text") else None)
+                if delivered is not None:
+                    self.queued.remove(delivered)
+                self._preview_for(delivered)
+                if delivered is not None and data.get("steered") and isinstance(delivered, _PhoneText):
+                    self._commit_chat(delivered)
         if kind == "agy_wake":
             self._preview_for()
             self._wake_turn.steered_prompt_sent()
@@ -1872,7 +1883,8 @@ class Interactive:
                 self._said = ""                               # the call streams the whole reply again
         if self._phone_reply is not None:
             if kind == "stream" and data.get("event") == "response.output_text.delta":
-                self._phone_reply.update(self._said)
+                if not self._phone_reply_acp:
+                    self._phone_reply.update(self._said)
             elif kind in ("model_call", "retry", "tool_start", "compaction_start", "transport_fallback"):
                 if kind != "transport_fallback" or not data.get("preserve_output"):
                     self._phone_reply.update("")
@@ -2554,19 +2566,26 @@ class Interactive:
                     raise RuntimeError("Permission pending")
             if text.request_id in self._chat_committed:
                 raise RuntimeError("Request already committed")
-            if len(self._chat_pending) + len(self._chat_owned) >= 32:
-                self._chat_quarantined.append(text)
-                self._revoke_admission()
-                return "queued"
+            retained = {item.request_id for item in self._chat_pending}
+            retained.update(self._chat_owned)
+            retained.update(self._chat_acknowledged)
+            retained.update(self._chat_uncertain)
+            retained.update(item.request_id for item in self._chat_quarantined)
+            if len(retained) >= 32 and not self._make_chat_room():
+                return "full"
             was_paused = self._chat_paused
-            resume_idle = not self.busy and was_paused and not self._chat_uncertain
+            head_blocked = (bool(self._chat_pending)
+                            and self._chat_pending[0].request_id in self._chat_uncertain)
+            resume_idle = not self.busy and was_paused and not head_blocked
             if resume_idle:
                 self._chat_paused = False
             # Keep phone identity even when the legacy text-only steering transport is in use.
             if self.busy and not self._managed and not text.images and not self.queues_after_turn:
+                has_earlier_image = any(item.images for item in self._chat_pending)
                 self._chat_pending.append(text)
                 self.queued.append(text)
-                self.agent.queue_message(text)
+                if not has_earlier_image:
+                    self.agent.queue_message(text)
                 self._revoke_admission()
                 return "queued"
             if self._is_acp() and self.busy and not self._managed:
@@ -2582,7 +2601,9 @@ class Interactive:
 
     def _resume_owner_chats(self) -> None:
         with self.queue_lock:
-            if self._chat_pending and not self._chat_uncertain:
+            head_blocked = (bool(self._chat_pending)
+                            and self._chat_pending[0].request_id in self._chat_uncertain)
+            if self._chat_pending and not head_blocked:
                 self._chat_paused = False
                 self._check_interrupts()
 
@@ -2774,7 +2795,11 @@ class Interactive:
                 for item in previous.get("images", []):
                     image = self.dir / item["path"]
                     if image.parent == self.dir / ".state" / "phone-chat" / "images" and image not in stored:
-                        image.unlink(missing_ok=True)
+                        try:
+                            image.unlink(missing_ok=True)
+                        except OSError:
+                            # The replacement record is valid; leave an unreferenced old image for later cleanup.
+                            pass
             self._chat_review_sequences[chat.request_id] = self._chat_sequence
             self._trim_chat_review()
             return True
@@ -2788,9 +2813,12 @@ class Interactive:
 
     def _persist_pending_chats(self) -> bool:
         success = True
-        for chat in [*self._chat_pending, *self._chat_owned.values()]:
-            if chat.request_id not in self._chat_uncertain:
-                success = self._write_chat_record(chat, "pending") and success
+        retained = {item.request_id: item for item in self._chat_pending}
+        retained.update(self._chat_owned)
+        retained.update(self._chat_acknowledged)
+        for request_id, chat in retained.items():
+            state = "uncertain" if request_id in self._chat_uncertain else "pending"
+            success = self._write_chat_record(chat, state) and success
         return success
 
     def _load_chat_records(self) -> None:
@@ -2853,7 +2881,10 @@ class Interactive:
             if not valid or len(images) != data.get("image_count", len(images)):
                 self._chat_uncertain.add(request_id)
                 continue
-            chat = _PhoneText(str(data["message"]))
+            if not isinstance(data.get("message"), str):
+                self._chat_uncertain.add(request_id)
+                continue
+            chat = _PhoneText(data["message"])
             chat.request_id = request_id
             chat.images = images
             chat.reply = Reply()
@@ -2877,7 +2908,8 @@ class Interactive:
         return durable
 
     def _trim_chat_review(self) -> None:
-        protected = {item.request_id for item in self._chat_pending} | set(self._chat_owned) | self._chat_uncertain
+        protected = ({item.request_id for item in self._chat_pending} | set(self._chat_owned)
+                     | set(self._chat_acknowledged) | self._chat_uncertain)
         folder = self.dir / ".state" / "phone-chat"
         if folder.is_symlink() or not folder.is_dir():
             return
@@ -2891,11 +2923,54 @@ class Interactive:
             except (OSError, ValueError, TypeError):
                 continue
         records.sort(key=lambda item: item[1].get("sequence", item[0].stat().st_mtime_ns))
-        for path, data in records[:-32]:
+        retained = len(records)
+        for path, data in records:
+            if retained <= 32:
+                break
             request_id = data.get("request_id")
             if request_id in protected or data.get("state") == "pending":
                 continue
-            self._delete_chat_record(request_id)
+            if self._delete_chat_record(request_id):
+                retained -= 1
+                self._chat_uncertain.discard(request_id)
+                self._chat_known.discard(request_id)
+            else:
+                self.renderer.notice(f"Phone chat record {request_id} could not be evicted; review it manually.", "warn")
+        if len(protected) > 32:
+            ordered = sorted(self._chat_uncertain, key=self._chat_review_sequences.get)
+            for request_id in ordered[:len(protected) - 32]:
+                chat = self._chat_owned.get(request_id) or self._chat_acknowledged.get(request_id)
+                if chat is None:
+                    chat = next((item for item in self._chat_pending if item.request_id == request_id), None)
+                if chat is None:
+                    self._chat_uncertain.discard(request_id)
+                    self._chat_known.discard(request_id)
+                    self._delete_chat_record(request_id)
+                    continue
+                self._chat_uncertain.discard(request_id)
+                self._chat_owned.pop(request_id, None)
+                self._chat_acknowledged.pop(request_id, None)
+                self._remove_pending_chat(request_id)
+                chat.reply.close()
+                self._delete_chat_record(request_id)
+                self._chat_known.discard(request_id)
+                self.renderer.notice(f"Oldest uncertain phone chat {request_id} was evicted after retention limit.", "warn")
+
+    def _make_chat_room(self) -> bool:
+        """Settle an acknowledged preview when a new admission needs a slot."""
+        retained = ({item.request_id for item in self._chat_pending} | set(self._chat_owned)
+                    | set(self._chat_acknowledged) | self._chat_uncertain
+                    | {item.request_id for item in self._chat_quarantined})
+        if len(retained) < 32:
+            return True
+        candidates = sorted(self._chat_acknowledged.values(), key=lambda item: self._chat_review_sequences.get(item.request_id, 0))
+        if not candidates:
+            return False
+        chat = candidates[0]
+        self._chat_acknowledged.pop(chat.request_id, None)
+        self._chat_settled[chat.request_id] = chat
+        chat.reply.close()
+        return True
 
     def _take_acp_chat(self) -> tuple[str, list[tuple[str, bytes]], str] | None:
         with self.queue_lock:
@@ -2904,7 +2979,11 @@ class Interactive:
                     or not self._chat_pending or self._chat_stream_head is not None
                     or self._chat_pending[0].request_id in self._chat_uncertain):
                 return None
-            chat = self._chat_pending.popleft()
+            chat = self._chat_pending[0]
+            if not self._write_chat_record(chat, "claimed"):
+                self._record_uncertain_chat(chat)
+                return None
+            self._chat_pending.popleft()
             self._chat_owned[chat.request_id] = chat
             self._chat_inflight = chat
             self._chat_stream_head = chat.request_id
@@ -2912,7 +2991,6 @@ class Interactive:
             if self._wake_server is not None and self._wake_server.chat is not None:
                 self._wake_server.chat.durable.add(chat.request_id)
                 self._wake_server.chat.seen.add(chat.request_id)
-            self._write_chat_record(chat, "claimed")
             return str(chat), list(chat.images), chat.request_id
 
     def _release_unsent_chat(self, request_id: str) -> bool:
@@ -2987,7 +3065,9 @@ class Interactive:
     def _chat_event(self, kind: str, data: dict[str, Any]) -> None:
         with self.queue_lock:
             request_id = data.get("request_id")
-            chat = self._chat_owned.get(request_id)
+            chat = self._chat_acknowledged.get(request_id) if kind in ("agy_chat_stream_end", "agy_chat_complete") else None
+            if chat is None:
+                chat = self._chat_owned.get(request_id)
             if chat is None and self._chat_inflight is not None and self._chat_inflight.request_id == request_id:
                 chat = self._chat_inflight
             if chat is None:
@@ -3014,6 +3094,9 @@ class Interactive:
                 self._chat_owned.pop(request_id, None)
                 self._chat_acknowledged[request_id] = chat
                 self._write_chat_record(chat, "claimed")
+                output = data.get("output", "")
+                self._phone_reply_acp = False
+                chat.reply.update(output)
                 if self._phone_reply is chat.reply:
                     self._phone_reply = None
                 return
@@ -3030,9 +3113,13 @@ class Interactive:
                     self._chat_stream_head = None
                 self._chat_paused = True
                 self._delete_chat_record(request_id)
+                self._phone_reply_acp = False
+                chat.reply.update("")
                 chat.reply.close()
                 if self._phone_reply is chat.reply:
                     self._phone_reply = None
+                for pending in self._chat_pending:
+                    pending.reply.close()
                 self.renderer.notice("Phone chat rejected by ACP; preserved for explicit owner recovery.", "warn")
                 return
             if kind == "agy_chats_confirmed":
@@ -3301,6 +3388,7 @@ class Interactive:
                         self._managed.close_neon()
                     return
                 message: str | None = text
+                display: str | None = None
                 attached = images or []
                 sent_current = False
                 while message:
@@ -3311,7 +3399,16 @@ class Interactive:
                         self._preview_for()
                     if isinstance(message, _PhoneText) and sent_current:
                         self._commit_chat(message)
+                    if sent_current and display is not None:
+                        if self.queued and self.queued[0] is display:
+                            self.queued.pop(0)
+                        self.sent_as.pop(display, None)
+                        display = None
                     if not sent_current:
+                        if isinstance(message, _PhoneText) and self._pending_chat(message.request_id) is None:
+                            self._chat_pending.appendleft(message)
+                            self._chat_paused = True
+                            self._write_chat_record(message, "pending")
                         break
                     for path in unconfirmed:
                         try:
@@ -3321,19 +3418,22 @@ class Interactive:
                     unconfirmed = ()
                     attached = []
                     with self.queue_lock:
-                        leftovers = self.agent.take_inbox()   # sent after the model's last step: the next message
-                        if leftovers:
+                        self.agent.take_inbox()               # the UI queue owns delivery order
+                        if self.queued:
                             self.agent.mission_check = None
-                            self._set_mission_hold(any(coordinator.limited(str(t)) for t in leftovers))
-                            by_identity = {id(item): item for item in self.queued}
-                            self.queued = [by_identity.get(id(item), item) for item in leftovers] + [
-                                item for item in self.queued if all(item is not other for other in leftovers)]
+                            self._set_mission_hold(any(coordinator.limited(str(t)) for t in self.queued))
                     if self.queued:
-                        message = self.queued.pop(0)
-                        attached = message.images if isinstance(message, _PhoneText) else []
-                        self.renderer.user(message)
+                        display = self.queued[0]
+                        if isinstance(display, _PhoneText):
+                            message = display
+                            attached = display.images
+                        else:
+                            message = self.sent_as.get(display, display)
+                            attached = []
+                        self.renderer.user(display)
                     else:
                         message = None
+                        display = None
                 else:
                     finished = True
             finally:
@@ -3352,6 +3452,9 @@ class Interactive:
                     self._managed = None
                     self._tools = 0
                     self.return_pending()
+                    if self._chat_paused:
+                        for pending in self._chat_pending:
+                            pending.reply.close()
                     if not finished or self.stopping:
                         self._pause_chats("turn ended")
                     for path in unconfirmed:
@@ -3379,22 +3482,25 @@ class Interactive:
         self.worker.start()
 
     def return_pending(self) -> None:
-        """A failed or stopped turn must leave no invisible messages for the next request."""
+        """Restore unattempted messages in order, keeping phone chats out of the text input."""
         with self.queue_lock:
             pending = self.agent.take_inbox()
-            queued = [text for text in self.queued if not isinstance(text, _PhoneText)]
-            self.queued.clear()
             restored = []
-            phone_prefix = []
-            for message in pending:
-                if isinstance(message, _PhoneText):
-                    if message.request_id not in {item.request_id for item in self._chat_pending}:
-                        phone_prefix.append(message)
+            for item in self.queued:
+                if isinstance(item, _PhoneText):
+                    if self._pending_chat(item.request_id) is None:
+                        self._chat_pending.append(item)
                     self._chat_paused = True
-                    continue
-                index = next((i for i, text in enumerate(queued) if self.sent_as.get(text, text) == message), None)
-                restored.append(queued.pop(index) if index is not None else message)
-            self._chat_pending.extendleft(reversed(phone_prefix))
+                else:
+                    restored.append(item)
+            self.queued.clear()
+            for item in pending:
+                if isinstance(item, _PhoneText):
+                    if self._pending_chat(item.request_id) is None:
+                        self._chat_pending.append(item)
+                    self._chat_paused = True
+                elif not any(self.sent_as.get(text, text) == item for text in restored):
+                    restored.append(item)
             self.sent_as.clear()
             if restored:
                 self.renderer.info(Text("Not sent: " + " / ".join(t.splitlines()[0][:60] for t in restored)
@@ -3402,7 +3508,6 @@ class Interactive:
                 if self.prompt is not None and self.prompt.app.is_running:
                     self.prompt.give_back("\n\n".join(restored))
                 else:
-                    # A picker has closed read(); its next read resets the buffer from prefill.
                     self.prefill = "\n\n".join([*restored, *([self.prefill] if self.prefill else [])])
 
     def search_history(self) -> None:
