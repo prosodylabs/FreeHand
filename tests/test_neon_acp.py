@@ -2122,6 +2122,23 @@ def test_transient_login_status_failure_does_not_poison_profile_key_or_stale_coo
     assert subs.cooldowns.read(key0) is None
 
 
+def test_acknowledged_text_chat_commits_in_wire_order(neon):
+    a, _, _ = neon
+    first = ("first", [], "1" * 32)
+    second = ("second", [], "2" * 32)
+    a.acp_prompt_order = [("chat", first), ("chat", second)]
+    a.acp_chats[first[2]] = first
+    a.acp_chat_attempted.add(first[2])
+    a.acp_chat_acknowledged.add(first[2])
+    a.acp_chats[second[2]] = second
+    a.acp_chat_attempted.add(second[2])
+    a.flush_acp_text_chats()
+    assert a.acp_chat_committed == {first[2]}
+    assert a.acp_prompt_order == [("chat", second)]
+    rows = [json.loads(line) for line in (a.h / "log/journal.jsonl").read_text().splitlines()]
+    assert [row["requestId"] for row in rows if row.get("requestId") == first[2]] == [first[2]]
+
+
 def test_real_acp_phone_handoff_preserves_order_and_reply(neon, monkeypatch):
     import queue
     from types import SimpleNamespace as NS

@@ -220,13 +220,13 @@ class OwnerChat:
                 or req["session_id"] != self.sid):
             raise ValueError
         key, text = req["requestId"], req["message"]
+        if not hub_peer(conn):
+            raise ValueError
         if (not isinstance(key, str) or not re.fullmatch("[0-9a-f]{32}", key)
                 or key in self.seen or key in self.durable):
             raise ValueError
         if (not isinstance(text, str) or not text.strip() or len(text.encode()) > 8192
                 or text.lstrip().startswith(("/", "!")) or re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", text)):
-            raise ValueError
-        if not hub_peer(conn):
             raise ValueError
         message = PhoneText(text)
         message.images = _images(req["images"]) if "images" in req else []

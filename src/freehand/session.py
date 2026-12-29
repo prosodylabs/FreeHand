@@ -255,6 +255,10 @@ def _private_directory(path: Path) -> int:
         raise
 
 
+class AtomicWriteSyncError(OSError):
+    """The JSON replacement happened, but syncing its directory failed."""
+
+
 def _atomic_write_json(path: Path, data: Any, *, private: bool = False) -> None:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
     if not private:
@@ -275,7 +279,10 @@ def _atomic_write_json(path: Path, data: Any, *, private: bool = False) -> None:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(tmp.name, path.name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
-            os.fsync(directory_fd)
+            try:
+                os.fsync(directory_fd)
+            except OSError as exc:
+                raise AtomicWriteSyncError(str(exc)) from exc
         finally:
             try:
                 os.unlink(tmp.name, dir_fd=directory_fd)

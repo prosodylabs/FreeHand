@@ -709,9 +709,12 @@ class Client:
                     item = body.get("update")
                     if isinstance(item, dict):
                         deadline = time.monotonic() + timeout
+                        if stream_chat is not None:
+                            item = {**item, "_freehand_chat_request_id": stream_chat}
                         produced = update(item)
                         if stream_chat is not None and isinstance(produced, str):
                             chat_parts.setdefault(stream_chat, []).append(produced)
+                            agent.observe("agy_chat_delta", request_id=stream_chat, delta=produced)
                         # A slow UI observer is not an ACP peer idle period.
                         deadline = time.monotonic() + timeout
                 continue
@@ -766,6 +769,8 @@ class Client:
                         acknowledged[chat[2]] = chat
                     agent.observe("agy_chat_stream_end", request_id=chat[2],
                                   output=output)
+                    if not chat[1] and hasattr(agent, "flush_acp_text_chats"):
+                        agent.flush_acp_text_chats()
                 else:
                     chat_parts.pop(chat[2], None)
                     agent.observe("agy_chat_unconfirmed", request_id=chat[2])
@@ -882,7 +887,10 @@ class Client:
                         chunk = ("\n\n" if boundary and parts else "") + chunk
                         boundary = False
                         parts.append(chunk)
-                        agent._on_stream("response.output_text.delta", {"delta": chunk})
+                        event = {"delta": chunk}
+                        if item.get("_freehand_chat_request_id"):
+                            event["request_id"] = item["_freehand_chat_request_id"]
+                        agent._on_stream("response.output_text.delta", event)
                         return chunk
             elif kind in ("tool_call", "tool_call_update"):
                 close_thought()

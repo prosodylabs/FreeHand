@@ -639,6 +639,38 @@ def _phone_message(text, request_id, images=None):
     return message
 
 
+def test_cap_counts_settled_and_acknowledged_chats(terminal):
+    app = terminal
+    owner = Mock()
+    owner.chat = Mock()
+    owner.contract = None
+    app._wake_server = owner
+    chats = [_phone_message(str(n), f"{n:032x}") for n in range(1, 33)]
+    app._chat_pending.extend(chats[:30])
+    app._chat_acknowledged[chats[30].request_id] = chats[30]
+    app._chat_settled[chats[31].request_id] = chats[31]
+    overflow = _phone_message("overflow", "f" * 32)
+    assert app._on_chat(owner, overflow) == "full"
+    assert len(app._chat_pending) == 30
+    assert len(app._chat_acknowledged) == 1
+    assert len(app._chat_settled) == 1
+    assert overflow.request_id not in app._chat_settled
+
+
+def test_recovery_rejects_non_list_images(terminal):
+    app = terminal
+    chat = _phone_message("recover", "1" * 32)
+    assert app._write_chat_record(chat, "pending")
+    path = app._chat_review_path(chat.request_id)
+    data = json.loads(path.read_text())
+    data["images"] = None
+    path.write_text(json.dumps(data))
+    other = ui.Interactive(app.dir, app.cwd, console=Mock())
+    other.prompt = Mock()
+    other.renderer = Mock()
+    assert not other._chat_ready()
+
+
 def test_acp_chat_fifo_gates_and_confirmation_are_exact(terminal):
     app = terminal
     first = _phone_message("first", "1" * 32)

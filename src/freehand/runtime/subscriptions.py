@@ -1419,6 +1419,8 @@ def neon(agent: Any) -> str | None:
         if not any(existing is item for _, existing in ordered):
             ordered.append(("wake" if len(item) == 2 else "chat", item))
     for lane, item in ordered:
+        if lane == "chat" and item[2] in agent.acp_chat_committed:
+            continue
         if lane == "wake":
             if item not in wakes:
                 continue

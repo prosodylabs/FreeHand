@@ -1754,6 +1754,8 @@ class Interactive:
         self._chat_native: set[str] = set()
         self._phone_reply: Reply | None = None
         self._phone_reply_acp = False
+        self._acp_reply_output: dict[str, list[str]] = {}
+        self._acp_reply_acked: set[str] = set()
         self._perm_lock = threading.RLock()
         self._pending_permission: dict[str, Any] | None = None
         self.sent_as: dict[str, str] = {}       # a queued message as typed -> as the model gets it (@ expanded)
@@ -1841,16 +1843,8 @@ class Interactive:
         self._phone_reply = message.reply if isinstance(message, _PhoneText) else None
 
     def _bind_phone_reply(self, request_id: str) -> None:
-        with self.queue_lock:
-            chat = self._chat_owned.get(request_id)
-            if chat is None:
-                chat = next((item for item in self._chat_pending if item.request_id == request_id), None)
-            if chat is not None:
-                # A later claim must not close an earlier chat's socket before its ACK or rejection arrives.
-                self._phone_reply = chat.reply
-                self._phone_reply_acp = True
-                self._said = ""
-                self._said_at = len(self.agent.items)
+        # ACP output is routed by request_id; never replace a native or legacy preview here.
+        return None
 
     def observe(self, kind: str, data: dict[str, Any]) -> None:
         if kind.startswith("agy_chat") or kind == "agy_stream_handoff":
@@ -1860,16 +1854,22 @@ class Interactive:
                 self._tools = max(0, self._tools + (1 if kind == "tool_start" else -1))
         if kind == "delivered":
             with self.queue_lock:
-                delivered = next((item for item in self.queued
-                                  if str(item) == str(data.get("text"))
-                                  or self.sent_as.get(item, item) == data.get("text")), None)
+                candidate = data.get("message")
+                if hasattr(candidate, "request_id"):
+                    delivered = next((item for item in self.queued if item is candidate), None)
+                else:
+                    delivered = next((item for item in self.queued
+                                      if str(item) == str(data.get("text"))
+                                      or self.sent_as.get(item, item) == data.get("text")), None)
                 self.agent.mission_check = None  # An owner steer supersedes the original scope.
                 self._set_mission_hold(coordinator.limited(data["text"]))
                 if delivered is not None:
                     self.queued.remove(delivered)
+                    self.sent_as.pop(delivered, None)
                 self._preview_for(delivered)
-                if delivered is not None and data.get("steered") and isinstance(delivered, _PhoneText):
-                    self._commit_chat(delivered)
+                if isinstance(delivered, _PhoneText):
+                    # The journal commits delivery; a legacy preview remains open for its first delta.
+                    self._commit_chat(delivered, close_reply=False)
         if kind == "agy_wake":
             self._preview_for()
             self._wake_turn.steered_prompt_sent()
@@ -1883,7 +1883,7 @@ class Interactive:
                 self._said = ""                               # the call streams the whole reply again
         if self._phone_reply is not None:
             if kind == "stream" and data.get("event") == "response.output_text.delta":
-                if not self._phone_reply_acp:
+                if not data.get("request_id") and not self._phone_reply_acp:
                     self._phone_reply.update(self._said)
             elif kind in ("model_call", "retry", "tool_start", "compaction_start", "transport_fallback"):
                 if kind != "transport_fallback" or not data.get("preserve_output"):
@@ -2569,9 +2569,10 @@ class Interactive:
             retained = {item.request_id for item in self._chat_pending}
             retained.update(self._chat_owned)
             retained.update(self._chat_acknowledged)
+            retained.update(self._chat_settled)
             retained.update(self._chat_uncertain)
             retained.update(item.request_id for item in self._chat_quarantined)
-            if len(retained) >= 32 and not self._make_chat_room():
+            if len(retained) >= 32:
                 return "full"
             was_paused = self._chat_paused
             head_blocked = (bool(self._chat_pending)
@@ -2580,11 +2581,11 @@ class Interactive:
             if resume_idle:
                 self._chat_paused = False
             # Keep phone identity even when the legacy text-only steering transport is in use.
-            if self.busy and not self._managed and not text.images and not self.queues_after_turn:
+            if self.busy and not self._managed and not self.queues_after_turn:
                 has_earlier_image = any(item.images for item in self._chat_pending)
                 self._chat_pending.append(text)
                 self.queued.append(text)
-                if not has_earlier_image:
+                if not text.images and not has_earlier_image:
                     self.agent.queue_message(text)
                 self._revoke_admission()
                 return "queued"
@@ -2782,6 +2783,7 @@ class Interactive:
             data["reason"] = "acp_delivery_unconfirmed"
         stored = []
         previous = None
+        replaced = False
         try:
             if path.exists() and not path.is_symlink():
                 previous = json.loads(path.read_text(encoding="utf-8"))
@@ -2790,7 +2792,12 @@ class Interactive:
                 stored.append(image)
                 data["images"].append({"path": str(image.relative_to(self.dir)),
                                        "sha256": hashlib.sha256(payload).hexdigest()})
-            session._atomic_write_json(path, data, private=True)
+            try:
+                session._atomic_write_json(path, data, private=True)
+            except session.AtomicWriteSyncError:
+                replaced = True
+                raise
+            replaced = True
             if previous:
                 for item in previous.get("images", []):
                     image = self.dir / item["path"]
@@ -2804,11 +2811,13 @@ class Interactive:
             self._trim_chat_review()
             return True
         except OSError:
-            for image in stored:
-                try:
-                    image.unlink()
-                except OSError:
-                    pass
+            # Once replacement succeeds, the new record owns its images even if directory fsync failed.
+            if not replaced:
+                for image in stored:
+                    try:
+                        image.unlink()
+                    except OSError:
+                        pass
             return False
 
     def _persist_pending_chats(self) -> bool:
@@ -2865,7 +2874,11 @@ class Interactive:
             images = []
             valid = True
             image_folder = self.dir / ".state" / "phone-chat" / "images"
-            for item in data.get("images", []):
+            saved_images = data.get("images", [])
+            if not isinstance(saved_images, list):
+                self._chat_uncertain.add(request_id)
+                continue
+            for item in saved_images:
                 try:
                     stored = self.dir / item["path"]
                     if (stored.parent != image_folder or image_folder.is_symlink()
@@ -2957,20 +2970,8 @@ class Interactive:
                 self.renderer.notice(f"Oldest uncertain phone chat {request_id} was evicted after retention limit.", "warn")
 
     def _make_chat_room(self) -> bool:
-        """Settle an acknowledged preview when a new admission needs a slot."""
-        retained = ({item.request_id for item in self._chat_pending} | set(self._chat_owned)
-                    | set(self._chat_acknowledged) | self._chat_uncertain
-                    | {item.request_id for item in self._chat_quarantined})
-        if len(retained) < 32:
-            return True
-        candidates = sorted(self._chat_acknowledged.values(), key=lambda item: self._chat_review_sequences.get(item.request_id, 0))
-        if not candidates:
-            return False
-        chat = candidates[0]
-        self._chat_acknowledged.pop(chat.request_id, None)
-        self._chat_settled[chat.request_id] = chat
-        chat.reply.close()
-        return True
+        """Uncommitted chats are retained; overflow is rejected instead of displacing one."""
+        return False
 
     def _take_acp_chat(self) -> tuple[str, list[tuple[str, bytes]], str] | None:
         with self.queue_lock:
@@ -3041,13 +3042,17 @@ class Interactive:
                     self.renderer.notice("Phone chats remain in memory, but could not all be preserved on disk.", "err")
             return success
 
-    def _commit_chat(self, chat: _PhoneText) -> bool:
+    def _commit_chat(self, chat: _PhoneText, *, close_reply: bool = True) -> bool:
         # Agent.submit/journal is the durable commit record. A retry file may remain after a deletion
         # failure, but reload must not dispatch an ID already present in that journal.
         self._chat_committed.add(chat.request_id)
         self._chat_known.add(chat.request_id)
         self._remove_pending_chat(chat.request_id)
         self._chat_acknowledged.pop(chat.request_id, None)
+        self._chat_settled.pop(chat.request_id, None)
+        self._chat_uncertain.discard(chat.request_id)
+        self._chat_quarantined = deque(item for item in self._chat_quarantined
+                                       if item.request_id != chat.request_id)
         while self._chat_quarantined and len(self._chat_pending) + len(self._chat_owned) < 32:
             self._chat_pending.append(self._chat_quarantined.popleft())
         self._chat_owned.pop(chat.request_id, None)
@@ -3056,15 +3061,21 @@ class Interactive:
             self._chat_inflight = None
         if self._chat_stream_head == chat.request_id:
             self._chat_stream_head = None
-        chat.reply.close()
-        if self._phone_reply is chat.reply:
-            self._phone_reply = None
+        if close_reply:
+            chat.reply.close()
+            if self._phone_reply is chat.reply:
+                self._phone_reply = None
         self._delete_chat_record(chat.request_id)
         return True
 
     def _chat_event(self, kind: str, data: dict[str, Any]) -> None:
         with self.queue_lock:
             request_id = data.get("request_id")
+            if kind == "agy_chat_delta":
+                chat = self._chat_owned.get(request_id) or self._chat_acknowledged.get(request_id)
+                if chat is not None and request_id not in self._acp_reply_acked:
+                    self._acp_reply_output.setdefault(request_id, []).append(data.get("delta", ""))
+                return
             chat = self._chat_acknowledged.get(request_id) if kind in ("agy_chat_stream_end", "agy_chat_complete") else None
             if chat is None:
                 chat = self._chat_owned.get(request_id)
@@ -3095,8 +3106,12 @@ class Interactive:
                 self._chat_acknowledged[request_id] = chat
                 self._write_chat_record(chat, "claimed")
                 output = data.get("output", "")
+                self._acp_reply_output.pop(request_id, None)
+                self._acp_reply_acked.add(request_id)
                 self._phone_reply_acp = False
                 chat.reply.update(output)
+                chat.reply.close()
+                self._acp_reply_acked.discard(request_id)
                 if self._phone_reply is chat.reply:
                     self._phone_reply = None
                 return
@@ -3104,6 +3119,8 @@ class Interactive:
                 self._release_unsent_chat(request_id)
                 return
             if kind == "agy_chat_rejected" and chat is not None:
+                self._acp_reply_output.pop(request_id, None)
+                self._acp_reply_acked.discard(request_id)
                 self._chat_owned.pop(request_id, None)
                 self._chat_attempted.discard(request_id)
                 self._chat_inflight = None
@@ -3134,6 +3151,8 @@ class Interactive:
                         self._commit_chat(chat)
                 return
             if kind == "agy_chat_unconfirmed" and chat is not None:
+                self._acp_reply_output.pop(request_id, None)
+                self._acp_reply_acked.discard(request_id)
                 durable = self._record_uncertain_chat(chat)
                 self._chat_owned.pop(request_id, None)
                 self._chat_acknowledged.pop(request_id, None)
@@ -3311,6 +3330,9 @@ class Interactive:
             return
         shared = f"I ran this command myself:\n$ {command}\n{output.rstrip()}\n[exit {rc}]"
         if self.busy:
+            with self.queue_lock:
+                self.queued.append(shared)
+                self.sent_as[shared] = shared
             self.agent.queue_message(shared)
         else:
             try:
@@ -3365,6 +3387,9 @@ class Interactive:
             self._wake_paused = False
             if isinstance(text, _PhoneText):
                 self._chat_native.add(text.request_id)
+                self._phone_reply_acp = False
+                self._acp_reply_output.clear()
+                self._acp_reply_acked.clear()
             elif turn_origin == "local":
                 self._chat_paused = False
             self.busy, self.stopping, self.quit_requested = True, False, False
@@ -3377,6 +3402,8 @@ class Interactive:
         def work() -> None:
             unconfirmed = receipts
             finished = False
+            previous_gate = getattr(self.agent, "take_pending_gate", None)
+            self.agent.take_pending_gate = lambda: any(not isinstance(item, _PhoneText) for item in self.queued)
             try:
                 if self._managed:
                     try:
@@ -3391,10 +3418,13 @@ class Interactive:
                 display: str | None = None
                 attached = images or []
                 sent_current = False
+                submit_not_started = False
                 while message:
                     self._preview_for(message)
+                    self._submit_not_started = False
                     try:
                         sent_current = self._wake_turn.run(unconfirmed, lambda: self.send(message, attached))
+                        submit_not_started = self._submit_not_started
                     finally:
                         self._preview_for()
                     if isinstance(message, _PhoneText) and sent_current:
@@ -3406,9 +3436,12 @@ class Interactive:
                         display = None
                     if not sent_current:
                         if isinstance(message, _PhoneText) and self._pending_chat(message.request_id) is None:
-                            self._chat_pending.appendleft(message)
-                            self._chat_paused = True
-                            self._write_chat_record(message, "pending")
+                            if submit_not_started:
+                                self._chat_pending.appendleft(message)
+                                self._chat_paused = True
+                                self._write_chat_record(message, "pending")
+                            else:
+                                self._record_uncertain_chat(message)
                         break
                     for path in unconfirmed:
                         try:
@@ -3418,7 +3451,8 @@ class Interactive:
                     unconfirmed = ()
                     attached = []
                     with self.queue_lock:
-                        self.agent.take_inbox()               # the UI queue owns delivery order
+                        # UI queued objects are authoritative; runtime copies are only the steering transport.
+                        self.agent.take_inbox()
                         if self.queued:
                             self.agent.mission_check = None
                             self._set_mission_hold(any(coordinator.limited(str(t)) for t in self.queued))
@@ -3470,6 +3504,7 @@ class Interactive:
                         self._pause_chats()
                         self.renderer.notice("Pending phone chat not sent; review before retrying.", "warn")
                     self.stopping = False
+                    self.agent.take_pending_gate = previous_gate
                     self.renderer.close_line()
                     self.busy = False
                     if self.prompt is not None and (self._wake_ready() or self._chat_ready() or self._contract_ready()):
@@ -3609,6 +3644,7 @@ class Interactive:
             self.return_pending()
             return False
         except SessionBusy as exc:
+            self._submit_not_started = True
             ready.wait()
             self.agent.tools_gate = None
             self.wait_stage(cut=True)
@@ -3616,6 +3652,7 @@ class Interactive:
             self.renderer.close_turn(Text(str(exc), style="err"))
             return False
         except Exception as exc:  # noqa: BLE001
+            self._submit_not_started = False
             ready.wait()
             self.agent.tools_gate = None
             self.wait_stage(cut=True)
