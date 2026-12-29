@@ -168,13 +168,15 @@ class OwnerChat:
     """The wake server serialises requests; only a verified local hub may use this operation."""
 
     def __init__(self, sid: str, on_chat: Callable[[PhoneText], str],
-                 inspect: Callable[[], dict] | None = None) -> None:
+                 inspect: Callable[[], dict] | None = None,
+                 on_guarded_note: Callable[[socket.socket, bytes], dict] | None = None) -> None:
         self.sid = sid
         self.on_chat = on_chat
         self.seen: set[str] = set()
         self.inspect = inspect
         self.contract: SessionContract | None = None
         self.latest: tuple[str, Reply] | None = None
+        self._on_guarded_note = on_guarded_note
 
     def receive(self, conn: socket.socket, raw: bytes) -> dict | None:
         if len(raw) > MAX_IMAGE_FRAME:
@@ -182,6 +184,10 @@ class OwnerChat:
         req = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
         if not isinstance(req, dict) or (len(raw) > MAX_BYTES and "images" not in req):
             raise ValueError
+        if req.get("op") == "project.note_if_settled":
+            if self._on_guarded_note is None:
+                raise ValueError
+            return self._on_guarded_note(conn, raw)
         if req.get("version") == 2:
             if self.contract is None or req.get("session_id") != self.sid or not hub_peer(conn):
                 raise ValueError

@@ -98,20 +98,69 @@ class SessionContract:
                                "turn TEXT, attempt TEXT, interrupted INTEGER DEFAULT 0)")
                     db.execute("CREATE INDEX queue ON inputs(state)")
                     db.execute("CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT)")
+                db.execute("CREATE TABLE IF NOT EXISTS admission ("
+                           "id INTEGER PRIMARY KEY CHECK (id=1), epoch INTEGER NOT NULL CHECK (epoch>0))")
+                db.execute("INSERT OR IGNORE INTO admission VALUES (1, 1)")
                 require(db.execute("SELECT sid FROM session").fetchone()[0] == self.sid)
                 require(db.execute("PRAGMA quick_check").fetchone()[0] == "ok")
+                require(self._read_epoch(db) > 0)
                 # No caller can receive a Turn until 'started' commits. Only claims are safe to requeue.
                 self._ledger_identity = path.stat()
                 self.db = db
-                for row in db.execute("SELECT id FROM inputs WHERE state='claimed'").fetchall():
+                claimed = db.execute("SELECT id FROM inputs WHERE state='claimed'").fetchall()
+                for row in claimed:
                     self._transition(row[0], "delivered")
                 started = db.execute("SELECT id FROM inputs WHERE state='started'").fetchall()
                 require(len(started) <= 1)
                 self.recovery = started[0][0] if started else None
+                if claimed or self.recovery:
+                    self._bump_epoch()
         except (sqlite3.Error, OSError, ValueError, TypeError):
             if db is not None:
                 db.close()
             self.db = None
+
+    def _ledger_healthy(self) -> bool:
+        if self.fd < 0 or self.db is None:
+            return False
+        path = self.root / "ledger.sqlite3"
+        try:
+            return (not self.root.is_symlink() and not self.root.parent.is_symlink()
+                    and not path.is_symlink() and path.is_file()
+                    and os.path.samestat(path.stat(), self._ledger_identity))
+        except OSError:
+            return False
+
+    def _read_epoch(self, db: sqlite3.Connection | None = None) -> int:
+        conn = self.db if db is None else db
+        row = conn.execute("SELECT epoch FROM admission WHERE id=1").fetchone()
+        require(row is not None and type(row[0]) is int and row[0] > 0, "unavailable")
+        return row[0]
+
+    def _bump_epoch(self) -> int:
+        self.db.execute("UPDATE admission SET epoch=epoch+1 WHERE id=1")
+        return self._read_epoch()
+
+    def admission_epoch(self) -> int | None:
+        """Read-only runtime-owned epoch; returns None if ledger is missing, closed or unhealthy."""
+        with self.lock:
+            if not self._ledger_healthy():
+                return None
+            try:
+                return self._read_epoch()
+            except (sqlite3.Error, Refused, ValueError, TypeError):
+                return None
+
+    def revoke_admission(self) -> int | None:
+        """Monotonically advance admission_epoch under the contract lock; safe no-op if unopened."""
+        with self.lock:
+            if not self._ledger_healthy():
+                return None
+            try:
+                with self.db:
+                    return self._bump_epoch()
+            except (sqlite3.Error, Refused, ValueError, TypeError):
+                return None
 
     def _session(self) -> sqlite3.Row:
         return self.db.execute("SELECT * FROM session").fetchone()
@@ -222,6 +271,14 @@ class SessionContract:
                 key = args.get("requestId")
                 if op in ("session.submit", "session.lookup") or "requestId" in args:
                     require(isinstance(key, str) and re.fullmatch("[0-9a-f]{32}", key))
+                if op == "session.admission_epoch":
+                    require(not args)
+                    if self.db is None:
+                        if not self.root.exists():
+                            return dict(envelope, ok=False, error="not_enrolled")
+                        raise sqlite3.DatabaseError
+                    require(self._ledger_healthy(), "unavailable")
+                    return dict(envelope, ok=True, admission_epoch=self._read_epoch())
                 ui = self.inspect()  # Also fences a terminal which has switched sessions.
                 if self.db is None and not self.root.exists():
                     self._open()
@@ -281,6 +338,7 @@ class SessionContract:
             self._check_binding(args)
             require(self.recovery == args["requestId"] and args["outcome"] in ("failed", "completed"))
             self._finish(self.recovery, args["outcome"])
+            self._bump_epoch()
             self.recovery = None
         else:
             require(op in ("session.attach", "session.inspect", "session.recover") and not args)
@@ -301,6 +359,7 @@ class SessionContract:
         self.db.execute("INSERT INTO inputs(id,payload,kind,state,turn,attempt) VALUES (?,?,?,'delivered',?,?)",
                         (key, payload, args["kind"], uuid4().hex, uuid4().hex))
         self._event("delivered", key)
+        self._bump_epoch()
         return self._receipt(key)
 
     def _control(self, args: dict, ui: dict) -> None:
@@ -342,10 +401,12 @@ class SessionContract:
                     require(row and not self.recovery, "no_active_turn")
                     self.db.execute("UPDATE inputs SET interrupted=1 WHERE id=?", (row[0],))
                     self._event(action, row[0])
+                    self._bump_epoch()
                     return
                 if action in ("pause", "resume"):
                     self.db.execute("UPDATE session SET paused=?", (action == "pause",))
         self._event(action)
+        self._bump_epoch()
 
     def _set_model(self, args: dict, ui: dict) -> dict:
         require(self.set_model is not None, "unsupported")
@@ -372,6 +433,7 @@ class SessionContract:
         except Exception as exc:
             raise Refused(str(exc) or "model_switch_failed") from exc
         self._event("model_changed", model)
+        self._bump_epoch()
         return result
 
     def ready(self) -> bool:
@@ -393,6 +455,7 @@ class SessionContract:
                                       "LIMIT 1").fetchone()
                 if row["state"] == "delivered":
                     self._transition(row["id"], "claimed")
+                    self._bump_epoch()
                 return row["id"]
 
     def take(self) -> Turn | None:
@@ -410,6 +473,7 @@ class SessionContract:
                     context = self.root / s["context"]
                     text = json.dumps(dict(self._shared(s), kind=args["kind"], text=text), ensure_ascii=False)
                 self._transition(key, "started")
+                self._bump_epoch()
                 return Turn(key, row["turn"], text, context)
 
     def _finish(self, key: str, result: str) -> None:
@@ -421,3 +485,4 @@ class SessionContract:
             row = self._input(turn.request_id)
             require(row and row["state"] == "started" and row["turn"] == turn.turn_id and not self.recovery)
             self._finish(turn.request_id, "completed" if success else "failed")
+            self._bump_epoch()

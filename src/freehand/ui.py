@@ -1992,6 +1992,7 @@ class Interactive:
                 pending["event"].set()
         if self.busy:
             self.stopping = True
+            self._revoke_admission()
             self.refresh()
             if self.wren:
                 self.wren.interrupt()
@@ -2291,6 +2292,7 @@ class Interactive:
                 except KeyboardInterrupt:
                     continue
             self.quit_requested = True
+            self._revoke_admission()
             if self.busy:
                 self.interrupt()
                 if self.worker:
@@ -2327,6 +2329,7 @@ class Interactive:
         slot: dict[str, Any] = {"req": req, "event": ev, "result": {"cancelled": True}}
         with self._perm_lock:
             self._pending_permission = slot
+        self._revoke_admission()
         self.prompt.interrupt_for_permission()
         try:
             while not ev.wait(0.1):
@@ -2337,6 +2340,7 @@ class Interactive:
             with self._perm_lock:
                 if self._pending_permission is slot:
                     self._pending_permission = None
+            self._revoke_admission()
 
     def _resolve_permission(self) -> None:
         with self._perm_lock:
@@ -2373,8 +2377,15 @@ class Interactive:
             self._wake_paused = False
             self._chat_pending.clear()
             previous, self._wake_server = self._wake_server, None
+            if previous is not None and previous.contract is not None:
+                previous.contract.revoke_admission()
         if previous is not None:
             previous.close()
+
+    def _revoke_admission(self) -> None:
+        server = self._wake_server
+        if server is not None and server.contract is not None:
+            server.contract.revoke_admission()
 
     def _listen_for_wakes(self) -> None:
         os.environ["FREEHAND_SESSION_ID"] = self.dir.name
@@ -2492,9 +2503,11 @@ class Interactive:
                 message = text
                 self.queued.append(message)
                 self.agent.queue_message(message)
+                self._revoke_admission()
                 return "queued"
             # ACP's live wake transport accepts notices, never user messages. Wait for a native turn instead.
             self._chat_pending.append(text)
+            self._revoke_admission()
             if self.busy or len(self._chat_pending) > 1:
                 return "queued"
             self.prompt.interrupt_for_wake()  # end read() with the draft intact, without injecting input
@@ -2888,6 +2901,8 @@ class Interactive:
                     if self.stopping and self._wake_pending:
                         self._wake_paused = True
                         self.renderer.notice("Pending wakes saved until your next turn or session resume.", "warn")
+                    if self.stopping or self._wake_paused or self._mission_hold:
+                        self._revoke_admission()
                     if (self.stopping or not finished) and self._chat_pending:
                         self._chat_pending.clear()
                         self.renderer.notice("Pending phone chat not sent; review before retrying.", "warn")

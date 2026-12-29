@@ -14,9 +14,11 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import math
 import re
 import os
 import socket
+import stat
 import tempfile
 import threading
 import time
@@ -67,6 +69,11 @@ def _write(path: Path, data: dict[str, Any]) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         tmp.replace(path)
+        dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -270,14 +277,18 @@ class WakeServer:
                  inspect: Callable[[], dict] | None = None, queue_lock=None,
                  notify: Callable[[], None] | None = None, interrupt: Callable[[], None] | None = None,
                  get_model: Callable[[], dict] | None = None,
-                 set_model: Callable[[str, str | None, bool, bool], dict] | None = None) -> None:
+                 set_model: Callable[[str, str | None, bool, bool], dict] | None = None,
+                 admission_check: Callable[[dict[str, Any]], bool] | None = None) -> None:
         self.session_dir = Path(session_dir)
         self.path = socket_path(self.session_dir)
         self._on_wake = on_wake
         self._recover = recover
-        self.chat = (phonechat.OwnerChat(self.session_dir.name, on_chat, inspect)
+        self._admission_check = admission_check
+        self.chat = (phonechat.OwnerChat(self.session_dir.name, on_chat, inspect,
+                                         on_guarded_note=self._guarded_note)
                      if on_chat and phonechat.enabled() else None)
         self.contract: SessionContract | None = None
+        self._sock_stat: os.stat_result | None = None
         self._options = dict(lock=queue_lock, notify=notify, interrupt=interrupt,
                              get_model=get_model, set_model=set_model)
         self._stop = threading.Event()
@@ -318,6 +329,7 @@ class WakeServer:
             os.chmod(self.path, 0o600)
             sock.listen(8)
             sock.settimeout(0.5)
+            self._sock_stat = self.path.lstat()
         except OSError:
             sock.close()
             return False
@@ -396,7 +408,8 @@ class WakeServer:
         if req.get("ping"):
             self._reply(conn, {"ok": True, "alive": True, "receipts": 1, "session_id": self.session_dir.name,
                                **({"operator_chat": True, "operator_images": True} if self.chat is not None else {}),
-                               **({"session_api": 2, "capabilities": CAPABILITIES} if self.contract else {})})
+                               **({"session_api": 2, "capabilities": CAPABILITIES} if self.contract else {}),
+                               **({"guarded_project_note": "v1"} if self._guarded_enabled() else {})})
             return
         text = str(req.get("text") or "").strip()
         if not text:
@@ -423,9 +436,145 @@ class WakeServer:
             status = self._on_wake(payload)
             if key and not receipt.exists():
                 raise WakeUnavailable("No durable receipt; check before retrying.")
+            if self.contract is not None:
+                self.contract.revoke_admission()
             self._reply(conn, dict(result, status="delivered" if key else status))
         except Exception as exc:  # noqa: BLE001
             self._reply(conn, {"ok": False, "error": str(exc)})
+
+    def _guarded_enabled(self) -> bool:
+        contract = self.contract
+        if (contract is None or self.chat is None or self.chat.inspect is None
+                or contract.fd < 0 or self._sock is None or self._sock_stat is None):
+            return False
+        if contract.root.exists() and not contract._ledger_healthy():
+            return False
+        return self._generation() is not None
+
+    def _generation(self) -> str | None:
+        if self._sock_stat is None:
+            return None
+        try:
+            info = self.path.lstat()
+        except OSError:
+            return None
+        if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid()
+                or not os.path.samestat(info, self._sock_stat)):
+            return None
+        return f"{os.getpid()}:{info.st_dev}:{info.st_ino}:{info.st_ctime_ns}"
+
+    def _guarded_note(self, conn: socket.socket, line: bytes) -> dict[str, Any]:
+        """Atomic compare-and-enqueue for project.note_if_settled v1."""
+        contract = self.contract
+        if contract is None or not self._guarded_enabled():
+            return {"ok": False, "error": "unsupported"}
+        if len(line) > MAX_PAYLOAD_BYTES:
+            return {"ok": False, "error": "payload too large"}
+        try:
+            if not phonechat.hub_peer(conn):
+                return {"ok": False, "error": "unauthorized"}
+            req = json.loads(line.decode("utf-8"), object_pairs_hook=phonechat._unique_fields)
+            if not isinstance(req, dict):
+                return {"ok": False, "error": "invalid_request"}
+            if set(req) != {"op", "version", "session_id", "source", "text", "wake_id", "expected"}:
+                return {"ok": False, "error": "invalid_request"}
+            if (req["op"] != "project.note_if_settled" or type(req["version"]) is not int or req["version"] != 1
+                    or req["session_id"] != self.session_dir.name or req["source"] != "athena:project"):
+                return {"ok": False, "error": "invalid_request"}
+            text = req["text"]
+            if (not isinstance(text, str) or not text.strip() or text != text.strip()
+                    or len(text.encode("utf-8")) > 8192
+                    or re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", text)):
+                return {"ok": False, "error": "invalid_request"}
+            key = req["wake_id"]
+            if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{32}", key):
+                return {"ok": False, "error": "invalid_request"}
+            expected = req["expected"]
+            if (not isinstance(expected, dict)
+                    or set(expected) != {"binding", "generation", "event_seq", "admission_epoch", "expires_at"}):
+                return {"ok": False, "error": "invalid_request"}
+            binding = expected["binding"]
+            if (not isinstance(binding, dict) or set(binding) != {"project_id", "ownership_revision"}
+                    or not isinstance(binding["project_id"], str) or not binding["project_id"].strip()
+                    or type(binding["ownership_revision"]) is not int or binding["ownership_revision"] <= 0):
+                return {"ok": False, "error": "invalid_request"}
+            if (not isinstance(expected["generation"], str) or not expected["generation"]
+                    or type(expected["event_seq"]) is not int or expected["event_seq"] < 0
+                    or type(expected["admission_epoch"]) is not int or expected["admission_epoch"] <= 0
+                    or type(expected["expires_at"]) not in (int, float)
+                    or not math.isfinite(expected["expires_at"])):
+                return {"ok": False, "error": "invalid_request"}
+        except (OSError, ValueError, TypeError, RecursionError):
+            return {"ok": False, "error": "invalid_request"}
+
+        with contract.lock:
+            try:
+                if not self._guarded_enabled() or not contract._ledger_healthy():
+                    return {"ok": False, "error": "unavailable"}
+                if expected["generation"] != self._generation():
+                    return {"ok": False, "error": "stale_generation"}
+                if time.time() >= expected["expires_at"]:
+                    return {"ok": False, "error": "expired"}
+                ui = contract.inspect()
+                view = contract._snapshot(ui)
+                epoch = contract._read_epoch()
+                if contract.recovery is not None:
+                    return {"ok": False, "error": "recovery_required"}
+                if view["binding"] is None or view["binding"] != binding:
+                    return {"ok": False, "error": "stale_binding"}
+                if view["event_seq"] != expected["event_seq"]:
+                    return {"ok": False, "error": "stale_event_seq"}
+                if type(epoch) is not int or epoch <= 0 or expected["admission_epoch"] != epoch:
+                    return {"ok": False, "error": "stale_admission_epoch"}
+                if (view["state"] != "ready" or view["readiness"] != "idle"
+                        or view["can_start_turn"] is not True
+                        or view["last_turn_result"] != "completed"
+                        or ui.get("last_turn_result") not in (None, "completed")
+                        or view["busy"] is not False
+                        or view["draft"] is not False or view["has_draft"] is not False
+                        or view["pending"] != 0 or view["pending_count"] != 0
+                        or view["outstanding_tools"] != 0
+                        or view["active_turn"] is not None
+                        or view["interrupt_requested"] is not False
+                        or view["waiting_capacity"] is not False
+                        or view.get("quota_paused", False) is not False
+                        or view["unresolved_effects"] is not False):
+                    return {"ok": False, "error": "unsettled"}
+                if self._admission_check is not None and not self._admission_check(req):
+                    return {"ok": False, "error": "refused"}
+                directory = self.session_dir / ".state" / "wakes"
+                receipt = _receipt(directory, key)
+                if directory.is_symlink() or receipt.parent.is_symlink() or receipt.is_symlink():
+                    return {"ok": False, "error": "unavailable"}
+                if receipt.exists():
+                    try:
+                        saved = json.loads(receipt.read_text(encoding="utf-8"),
+                                           object_pairs_hook=phonechat._unique_fields)
+                        if isinstance(saved, dict) and saved.get("digest") != _digest("athena:project", text):
+                            return {"ok": False, "error": "conflict"}
+                    except (OSError, ValueError, RecursionError):
+                        return {"ok": False, "error": "conflict"}
+                    return {"ok": False, "error": "duplicate"}
+                if any(directory.glob(f"{key}.*.json")):
+                    return {"ok": False, "error": "duplicate"}
+                if time.time() >= expected["expires_at"]:
+                    return {"ok": False, "error": "expired"}
+                self._on_wake({"source": "athena:project", "text": text, "wake_id": key})
+                if not receipt.is_file() or receipt.is_symlink() or receipt.stat().st_size > 4096:
+                    return {"ok": False, "error": "unavailable"}
+                saved = json.loads(receipt.read_text(encoding="utf-8"),
+                                   object_pairs_hook=phonechat._unique_fields)
+                if (not isinstance(saved, dict) or saved.get("wake_id") != key
+                        or saved.get("session_id") != self.session_dir.name
+                        or saved.get("digest") != _digest("athena:project", text)
+                        or saved.get("state") != "delivered"):
+                    return {"ok": False, "error": "unavailable"}
+                with contract.db:
+                    contract._event("guarded_note_admitted", key)
+                    contract._bump_epoch()
+                return {"ok": True, "status": "delivered", "wake_id": key, "session_id": self.session_dir.name}
+            except Exception:  # noqa: BLE001
+                return {"ok": False, "error": "unavailable"}
 
     def _lookup(self, key: str) -> str:
         # A missing receipt may be a lost history, so absence is never permission to replay.
@@ -463,6 +612,7 @@ class WakeServer:
             self._thread.join(timeout=3.0)
             self._thread = None
         self._sock = None
+        self._sock_stat = None
         if self.chat and self.chat.latest:
             self.chat.latest[1].close()
         try:
@@ -470,6 +620,7 @@ class WakeServer:
         except OSError:
             pass
         if self.contract:
+            self.contract.revoke_admission()
             self.contract.close()
 
 

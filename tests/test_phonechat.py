@@ -109,7 +109,7 @@ def test_ping_no_probe_and_native_idle_turn_keeps_draft(terminal, hub):
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert rpc(path, PING) == {"ok": True, "alive": True, "session_id": "one", "operator_chat": True,
                                "operator_images": True, "receipts": 1, "session_api": 2,
-                               "capabilities": wake.CAPABILITIES}
+                               "capabilities": wake.CAPABILITIES, "guarded_project_note": "v1"}
     hub.setblocking(False)
     with pytest.raises(BlockingIOError):
         hub.accept()
