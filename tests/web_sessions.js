@@ -8,7 +8,7 @@ const tick = () => new Promise((resolve) => setImmediate(resolve));
 function browser(render = false) {
   const requests = [], streams = [], shown = [];
   const view = { session: null, cwd: "/work", images: [], files: [], commands: [], unfolded: new Set(), state: null,
-                 stream: null, overview: null };
+                 stream: null, overview: null, agyTools: new Map() };
   let visible = [], hash = "";
   const input = { value: "", focus() {} };
   const classList = { add() {}, remove() {}, toggle() {} };   // the page marks what just arrived, for the motion

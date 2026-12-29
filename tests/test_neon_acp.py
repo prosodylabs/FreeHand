@@ -1147,6 +1147,8 @@ def neon_terminal(neon, tmp_path, monkeypatch):
     monkeypatch.setattr(session, "credentials_problem", lambda cfg: None)
     monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "terminal"))
     monkeypatch.setenv("FREEHAND_SESSION_ID", a.h.name)
+    # Phone chat rejects symlinked sessions. Don't inherit a host opt-in in this ACP-only fixture.
+    monkeypatch.setenv("FREEHAND_PHONE_CHAT", "0")
     # The pytest tree can exceed sockaddr_un's path limit, especially on macOS.
     with tempfile.TemporaryDirectory(dir="/tmp") as directory:
         short = Path(directory) / a.h.name

@@ -296,7 +296,10 @@ def test_api_rejected_transcript_edit_restores_last_accepted_context(tmp_path, r
         "from pathlib import Path",
         "p = Path(os.environ['FREEHAND_SESSION']) / 'transcript.json'",
         "t = json.loads(p.read_text())",
-        "t['items'] = t['items'][:1] + [{'type': 'function_call_output', 'call_id': 'orphan', 'output': 'invalid edit'}]",
+        # Unpaired outputs are now dropped locally. Use a well-formed pair whose ID the fake server rejects.
+        "t['items'] = t['items'][:1] + [",
+        "    dict(type='function_call', call_id='orphan', name='bash', arguments='{}'),",
+        "    dict(type='function_call_output', call_id='orphan', output='invalid edit')]",
         "p.write_text(json.dumps(t))",
         "PY",
     ])

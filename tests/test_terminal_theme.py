@@ -229,8 +229,9 @@ def test_repainting_history_preserves_scroll_selection_search_and_partial_stream
             assert app.agent.items == []
             assert len(console._theme_stack._entries) == stack_size
         assert log.lines != old
-        assert [re.sub(r"\x1b\[[0-9;]*m", "", s) for s in log.lines] == [
-            re.sub(r"\x1b\[[0-9;]*m", "", s) for s in old]
+        # Rich regenerates OSC 8 link IDs on repaint. Compare the URLs and text, not the transient IDs.
+        styling = re.compile(r"\x1b\[[0-9;]*m|(?<=\x1b]8;id=)[^;]*")
+        assert [styling.sub("", s) for s in log.lines] == [styling.sub("", s) for s in old]
         assert "38;2;102;102;107" in "".join(log.lines)
         assert "38;2;156;156;161" not in "".join(log.lines)
         assert console.get_style("dim").color.triplet.hex == style.PALETTES["light"]["dim"].lower()
