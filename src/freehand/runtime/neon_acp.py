@@ -51,7 +51,7 @@ class ProtocolError(Exception):
                  conversation_id: str = "", tools: list[dict] | None = None,
                  has_children: bool = False, has_running_child: bool = False,
                  has_wakes: bool = False, wakes: list[tuple[str, Path]] | None = None,
-                 timed_out: bool = False, disconnected: bool = False,
+                 has_chats: bool = False, timed_out: bool = False, disconnected: bool = False,
                  partial_text: str = "", chats: list | None = None) -> None:
         super().__init__(message)
         self.code = code
@@ -63,6 +63,7 @@ class ProtocolError(Exception):
         self.has_children = has_children
         self.has_running_child = has_running_child
         self.has_wakes = has_wakes
+        self.has_chats = has_chats
         self.wakes = list(wakes) if wakes else []
         self.timed_out = timed_out
         self.disconnected = disconnected
@@ -930,7 +931,7 @@ class Client:
             exc.has_running_child = exc.has_running_child or running_child
             exc.has_children = exc.has_children or bool(children.steps) or running_child
             exc.has_wakes = exc.has_wakes or bool(agent.acp_receipts)
-            exc.has_chats = bool(agent.acp_chat_attempted or agent.acp_chats)
+            exc.has_chats = bool(agent.acp_chat_attempted or agent.acp_chats or acknowledged_chats)
             exc.chats = list(acknowledged_chats.values())
             exc.mutated = exc.mutated or exc.has_chats
             if not exc.wakes and wakes:
@@ -962,22 +963,25 @@ class Client:
         has_wakes = bool(agent.acp_receipts)
         mutated = mutated or has_children or has_wakes
         wake_list = list(wakes.values())
+        has_chats = bool(agent.acp_chat_attempted or agent.acp_chats or acknowledged_chats)
         if blocked_title is not None:
             raise ProtocolError(f"Tool approval required for {blocked_title}. Freehand did not grant it.",
                                 mutated=mutated, conversation_id=self.session,
                                 tools=[tools[k] for k in tool_order if k in tools],
                                 has_children=has_children, has_running_child=running_child,
-                                has_wakes=has_wakes, wakes=wake_list)
+                                has_wakes=has_wakes, wakes=wake_list, has_chats=has_chats,
+                                chats=list(acknowledged_chats.values()))
         if result.get("stopReason") != "end_turn":
             reason = _text(result.get("stopReason"))
             extra = f" ({reason})" if reason else ""
             raise ProtocolError(f"Antigravity stopped before completing the turn{extra}.",
-                                mutated=mutated,
+                                mutated=mutated or has_chats,
                                 quota_exhausted=_is_quota_error(None, reason, reason, self.stderr_tail),
                                 conversation_id=self.session,
                                 tools=[tools[k] for k in tool_order if k in tools],
                                 has_children=has_children, has_running_child=running_child,
-                                has_wakes=has_wakes, wakes=wake_list)
+                                has_wakes=has_wakes, wakes=wake_list, has_chats=has_chats,
+                                chats=list(acknowledged_chats.values()))
         usage.update(_usage(result))
         return {
             "response": "".join(parts),

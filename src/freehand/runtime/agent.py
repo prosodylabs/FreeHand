@@ -885,8 +885,10 @@ class Agent:
         """Messages the running response took in mid-turn: out of the inbox, into the journal where they went in."""
         with self._inbox_lock:
             for text in texts:
-                if (text, []) in self._inbox:
-                    self._inbox.remove((text, []))
+                for index, (queued, images) in enumerate(self._inbox):
+                    if queued is text or (not hasattr(queued, "request_id") and queued == text and not images):
+                        del self._inbox[index]
+                        break
         for text in texts:
             self.journal("user", text=text, queued=True, steered=True)
             self.observe("delivered", text=text, steered=True)
@@ -896,7 +898,7 @@ class Agent:
         with self._inbox_lock:
             for i in range(len(self._inbox) - 1, -1, -1):
                 queued, images = self._inbox[i]
-                if queued == text:
+                if queued is text or (not hasattr(queued, "request_id") and queued == text):
                     if self._steer is not None and not images:
                         return False
                     del self._inbox[i]
@@ -2042,7 +2044,7 @@ class Agent:
             for path in self.acp_receipts:
                 self.observe("agy_wake_unconfirmed", message=f"Wake unconfirmed; check {path} before retrying.")
             self.acp_receipts.clear()
-            for request_id in list(self.acp_chats):
+            for request_id in dict.fromkeys([*self.acp_chats, *self.acp_chat_acknowledged]):
                 self.observe("agy_chat_unconfirmed", request_id=request_id)
             self.acp_chats.clear()
             self.acp_chat_attempted.clear()

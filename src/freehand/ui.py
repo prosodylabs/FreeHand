@@ -1738,13 +1738,19 @@ class Interactive:
         self._wake_paused = False
         self._wake_server: wake.WakeServer | None = None
         self._chat_pending: deque[_PhoneText] = deque()
+        self._chat_quarantined: deque[_PhoneText] = deque()
         self._chat_paused = False
         self._chat_inflight: _PhoneText | None = None
         self._chat_owned: dict[str, _PhoneText] = {}
+        self._chat_acknowledged: dict[str, _PhoneText] = {}
         self._chat_stream_head: str | None = None
         self._chat_attempted: set[str] = set()
         self._chat_uncertain: set[str] = set()
         self._chat_known: set[str] = set()
+        self._chat_committed: set[str] = set()
+        self._chat_review_sequences: dict[str, int] = {}
+        self._chat_sequence = 0
+        self._chat_native: set[str] = set()
         self._phone_reply: Reply | None = None
         self._perm_lock = threading.RLock()
         self._pending_permission: dict[str, Any] | None = None
@@ -1777,6 +1783,22 @@ class Interactive:
             self._close_listeners(switching=True)
         if hasattr(self, "agent"):
             self.agent.close_neon()
+        if switching:
+            self._chat_pending.clear()
+            self._chat_quarantined.clear()
+            self._chat_owned.clear()
+            self._chat_acknowledged.clear()
+            self._chat_inflight = None
+            self._chat_stream_head = None
+            self._chat_attempted.clear()
+            self._chat_uncertain.clear()
+            self._chat_known.clear()
+            self._chat_committed.clear()
+            self._chat_native.clear()
+            self._chat_paused = False
+            self.queued = [item for item in self.queued if not isinstance(item, _PhoneText)]
+            self.agent.take_inbox()
+            self.queued = [item for item in self.queued if not isinstance(item, _PhoneText)]
         self.dir = session_dir
         self.agent = Agent(session_dir)
         self.agent.log_to_stderr = False
@@ -1811,7 +1833,7 @@ class Interactive:
             self._listen_for_wakes()
 
     def _preview_for(self, message: str | None = None) -> None:
-        if self._phone_reply is not None:
+        if self._phone_reply is not None and self._phone_reply is not (message.reply if isinstance(message, _PhoneText) else None):
             self._phone_reply.close()
         self._phone_reply = message.reply if isinstance(message, _PhoneText) else None
 
@@ -2274,6 +2296,9 @@ class Interactive:
                         self.start_turn(turn.text, [], contract_turn=turn, turn_origin="contract")
                         continue
                     chat = self._chat_pending.popleft() if self._chat_ready() else None
+                    if chat is not None:
+                        self.queued = [item for item in self.queued if item is not chat]
+                        self.agent.unqueue(chat)
                     pending_wake = self._wake_pending.popleft() if not chat and self._wake_ready() else None
                 if chat is not None:
                     self.prefill = prefill
@@ -2396,16 +2421,18 @@ class Interactive:
         with self.queue_lock:
             if switching and self._wake_pending and not self._wake_paused:
                 raise OSError("Wake pending in this session; try switching again after delivery.")
-            if switching and (self._chat_pending or self.busy):
+            if switching and (self._chat_pending or self._chat_owned or self._chat_quarantined or self.busy):
                 raise OSError("Chat pending in this session; try switching again after delivery.")
             self._wake_pending.clear()  # paused receipts stay with the old session
             self._wake_paused = False
-            self._pause_chats()
+            preserved = self._pause_chats()
             previous, self._wake_server = self._wake_server, None
             if previous is not None and previous.contract is not None:
                 previous.contract.revoke_admission()
         if previous is not None:
             previous.close()
+        if not preserved and switching:
+            raise OSError("Phone chat could not be preserved; session left unchanged.")
 
     def _revoke_admission(self) -> None:
         server = self._wake_server
@@ -2525,25 +2552,30 @@ class Interactive:
             with self._perm_lock:
                 if self._pending_permission is not None:
                     raise RuntimeError("Permission pending")
-            if len(self._chat_pending) + len(self.queued) >= 32:
-                raise RuntimeError("Queue full")
-            if not self.busy and self._chat_paused and not self._chat_uncertain:
+            if text.request_id in self._chat_committed:
+                raise RuntimeError("Request already committed")
+            if len(self._chat_pending) + len(self._chat_owned) >= 32:
+                self._chat_quarantined.append(text)
+                self._revoke_admission()
+                return "queued"
+            was_paused = self._chat_paused
+            resume_idle = not self.busy and was_paused and not self._chat_uncertain
+            if resume_idle:
                 self._chat_paused = False
-            # Steering may only consume text. Keep every attachment with its caption for a full native turn.
-            if self.busy and not self._managed and not text.images and not self.queues_after_turn and not self._chat_pending:
-                message = text
-                self.queued.append(message)
-                self.agent.queue_message(message)
+            # Keep phone identity even when the legacy text-only steering transport is in use.
+            if self.busy and not self._managed and not text.images and not self.queues_after_turn:
+                self._chat_pending.append(text)
+                self.queued.append(text)
+                self.agent.queue_message(text)
                 self._revoke_admission()
                 return "queued"
             if self._is_acp() and self.busy and not self._managed:
                 self._chat_pending.append(text)
                 self._revoke_admission()
                 return "queued"
-            # ACP's live wake transport accepts notices, never user messages. Wait for a native turn instead.
             self._chat_pending.append(text)
             self._revoke_admission()
-            if self.busy or len(self._chat_pending) > 1:
+            if self.busy or (len(self._chat_pending) > 1 and not resume_idle) or self._chat_paused:
                 return "queued"
             self.prompt.interrupt_for_wake()  # end read() with the draft intact, without injecting input
             return "started"
@@ -2686,68 +2718,153 @@ class Interactive:
     def _chat_review_path(self, request_id: str) -> Path:
         return self.dir / ".state" / "phone-chat" / f"{request_id}.json"
 
+    def _pending_chat(self, request_id: str) -> _PhoneText | None:
+        return next((item for item in self._chat_pending if item.request_id == request_id), None)
+
+    def _remove_pending_chat(self, request_id: str) -> _PhoneText | None:
+        for index, item in enumerate(self._chat_pending):
+            if item.request_id == request_id:
+                del self._chat_pending[index]
+                return item
+        return None
+
+    def _delete_chat_record(self, request_id: str) -> bool:
+        try:
+            path = self._chat_review_path(request_id)
+            if path.is_symlink():
+                return False
+            data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+            if data and (data.get("session_id") != self.dir.name or data.get("request_id") != request_id):
+                return False
+            image_folder = self.dir / ".state" / "phone-chat" / "images"
+            for item in data.get("images", []):
+                image = self.dir / item["path"]
+                if image.parent != image_folder or image.is_symlink():
+                    return False
+            path.unlink(missing_ok=True)
+            for item in data.get("images", []):
+                try:
+                    (self.dir / item["path"]).unlink()
+                except OSError:
+                    pass
+            return True
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+
     def _write_chat_record(self, chat: _PhoneText, state: str) -> bool:
+        self._chat_sequence += 1
         path = self._chat_review_path(chat.request_id)
         data = {"schema": "freehand-phone-chat-v1", "request_id": chat.request_id,
-                "session_id": self.dir.name, "message": str(chat), "state": state,
+                "session_id": self.dir.name, "sequence": self._chat_sequence, "message": str(chat), "state": state,
                 "image_count": len(chat.images), "images": []}
         if state == "uncertain":
             data["reason"] = "acp_delivery_unconfirmed"
+        stored = []
+        previous = None
         try:
+            if path.exists() and not path.is_symlink():
+                previous = json.loads(path.read_text(encoding="utf-8"))
             for _, payload in chat.images:
-                stored = export.store_image(self.dir / ".state" / "phone-chat", payload, private=True)
-                data["images"].append({"path": str(stored.relative_to(self.dir)),
+                image = export.store_image(self.dir / ".state" / "phone-chat", payload, private=True)
+                stored.append(image)
+                data["images"].append({"path": str(image.relative_to(self.dir)),
                                        "sha256": hashlib.sha256(payload).hexdigest()})
             session._atomic_write_json(path, data, private=True)
+            if previous:
+                for item in previous.get("images", []):
+                    image = self.dir / item["path"]
+                    if image.parent == self.dir / ".state" / "phone-chat" / "images" and image not in stored:
+                        image.unlink(missing_ok=True)
+            self._chat_review_sequences[chat.request_id] = self._chat_sequence
             self._trim_chat_review()
             return True
         except OSError:
+            for image in stored:
+                try:
+                    image.unlink()
+                except OSError:
+                    pass
             return False
 
-    def _persist_pending_chats(self) -> None:
+    def _persist_pending_chats(self) -> bool:
+        success = True
         for chat in [*self._chat_pending, *self._chat_owned.values()]:
             if chat.request_id not in self._chat_uncertain:
-                self._write_chat_record(chat, "pending")
+                success = self._write_chat_record(chat, "pending") and success
+        return success
 
     def _load_chat_records(self) -> None:
         self._chat_known.clear()
         self._chat_uncertain.clear()
+        self._chat_committed.clear()
+        try:
+            for row in export.journal(self.dir):
+                if row.get("kind") == "user" and isinstance(row.get("requestId"), str):
+                    self._chat_committed.add(row["requestId"])
+        except OSError:
+            pass
+        self._chat_pending.clear()
+        self._chat_owned.clear()
+        self._chat_acknowledged.clear()
         folder = self.dir / ".state" / "phone-chat"
-        if not folder.is_dir() or folder.is_symlink():
+        if folder.is_symlink() or not folder.is_dir():
+            self._chat_paused = False
             return
-        for path in sorted(folder.glob("*.json")):
+        records = []
+        for path in folder.glob("*.json"):
+            if path.is_symlink():
+                continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 request_id = data["request_id"]
-                if data.get("session_id") != self.dir.name or path.name != f"{request_id}.json":
+                if (not isinstance(request_id, str) or not re.fullmatch("[0-9a-f]{32}", request_id)
+                        or data.get("session_id") != self.dir.name or path.name != f"{request_id}.json"):
                     continue
-                images = []
-                image_folder = self.dir / ".state" / "phone-chat" / "images"
-                for item in data.get("images", []):
+                records.append((path, data))
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        records.sort(key=lambda item: item[1].get("sequence", 0))
+        self._chat_sequence = max((data.get("sequence", 0) for _, data in records), default=0)
+        for path, data in records:
+            request_id = data["request_id"]
+            if request_id in self._chat_committed:
+                continue
+            state = data.get("state")
+            self._chat_known.add(request_id)
+            if state == "committed":
+                self._chat_committed.add(request_id)
+                continue
+            images = []
+            valid = True
+            image_folder = self.dir / ".state" / "phone-chat" / "images"
+            for item in data.get("images", []):
+                try:
                     stored = self.dir / item["path"]
                     if (stored.parent != image_folder or image_folder.is_symlink()
                             or stored.is_symlink() or not stored.is_file()):
-                        continue
+                        raise OSError("invalid recovered image")
                     payload = stored.read_bytes()
                     if hashlib.sha256(payload).hexdigest() != item.get("sha256"):
-                        continue
-                    images.append((f"Recovered image {len(images) + 1}", payload))
-                chat = _PhoneText(str(data["message"]))
-                chat.request_id = request_id
-                chat.images = images
-                chat.reply = Reply()
-                self._chat_known.add(request_id)
-                if data.get("state") == "uncertain":
-                    self._chat_uncertain.add(request_id)
-                elif data.get("state") == "pending":
-                    self._chat_pending.append(chat)
-                    self._chat_owned[request_id] = chat
-            except (OSError, ValueError, KeyError, TypeError):
+                        raise OSError("recovered image hash mismatch")
+                except (OSError, KeyError, TypeError):
+                    valid = False
+                    break
+                images.append((f"Recovered image {len(images) + 1}", payload))
+            if not valid or len(images) != data.get("image_count", len(images)):
+                self._chat_uncertain.add(request_id)
                 continue
+            chat = _PhoneText(str(data["message"]))
+            chat.request_id = request_id
+            chat.images = images
+            chat.reply = Reply()
+            if state in ("uncertain", "claimed"):
+                self._chat_uncertain.add(request_id)
+            elif state == "pending":
+                self._chat_pending.append(chat)
         self._chat_paused = bool(self._chat_pending or self._chat_uncertain)
 
     def _record_uncertain_chat(self, chat: _PhoneText) -> bool:
-        if chat not in self._chat_pending and chat.request_id not in self._chat_uncertain:
+        if self._pending_chat(chat.request_id) is None:
             self._chat_pending.appendleft(chat)
         self._chat_uncertain.add(chat.request_id)
         self._chat_known.add(chat.request_id)
@@ -2760,13 +2877,25 @@ class Interactive:
         return durable
 
     def _trim_chat_review(self) -> None:
+        protected = {item.request_id for item in self._chat_pending} | set(self._chat_owned) | self._chat_uncertain
         folder = self.dir / ".state" / "phone-chat"
-        paths = sorted(folder.glob("*.json"), key=lambda path: path.stat().st_mtime_ns)
-        for path in paths[:-32]:
+        if folder.is_symlink() or not folder.is_dir():
+            return
+        records = []
+        for path in folder.glob("*.json"):
+            if path.is_symlink():
+                continue
             try:
-                path.unlink()
-            except OSError:
-                pass
+                data = json.loads(path.read_text(encoding="utf-8"))
+                records.append((path, data))
+            except (OSError, ValueError, TypeError):
+                continue
+        records.sort(key=lambda item: item[1].get("sequence", item[0].stat().st_mtime_ns))
+        for path, data in records[:-32]:
+            request_id = data.get("request_id")
+            if request_id in protected or data.get("state") == "pending":
+                continue
+            self._delete_chat_record(request_id)
 
     def _take_acp_chat(self) -> tuple[str, list[tuple[str, bytes]], str] | None:
         with self.queue_lock:
@@ -2786,14 +2915,14 @@ class Interactive:
             self._write_chat_record(chat, "claimed")
             return str(chat), list(chat.images), chat.request_id
 
-    def _release_unsent_chat(self, request_id: str) -> None:
+    def _release_unsent_chat(self, request_id: str) -> bool:
         with self.queue_lock:
             chat = self._chat_owned.get(request_id)
             if chat is None and self._chat_inflight is not None and self._chat_inflight.request_id == request_id:
                 chat = self._chat_inflight
             if chat is None:
-                return
-            if chat not in self._chat_pending:
+                return True
+            if self._pending_chat(request_id) is None:
                 self._chat_pending.appendleft(chat)
             self._chat_owned.pop(request_id, None)
             self._chat_attempted.discard(request_id)
@@ -2801,32 +2930,59 @@ class Interactive:
                 self._chat_inflight = None
             if self._chat_stream_head == request_id:
                 self._chat_stream_head = None
-            try:
-                self._chat_review_path(request_id).unlink()
-            except OSError:
-                pass
+            self._delete_chat_record(request_id)
             self._chat_paused = bool(self._chat_pending) and self.stopping
-            chat.reply.close()
+            return True
 
-    def _pause_chats(self, reason: str = "interrupted") -> None:
+    def _pause_chats(self, reason: str = "interrupted") -> bool:
         with self.queue_lock:
             owned = dict(self._chat_owned)
             if self._chat_inflight is not None:
                 owned.setdefault(self._chat_inflight.request_id, self._chat_inflight)
+            owned.update(self._chat_acknowledged)
+            success = True
             for request_id, chat in reversed(list(owned.items())):
                 if request_id in self._chat_attempted:
                     if request_id not in self._chat_uncertain:
-                        self._record_uncertain_chat(chat)
-                    if chat in self._chat_pending:
-                        self._chat_pending.remove(chat)
+                        success = self._record_uncertain_chat(chat) and success
+                    self._remove_pending_chat(request_id)
+                    self._chat_owned[request_id] = chat
+                    self._chat_acknowledged.pop(request_id, None)
                 else:
-                    self._release_unsent_chat(request_id)
+                    success = self._release_unsent_chat(request_id) and success
             self._chat_inflight = None
             self._chat_stream_head = None
+            for chat in self._chat_pending:
+                chat.reply.close()
             if self._chat_pending or self._chat_owned:
                 self._chat_paused = True
-                self._persist_pending_chats()
-                self.renderer.notice(f"Pending phone chats preserved ({reason}); use an explicit owner turn to resume.", "warn")
+                success = self._persist_pending_chats() and success
+                if success:
+                    self.renderer.notice(f"Pending phone chats preserved ({reason}); use an explicit owner turn to resume.", "warn")
+                else:
+                    self.renderer.notice("Phone chats remain in memory, but could not all be preserved on disk.", "err")
+            return success
+
+    def _commit_chat(self, chat: _PhoneText) -> bool:
+        # Agent.submit/journal is the durable commit record. A retry file may remain after a deletion
+        # failure, but reload must not dispatch an ID already present in that journal.
+        self._chat_committed.add(chat.request_id)
+        self._chat_known.add(chat.request_id)
+        self._remove_pending_chat(chat.request_id)
+        self._chat_acknowledged.pop(chat.request_id, None)
+        while self._chat_quarantined and len(self._chat_pending) + len(self._chat_owned) < 32:
+            self._chat_pending.append(self._chat_quarantined.popleft())
+        self._chat_owned.pop(chat.request_id, None)
+        self._chat_attempted.discard(chat.request_id)
+        if self._chat_inflight is chat:
+            self._chat_inflight = None
+        if self._chat_stream_head == chat.request_id:
+            self._chat_stream_head = None
+        chat.reply.close()
+        if self._phone_reply is chat.reply:
+            self._phone_reply = None
+        self._delete_chat_record(chat.request_id)
+        return True
 
     def _chat_event(self, kind: str, data: dict[str, Any]) -> None:
         with self.queue_lock:
@@ -2834,6 +2990,8 @@ class Interactive:
             chat = self._chat_owned.get(request_id)
             if chat is None and self._chat_inflight is not None and self._chat_inflight.request_id == request_id:
                 chat = self._chat_inflight
+            if chat is None:
+                chat = self._chat_acknowledged.get(request_id)
             if kind == "agy_chat_attempted" and chat is not None:
                 self._chat_owned[request_id] = chat
                 self._chat_attempted.add(request_id)
@@ -2853,6 +3011,11 @@ class Interactive:
                     self._chat_stream_head = None
                 if self._chat_inflight is chat:
                     self._chat_inflight = None
+                self._chat_owned.pop(request_id, None)
+                self._chat_acknowledged[request_id] = chat
+                self._write_chat_record(chat, "claimed")
+                if self._phone_reply is chat.reply:
+                    self._phone_reply = None
                 return
             if kind == "agy_chat_unsent" and chat is not None:
                 self._release_unsent_chat(request_id)
@@ -2861,15 +3024,12 @@ class Interactive:
                 self._chat_owned.pop(request_id, None)
                 self._chat_attempted.discard(request_id)
                 self._chat_inflight = None
-                if chat not in self._chat_pending:
+                if self._pending_chat(request_id) is None:
                     self._chat_pending.appendleft(chat)
                 if self._chat_stream_head == request_id:
                     self._chat_stream_head = None
                 self._chat_paused = True
-                try:
-                    self._chat_review_path(request_id).unlink()
-                except OSError:
-                    pass
+                self._delete_chat_record(request_id)
                 chat.reply.close()
                 if self._phone_reply is chat.reply:
                     self._phone_reply = None
@@ -2877,30 +3037,23 @@ class Interactive:
                 return
             if kind == "agy_chats_confirmed":
                 confirmed = set(data.get("request_ids") or [])
-                for item in list(self._chat_owned.values()):
-                    if item.request_id in confirmed:
-                        self._chat_owned.pop(item.request_id, None)
-                        self._chat_attempted.discard(item.request_id)
-                        if item in self._chat_pending:
-                            self._chat_pending.remove(item)
-                        item.reply.close()
-                        if self._phone_reply is item.reply:
-                            self._phone_reply = None
-                        self._chat_known.discard(item.request_id)
-                        try:
-                            self._chat_review_path(item.request_id).unlink()
-                        except OSError:
-                            pass
-                if self._chat_inflight and self._chat_inflight.request_id in confirmed:
-                    self._chat_inflight = None
+                for request_id in confirmed:
+                    chat = self._chat_owned.get(request_id)
+                    if chat is None and self._chat_inflight is not None and self._chat_inflight.request_id == request_id:
+                        chat = self._chat_inflight
+                    if chat is None:
+                        chat = self._chat_acknowledged.get(request_id)
+                    if chat is not None:
+                        self._commit_chat(chat)
                 return
             if kind == "agy_chat_unconfirmed" and chat is not None:
                 durable = self._record_uncertain_chat(chat)
                 self._chat_owned.pop(request_id, None)
+                self._chat_acknowledged.pop(request_id, None)
                 self._chat_attempted.discard(request_id)
                 self._chat_inflight = None
-                if durable and chat in self._chat_pending:
-                    self._chat_pending.remove(chat)
+                if durable:
+                    self._remove_pending_chat(request_id)
                 if self._chat_stream_head == request_id:
                     self._chat_stream_head = None
                 if self._phone_reply is chat.reply:
@@ -3123,7 +3276,9 @@ class Interactive:
         (self._managed or self.agent).reset_cancel()
         with self.queue_lock:
             self._wake_paused = False
-            if turn_origin == "local" or isinstance(text, _PhoneText):
+            if isinstance(text, _PhoneText):
+                self._chat_native.add(text.request_id)
+            elif turn_origin == "local":
                 self._chat_paused = False
             self.busy, self.stopping, self.quit_requested = True, False, False
             self._revoke_admission()
@@ -3147,13 +3302,17 @@ class Interactive:
                     return
                 message: str | None = text
                 attached = images or []
+                sent_current = False
                 while message:
                     self._preview_for(message)
                     try:
-                        if not self._wake_turn.run(unconfirmed, lambda: self.send(message, attached)):
-                            break
+                        sent_current = self._wake_turn.run(unconfirmed, lambda: self.send(message, attached))
                     finally:
                         self._preview_for()
+                    if isinstance(message, _PhoneText) and sent_current:
+                        self._commit_chat(message)
+                    if not sent_current:
+                        break
                     for path in unconfirmed:
                         try:
                             path.unlink()
@@ -3166,12 +3325,12 @@ class Interactive:
                         if leftovers:
                             self.agent.mission_check = None
                             self._set_mission_hold(any(coordinator.limited(str(t)) for t in leftovers))
-                            by_text = {str(item): item for item in self.queued}
-                            self.queued = [by_text.get(str(item), item) for item in leftovers]
-                    if leftovers:
-                        message = leftovers[0]
+                            by_identity = {id(item): item for item in self.queued}
+                            self.queued = [by_identity.get(id(item), item) for item in leftovers] + [
+                                item for item in self.queued if all(item is not other for other in leftovers)]
+                    if self.queued:
+                        message = self.queued.pop(0)
                         attached = message.images if isinstance(message, _PhoneText) else []
-                        self.queued = leftovers[1:]
                         self.renderer.user(message)
                     else:
                         message = None

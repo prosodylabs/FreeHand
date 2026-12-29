@@ -232,19 +232,41 @@ def _settings_lock() -> Iterator[None]:
                 fcntl.flock(f, fcntl.LOCK_UN)
 
 
+def _private_directory(path: Path) -> int:
+    """Create and open private storage without following a symbolic link."""
+    missing = []
+    probe = path
+    while not probe.exists():
+        if probe.is_symlink():
+            raise OSError("refusing symbolic-link private storage path")
+        missing.append(probe)
+        if probe.parent == probe:
+            break
+        probe = probe.parent
+    if probe.is_symlink():
+        raise OSError("refusing symbolic-link private storage path")
+    for directory in reversed(missing):
+        directory.mkdir(mode=0o700)
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        os.fchmod(fd, 0o700)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _atomic_write_json(path: Path, data: Any, *, private: bool = False) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
     if not private:
+        path.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
         os.replace(tmp, path)
         return
-    os.chmod(path.parent, 0o700)
-    if path.parent.resolve(strict=True) != path.parent or path.is_symlink():
-        raise OSError("refusing symbolic-link JSON storage path")
-    directory_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    directory_fd = _private_directory(path.parent)
     try:
-        os.fchmod(directory_fd, 0o700)
+        if path.is_symlink():
+            raise OSError("refusing symbolic-link JSON storage path")
         fd = os.open(tmp.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600,
                      dir_fd=directory_fd)
         try:
@@ -254,7 +276,6 @@ def _atomic_write_json(path: Path, data: Any, *, private: bool = False) -> None:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(tmp.name, path.name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
-            os.chmod(path, 0o600)
             os.fsync(directory_fd)
         finally:
             try:

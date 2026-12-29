@@ -300,7 +300,8 @@ class SessionContract:
             if self.notify and (op == "session.submit" or op == "session.recover" or op == "session.set_model"
                                 or (op == "session.control" and args["action"] == "resume")):
                 self.notify()
-            if (op == "session.control" and args["action"] == "resume" and self.on_resume is not None):
+            if (op == "session.control" and args["action"] == "resume" and self.on_resume is not None
+                    and not ui.get("busy") and not self.recovery):
                 self.on_resume()
             return dict(envelope, ok=True, **data)
 

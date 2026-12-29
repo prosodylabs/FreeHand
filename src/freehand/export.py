@@ -192,9 +192,9 @@ def stored_images(d: Path) -> list[Path]:
 
 def store_image(d: Path, data: bytes, *, private: bool = False) -> Path:
     folder = d / "images"
-    folder.mkdir(parents=True, exist_ok=True)
+    ext = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}.get(image_mime(data), ".bin")
     if not private:
-        ext = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}.get(image_mime(data), ".bin")
+        folder.mkdir(parents=True, exist_ok=True)
         number = max((int(p.stem) for p in folder.iterdir() if p.stem.isdecimal()), default=0) + 1
         while True:
             path = folder / f"{number:04d}{ext}"
@@ -204,13 +204,8 @@ def store_image(d: Path, data: bytes, *, private: bool = False) -> Path:
                 return path
             except FileExistsError:                     # another writer may have chosen this number meanwhile
                 number += 1
-    os.chmod(folder, 0o700)
-    if folder.resolve(strict=True) != folder:
-        raise OSError("refusing symbolic-link image storage path")
-    directory_fd = os.open(folder, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    directory_fd = session._private_directory(folder)
     try:
-        os.fchmod(directory_fd, 0o700)
-        ext = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}.get(image_mime(data), ".bin")
         number = max((int(p.stem) for p in folder.iterdir() if p.stem.isdecimal()), default=0) + 1
         while True:
             name = f"{number:04d}{ext}"
