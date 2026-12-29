@@ -505,6 +505,7 @@ class Responses:
                                 state["pending"].pop(0)
                     else:
                         if kind == "response.created":
+                            continued: list[str] = []
                             with lock:
                                 if state["current"] is not None:      # a continuation: it carries what was steered in
                                     accepted = list(state["accepted"])
@@ -512,12 +513,13 @@ class Responses:
                                                   for t in accepted)
                                     consumed.extend(accepted)
                                     state["accepted"] = []
-                                    if accepted:
-                                        agent.observe("steer_continued", messages=accepted)
+                                    continued = accepted
                                 state["current"] = (d.get("response") or {}).get("id")
                                 early, state["early"] = state["early"], []
                                 for text in early:
                                     send_steer(text)
+                            if continued:
+                                agent.observe("steer_continued", messages=continued)
                             items, streaming = [], True
                         agent._on_stream(kind, d)
                         if kind == "response.output_item.done" and isinstance(d.get("item"), dict):
