@@ -1209,7 +1209,7 @@ def neon(agent: Any) -> str | None:
         start = time.monotonic()
         # Antigravity owns its entire tool loop; the native prompt is our only pre-yield boundary.
         check = getattr(agent, "mission_check", None)
-        hint = check() if check and continue_from is None else ""
+        hint = check() if check and continue_from is None and transport != "acp" else ""
         if hint:
             handoff = (handoff + "\n\n" + hint).strip()
             extra_prefix = (extra_prefix + "\n\n" + hint).strip()

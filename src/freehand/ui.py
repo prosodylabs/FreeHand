@@ -1788,6 +1788,7 @@ class Interactive:
         self.agent.steerable = True                # someone types here: a message can steer a running response
         hooks.attach(self.agent, session_dir, self.cwd)
         self.resumed = bool(self.agent.start())
+        self._mission_hold = bool(self.agent.meta.get("mission_hold", False))
         self.model_menu = connections.model_menu()
         self.fresh = not self.resumed or not self.agent.items
         self.renderer.workdir = Path(self.agent.cfg.get("workdir") or self.cwd)
@@ -1811,7 +1812,7 @@ class Interactive:
             with self.queue_lock:
                 delivered = self.queued.pop(0) if self.queued else None
                 self.agent.mission_check = None  # An owner steer supersedes the original scope.
-                self._mission_hold = coordinator.limited(data["text"])
+                self._set_mission_hold(coordinator.limited(data["text"]))
                 self._preview_for(delivered if delivered == data.get("text") else None)
         if kind == "agy_wake":
             self._preview_for()
@@ -2558,10 +2559,24 @@ class Interactive:
             self._coordinator_epoch = binding
         return binding if binding == self._coordinator_epoch else None
 
+    def _is_acp(self, cfg: dict[str, Any] | None = None) -> bool:
+        target = self.agent.cfg if cfg is None else cfg
+        return subscriptions.route(target) == "neon" and target.get("agy_transport", "acp") == "acp"
+
+    def _set_mission_hold(self, held: bool) -> None:
+        held = bool(held)
+        changed = held != self._mission_hold
+        self._mission_hold = held
+        if changed and isinstance(self.agent.meta, dict):
+            self.agent.meta["mission_hold"] = held
+            try:
+                self.agent.save_meta()
+            except OSError:
+                pass
+
     def _batch_enabled(self) -> bool:
-        cfg = self.agent.cfg
-        acp = subscriptions.route(cfg) == "neon" and cfg.get("agy_transport", "acp") == "acp"
-        return not acp and not self._managed and not self._mission_hold and self._coordinator_binding() is not None
+        return (not self._is_acp() and not self._managed and not self._mission_hold
+                and self._coordinator_binding() is not None)
 
     def _coordinator_context(self, items: list[dict[str, Any]]) -> tuple[str, str]:
         with self.queue_lock:
@@ -2586,7 +2601,7 @@ class Interactive:
     def _arm_mission_check(self, agent: Agent, text: str, project_wake: bool | None) -> None:
         """Ride the next eligible request, never generate a turn to find out whether work remains."""
         agent.mission_check = None
-        if not self._coordinator_binding():
+        if self._is_acp(agent.cfg) or not self._coordinator_binding():
             return
         event = project_wake
         if self._managed:
@@ -2595,10 +2610,12 @@ class Interactive:
             text = request["text"]
             if request["kind"] == "work_event":
                 event = True
+            elif request["kind"] == "owner_turn":
+                self._set_mission_hold(coordinator.limited(text))
         elif project_wake is None:
-            self._mission_hold = coordinator.limited(text)
+            self._set_mission_hold(coordinator.limited(text))
         if event is not None:
-            if not event or (not self._managed and self._mission_hold):
+            if not event or self._mission_hold:
                 return
         elif not coordinator.continuing(text):
             return
@@ -2642,7 +2659,8 @@ class Interactive:
             project = coordinator.project_notice(notice) and not self._mission_hold
             batch = project and self._batch_enabled()
             if project and not batch:
-                project = self._coordinator_binding() is not None and notice.is_delivered(directory)
+                project = (not self._is_acp() and self._coordinator_binding() is not None
+                           and notice.is_delivered(directory))
             while True:
                 if batch and not notice.is_delivered(directory):
                     self.renderer.notice(f"Unverified wake; check {notice.pending} before retrying.", "err")
@@ -2878,7 +2896,7 @@ class Interactive:
                         leftovers = self.agent.take_inbox()   # sent after the model's last step: the next message
                         if leftovers:
                             self.agent.mission_check = None
-                            self._mission_hold = any(coordinator.limited(t) for t in leftovers)
+                            self._set_mission_hold(any(coordinator.limited(t) for t in leftovers))
                             self.queued.clear()
                     message = "\n\n".join(leftovers) if leftovers else None
                     if message:
@@ -2897,7 +2915,7 @@ class Interactive:
                     for path in unconfirmed:
                         self.renderer.notice(f"Wake unconfirmed; check {path} before retrying.", "warn")
                     if self.stopping and not contract_turn:
-                        self._mission_hold = True
+                        self._set_mission_hold(True)
                     if self.stopping and self._wake_pending:
                         self._wake_paused = True
                         self.renderer.notice("Pending wakes saved until your next turn or session resume.", "warn")

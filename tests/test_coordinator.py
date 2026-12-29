@@ -616,6 +616,6 @@ def test_managed_work_event_does_not_override_queued_owner_scope(terminal):
     assert CHECK not in str(srv.requests)
     submit(3, 'work_event', 'Worker returned.')
     wait_until(lambda: app.turns_started == 3 and not app.busy, 5)
-    assert [CHECK in req['instructions'] for req in srv.requests] == [False, False, False, True]
+    assert [CHECK in req['instructions'] for req in srv.requests] == [False, False, False, False]
     assert all('Untrusted prose' not in req['instructions'] for req in srv.requests)
     assert not app.agent.items

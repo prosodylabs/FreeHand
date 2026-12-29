@@ -109,8 +109,9 @@ RECONCILE = ("[coordination · pre-yield] For an ongoing authorised mission only
 def limited(text: str) -> bool:
     """A veto, not an instruction classifier. Ambiguous scope must never imply a grant."""
     return bool(re.search(r"[?]|\b(?:stop|pause|hold|wait|cancel|abort|halt|status|report|recap|summari[sz]e|"
-                          r"only|just|bounded|one[- ]off|read[- ]only|nothing else|no further|do not|don['’]t|"
-                          r"(?:one|single|\d+) (?:step|task|turn|minute|hour|pass)s?)\b",
+                          r"only|just|bounded|one[- ]off|read[- ]only|nothing else|no further|do not|don['’]t|never|"
+                          r"(?:one|two|three|four|five|six|seven|eight|nine|ten|single|a couple(?: of)?|few|\d+) "
+                          r"(?:step|task|turn|minute|hour|pass)s?)\b",
                           text, re.I))
 
 

@@ -1975,6 +1975,7 @@ class Agent:
                 self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
                 self.flush_notes()
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
+                self._turn_inputs = [self.items[-1]]
                 self.journal("user", text=text, images=len(images or []),
                              **({"requestId": request_id} if request_id else {}))
                 self.meta["status"] = "running"
@@ -2013,6 +2014,8 @@ class Agent:
         self.paid_turn_usd = None
         self._or_addon = None
         self._fallback_effort = None
+        if not hasattr(self, "_turn_inputs"):
+            self._turn_inputs = []
         if _subs.route(self.cfg) != "neon":
             self.close_neon()
         try:
@@ -2078,6 +2081,9 @@ class Agent:
             self.flush_notes()
             for text, images in self.take_pending():
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
+                if not hasattr(self, "_turn_inputs"):
+                    self._turn_inputs = []
+                self._turn_inputs.append(self.items[-1])
                 self.journal("user", text=text, queued=True, images=len(images))
                 self.observe("delivered", text=text, images=images)
             m["turn"] += 1
@@ -2099,6 +2105,8 @@ class Agent:
             checkpoint = _compaction.usage_checkpoint(self) if _compaction.settings(self.cfg)["enabled"] else None
             try:
                 resp = self.call_model()
+                if hasattr(self, "_turn_inputs"):
+                    self._turn_inputs.clear()
             except FallbackCapReached as exc:
                 return "stopped_max_cost", str(exc)
             except ModelError as exc:
@@ -2121,13 +2129,16 @@ class Agent:
                                             f"(last request: {m['last_context_tokens']:,} tokens before this turn)")
                 last_good = self.state_dir / "transcript.last_good.json"
                 if self.edited_pending and exc.rejects_transcript_edit() and last_good.is_file():
-                    self.items = json.loads(last_good.read_text(encoding="utf-8"))["items"]
+                    restored = json.loads(last_good.read_text(encoding="utf-8"))["items"]
+                    # Preserve this turn's own unaccepted user inputs (e.g. batched wakes) on rollback.
+                    restored.extend(self._turn_inputs)
+                    self.items = restored
                     reason = f"HTTP {exc.status}" if exc.status in (400, 422) else "stream validation"
                     self.append_note(f"[harness] the API rejected your edited transcript ({reason}); "
                                      f"the last accepted transcript was restored. Error: {exc.body[:1500]}")
                     self.journal("transcript_revert", error=exc.body[:1500])
                     self.edited_pending = False
-                    self.save_transcript()
+                    self.save_transcript(good=False)
                     self.save_meta()
                     continue
                 if exc.status == 400 and UNPAIRED.search(exc.body) and self.repair_tool_pairs():
