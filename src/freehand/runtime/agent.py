@@ -761,6 +761,7 @@ class Agent:
         self._profile_keys: dict[str, Path | None] = {}
         self._neon_client = None
         self.coordinator_context: Callable[[list[dict[str, Any]]], tuple[str, str]] | None = None
+        self.mission_check: Callable[[], str] | None = None
         self.take_acp_wake: Callable[[], tuple[str, Path] | None] | None = None
         self.acp_receipts: set[Path] = set()  # claimed by this turn until a successful transcript commit
         self.agy_checking = False

@@ -1782,6 +1782,7 @@ class Interactive:
         self._last_result: str | None = None
         self._coordinator_epoch: dict | None = None
         self._hinted_call: tuple[int, int] | None = None
+        self._mission_hold = False
         self.agent.coordinator_context = self._coordinator_context
         self.agent.take_acp_wake = self._take_acp_wake
         self.agent.steerable = True                # someone types here: a message can steer a running response
@@ -1809,6 +1810,8 @@ class Interactive:
         if kind == "delivered":
             with self.queue_lock:
                 delivered = self.queued.pop(0) if self.queued else None
+                self.agent.mission_check = None  # An owner steer supersedes the original scope.
+                self._mission_hold = coordinator.limited(data["text"])
                 self._preview_for(delivered if delivered == data.get("text") else None)
         if kind == "agy_wake":
             self._preview_for()
@@ -2461,8 +2464,8 @@ class Interactive:
                 self.renderer.notice(f"Unconfirmed wakes in {directory}; check before retrying.", "warn")
             for path in wake.pending_paths(directory):
                 try:
-                    self._wake_pending.append(wake.Notice.load(path))
-                except (OSError, ValueError) as exc:
+                    self._wake_pending.append(wake.Notice.load(path, verify=self._batch_enabled()))
+                except (OSError, ValueError, RecursionError) as exc:
                     self.renderer.notice(f"Could not recover wake from {path}: {exc}", "err")
 
     def _recover_wakes(self) -> None:
@@ -2531,17 +2534,26 @@ class Interactive:
             self.prompt.interrupt_for_wake()
         return "started"
 
+    def _coordinator_binding(self, *, drained: bool = False) -> dict | None:
+        # Caller holds queue_lock. Pin the first enabled assignment until the terminal reopens.
+        writer = self._wake_server.contract if self._wake_server else None
+        binding = writer.active_binding(drained=drained) if writer else None
+        if (not binding or self.stopping or self.quit_requested or self._wake_paused
+                or not coordinator.enabled(self.dir, binding)):
+            return None
+        if self._coordinator_epoch is None:
+            self._coordinator_epoch = binding
+        return binding if binding == self._coordinator_epoch else None
+
+    def _batch_enabled(self) -> bool:
+        cfg = self.agent.cfg
+        acp = subscriptions.route(cfg) == "neon" and cfg.get("agy_transport", "acp") == "acp"
+        return not acp and not self._managed and not self._mission_hold and self._coordinator_binding() is not None
+
     def _coordinator_context(self, items: list[dict[str, Any]]) -> tuple[str, str]:
         with self.queue_lock:
-            writer = self._wake_server.contract if self._wake_server else None
-            binding = writer.active_binding() if writer else None
-            if (not binding or self.stopping or self.quit_requested or self._wake_paused
-                    or not coordinator.enabled(self.dir, binding)):
-                return "", ""
-            # Pin the first enabled assignment for the lifetime of this open terminal. Re-enrol at idle only.
-            if self._coordinator_epoch is None:
-                self._coordinator_epoch = binding
-            elif self._coordinator_epoch != binding:
+            binding = self._coordinator_binding()
+            if not binding:
                 return "", ""
             role = coordinator.ROLE.format(project=binding["project_id"])
             call = (self.turns_started, self.agent.meta["turn"])
@@ -2558,6 +2570,47 @@ class Interactive:
                 return role, coordinator.HINT
             return role, ""
 
+    def _arm_mission_check(self, agent: Agent, text: str, project_wake: bool | None) -> None:
+        """Ride the next eligible request, never generate a turn to find out whether work remains."""
+        agent.mission_check = None
+        if not self._coordinator_binding():
+            return
+        event = project_wake
+        if self._managed:
+            # The contract wraps the input alongside a shared brief. The brief cannot set scope.
+            request = json.loads(text)
+            text = request["text"]
+            if request["kind"] == "work_event":
+                event = True
+        elif project_wake is None:
+            self._mission_hold = coordinator.limited(text)
+        if event is not None:
+            if not event or (not self._managed and self._mission_hold):
+                return
+        elif not coordinator.continuing(text):
+            return
+        start, tools = len(agent.items), agent.meta["tool_calls"]
+        checked = None
+
+        def check() -> str:
+            nonlocal checked
+            with self.queue_lock:
+                call = agent.meta["turn"]
+                if (not self.busy or self._tools or self.queued or self._chat_pending
+                        or (not self._managed and self._wake_pending) or not self._coordinator_binding(drained=True)
+                        or (checked is not None and checked != call)):
+                    return ""
+                # The last wake may get a tool-free ACK. For ordinary work wait for a completed
+                # batch, except on transports which run all their tools inside one request.
+                if not event and agent.meta["tool_calls"] == tools and subscriptions.route(agent.cfg) != "neon":
+                    return ""
+                if agent.provider.open_calls(agent.items) or coordinator.recorded(agent.items[start:]):
+                    return ""
+                checked = call  # Retrying this request revalidates the fence, but doesn't consume another check.
+                return coordinator.RECONCILE
+
+        agent.mission_check = check
+
     def _take_acp_wake(self) -> tuple[str, Path] | None:
         with self.queue_lock:
             if self.stopping or self._wake_paused:
@@ -2568,14 +2621,40 @@ class Interactive:
             return claimed
 
     def _dispatch_wake(self, notice: wake.Notice) -> None:
-        try:
-            receipt = notice.claim()
-        except OSError as exc:
-            self.renderer.notice(f"Wake not sent; check {notice.pending}: {exc}", "err")
+        # Only this dispatcher consumes the queue. Never skip past another source, an unverified
+        # delivery or an oversized notice. A crash leaves a claimed prefix and a recoverable suffix.
+        directory = self.dir / ".state/wakes"
+        notices, receipts = [], []
+        with self.queue_lock:
+            project = coordinator.project_notice(notice) and not self._mission_hold
+            batch = project and self._batch_enabled()
+            if project and not batch:
+                project = self._coordinator_binding() is not None and notice.is_delivered(directory)
+            while True:
+                if batch and not notice.is_delivered(directory):
+                    self.renderer.notice(f"Unverified wake; check {notice.pending} before retrying.", "err")
+                    break
+                try:
+                    receipt = notice.claim()
+                except OSError as exc:
+                    self.renderer.notice(f"Wake not sent; check {notice.pending}: {exc}", "err")
+                    break
+                notices.append(notice)
+                if receipt is not None:
+                    receipts.append(receipt)
+                if not batch or not self._wake_pending or len(notices) >= coordinator.MAX_NOTICES:
+                    break
+                notice = self._wake_pending[0]
+                if (not coordinator.project_notice(notice)
+                        or len(coordinator.awareness([*notices, notice]).encode()) > coordinator.MAX_BATCH_BYTES):
+                    break
+                self._wake_pending.popleft()
+        if not notices:
             return
-        self.renderer.notice(f"Wake · {notice.source}", "info")
-        self.renderer.user(notice.display, [])
-        self.start_turn(notice.message, [], receipt=receipt)
+        message = notices[0].message if len(notices) == 1 else coordinator.awareness(notices)
+        self.renderer.notice(f"Wake · {notices[0].source}", "info")
+        self.renderer.user(notices[0].display if len(notices) == 1 else message, [])
+        self.start_turn(message, [], receipts=tuple(receipts), project_wake=project)
 
     def handle(self, text: str) -> str | None:
         if self._managed:
@@ -2734,7 +2813,8 @@ class Interactive:
         return agent
 
     def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None, *,
-                   receipt: Path | None = None, contract_turn: Turn | None = None) -> None:
+                   receipts: tuple[Path, ...] = (), contract_turn: Turn | None = None,
+                   project_wake: bool | None = None) -> None:
         contract = self._wake_server.contract if contract_turn else None
         if contract_turn and contract_turn.context:
             try:
@@ -2747,12 +2827,13 @@ class Interactive:
         with self.queue_lock:
             self._wake_paused = False
             self.busy, self.stopping, self.quit_requested = True, False, False
+            self._arm_mission_check(self._managed or self.agent, text, project_wake)
         self.turns_started += 1
         self.turn_t0 = time.time()
         self.renderer.stream_chars = 0
 
         def work() -> None:
-            unconfirmed = receipt
+            unconfirmed = receipts
             finished = False
             try:
                 if self._managed:
@@ -2773,16 +2854,18 @@ class Interactive:
                             break
                     finally:
                         self._preview_for()
-                    if unconfirmed is not None:
+                    for path in unconfirmed:
                         try:
-                            unconfirmed.unlink()
+                            path.unlink()
                         except OSError as exc:
                             self.renderer.notice(f"Wake delivered but receipt remains: {exc}", "warn")
-                        unconfirmed = None
+                    unconfirmed = ()
                     attached = []
                     with self.queue_lock:
                         leftovers = self.agent.take_inbox()   # sent after the model's last step: the next message
                         if leftovers:
+                            self.agent.mission_check = None
+                            self._mission_hold = any(coordinator.limited(t) for t in leftovers)
                             self.queued.clear()
                     message = "\n\n".join(leftovers) if leftovers else None
                     if message:
@@ -2794,11 +2877,14 @@ class Interactive:
                     if contract_turn:
                         contract.finish(contract_turn, finished)
                     self._last_result = "completed" if finished else "failed"
+                    (self._managed or self.agent).mission_check = None
                     self._managed = None
                     self._tools = 0
                     self.return_pending()
-                    if unconfirmed is not None:
-                        self.renderer.notice(f"Wake unconfirmed; check {unconfirmed} before retrying.", "warn")
+                    for path in unconfirmed:
+                        self.renderer.notice(f"Wake unconfirmed; check {path} before retrying.", "warn")
+                    if self.stopping and not contract_turn:
+                        self._mission_hold = True
                     if self.stopping and self._wake_pending:
                         self._wake_paused = True
                         self.renderer.notice("Pending wakes saved until your next turn or session resume.", "warn")

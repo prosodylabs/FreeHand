@@ -95,30 +95,36 @@ class TurnReceipts:
     """One worker's current turn. Only model dispatch, not a prompt interrupt, counts as started."""
 
     def __init__(self) -> None:
-        self.primary: Path | None = None
+        self.primary: tuple[Path, ...] = ()
         self.steered: list[Path] = []
         self.started = False
 
     def model_call(self) -> None:
         if self.primary and not self.started:
-            _mark(self.primary, "started")
+            for path in self.primary:
+                _mark(path, "started")
             self.started = True
 
     def steered_prompt_sent(self) -> None:
         if self.steered:
             _mark(self.steered[-1], "started")
 
-    def run(self, receipt: Path | None, submit: Callable[[], bool]) -> bool:
-        self.primary, self.started = receipt, False
+    def run(self, receipt: Path | tuple[Path, ...] | None, submit: Callable[[], bool]) -> bool:
+        self.primary = (receipt,) if isinstance(receipt, Path) else receipt or ()
+        self.started = False
         ok = False
         try:
             ok = submit()
+            # Observer exceptions are non-fatal. A partial started write must still retain the whole batch.
+            if len(self.primary) > 1 and not self.started:
+                ok = False
             return ok
         finally:
             primary, steered = self.primary, self.steered
-            self.primary, self.steered = None, []
-            if primary:
-                _mark(primary, "completed" if ok and self.started else "failed")
+            self.primary, self.steered = (), []
+            # Success means submit returned *after* saving the reply. Until then every body is unconfirmed.
+            for path in primary:
+                _mark(path, "completed" if ok and self.started else "failed")
             # ACP deletes the claim only after committing the corresponding response to the transcript.
             for path in steered:
                 _mark(path, "completed" if ok and not path.exists() else "failed")
@@ -172,20 +178,25 @@ class Notice:
                       "digest": _digest(self.source, self.text), "state": "delivered", "delivered_at": delivered})
 
     def is_delivered(self, directory: Path) -> bool:
-        """Notice.load can repair receipts. Advisory hints must not, even on a partial write."""
+        """Check both durable halves without repairing either or trusting an in-memory copy alone."""
         if not self.wake_id or not re.fullmatch("[0-9a-f]{32}", self.wake_id):
             return False
         if self.pending != directory / (self.wake_id + ".pending.json"):
             return False
         try:
             receipt = _receipt(directory, self.wake_id)
-            if not self.pending.is_file() or self.pending.is_symlink() or receipt.is_symlink():
+            if (directory.is_symlink() or receipt.parent.is_symlink() or self.pending.is_symlink()
+                    or not self.pending.is_file() or self.pending.stat().st_size > MAX_PAYLOAD_BYTES + 1024
+                    or (directory / (self.wake_id + ".unconfirmed.json")).exists()
+                    or receipt.is_symlink() or not receipt.is_file() or receipt.stat().st_size > 4096):
                 return False
-            if not receipt.is_file() or receipt.stat().st_size > 4096:
-                return False
+            body = json.loads(self.pending.read_text(encoding="utf-8"), object_pairs_hook=phonechat._unique_fields)
             saved = json.loads(receipt.read_text(encoding="utf-8"), object_pairs_hook=phonechat._unique_fields)
             return (isinstance(saved, dict) and saved.get("state") == "delivered"
-                    and isinstance(saved.get("delivered_at"), str)
+                    and not any(k in saved for k in ("claimed_at", "started_at", "completed_at", "failed_at"))
+                    and isinstance(saved.get("delivered_at"), str) and bool(saved["delivered_at"])
+                    and body == dict(source=self.source, text=self.text, wake_id=self.wake_id,
+                                     delivered_at=saved["delivered_at"])
                     and saved.get("session_id") == directory.parents[1].name and saved.get("wake_id") == self.wake_id
                     and saved.get("digest") == _digest(self.source, self.text))
         except (OSError, ValueError, RecursionError):
@@ -203,12 +214,18 @@ class Notice:
         return None
 
     @classmethod
-    def load(cls, path: Path) -> Notice:
+    def load(cls, path: Path, *, verify: bool = False) -> Notice:
+        if verify and (path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_PAYLOAD_BYTES + 1024):
+            raise ValueError("invalid wake file")
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict) or not all(isinstance(data.get(k), str) and data[k] for k in ("source", "text")):
             raise ValueError("invalid wake receipt")
         key = data.get("wake_id", "")
         notice = cls(data["source"], data["text"], path, key)
+        if verify and (key or re.fullmatch(r"[a-f0-9]{32}\.pending\.json", path.name)):
+            if not isinstance(key, str) or not notice.is_delivered(path.parent):
+                raise ValueError("unverified wake")
+            return notice
         if key:
             receipt = _receipt(path.parent, key)
             if path.name != f"{key}.pending.json":

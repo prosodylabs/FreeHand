@@ -44,6 +44,7 @@ class SummaryRequest:
         object.__setattr__(self, "prompt", SYSTEM)
         object.__setattr__(self, "tools", [])
         object.__setattr__(self, "coordinator_context", None)  # Summarisation is not a project turn.
+        object.__setattr__(self, "mission_check", None)
         object.__setattr__(self, "request_ends", [])
 
     def __getattr__(self, name: str) -> Any:

@@ -143,7 +143,7 @@ class SessionContract:
             return dict(project_id=session["project"], ownership_revision=session["revision"])
         return None
 
-    def active_binding(self) -> dict | None:
+    def active_binding(self, *, drained: bool = False) -> dict | None:
         """Read-only: never enrol, open a ledger or settle work just to assemble a request."""
         with self.lock:
             if self.db is None or self.recovery:
@@ -152,6 +152,9 @@ class SessionContract:
                 path = self.root / "ledger.sqlite3"
                 if (self.root.is_symlink() or self.root.parent.is_symlink() or path.is_symlink()
                         or not os.path.samestat(path.stat(), self._ledger_identity)):
+                    return None
+                if drained and self.db.execute(
+                        "SELECT 1 FROM inputs WHERE state IN ('delivered','claimed') LIMIT 1").fetchone():
                     return None
                 row = self._session()
                 if row and row["sid"] == self.sid and not row["paused"]:

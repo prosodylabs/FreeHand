@@ -112,7 +112,7 @@ def astra_request(agent: Any, token: str) -> dict:
     view = compaction.SummaryRequest(agent)
     view.cfg.update(provider=providers.CHAT, api_base=OPENROUTER, api_key_env=KEY, auth="api_key",
                     model="openai/" + ASTRA, request_extra=None, service_tier=None)
-    view.prompt, view.tools = agent.prompt, agent.tools
+    view.prompt, view.tools = providers.request_prompt(agent), agent.tools
     view.items = providers.responses_to_chat(agent.items)
     reply = providers.Chat().send(view, token, "api_key")
     return {**reply, "output": providers.chat_to_responses([reply["output"]])}
@@ -1207,6 +1207,12 @@ def neon(agent: Any) -> str | None:
         while agent.tools_gate is not None and not agent.tools_gate.wait(0.2):
             agent._check_cancel()
         start = time.monotonic()
+        # Antigravity owns its entire tool loop; the native prompt is our only pre-yield boundary.
+        check = getattr(agent, "mission_check", None)
+        hint = check() if check and continue_from is None else ""
+        if hint:
+            handoff = (handoff + "\n\n" + hint).strip()
+            extra_prefix = (extra_prefix + "\n\n" + hint).strip()
         if transport == "acp":
             if continue_from is not None:
                 blocks = (_midturn_continue_blocks() if continue_reason == "quota"

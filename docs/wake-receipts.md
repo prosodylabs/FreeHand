@@ -14,7 +14,8 @@ JSON CLI exit 3 with matching `offline: true` means the socket could not be conn
 
 The listener retries a missed idle terminal interrupt every five seconds, without inserting text, creating another
 worker, or overriding a pause. A busy terminal queues tracked messages durably for their own turn, except when a
-live Neon ACP stream claims them. Only the session's socket owner restores pending files; a browser tab alone does
+live Neon ACP stream claims them or an [opted-in coordinator](../COORDINATORS.md) batches verified project notices.
+Only the session's socket owner restores pending files; a browser tab alone does
 not initiate model work. Claimed `.unconfirmed.json` files can represent actions already taken and must never be
 replayed automatically. Inspect the transcript before acting. Old listeners need an idle exit and `freehand --resume
 SESSION` to load this protocol; do not start another writer alongside the old one.

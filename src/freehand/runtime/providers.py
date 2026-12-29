@@ -214,6 +214,13 @@ def _text(parts: Any) -> str:
     return "".join(p.get("text", "") for p in parts or [] if isinstance(p, dict) and p.get("type") in ("text", "output_text"))
 
 
+def request_prompt(agent: Any) -> str:
+    """Ephemeral, static guidance on an existing request, never in the saved prompt or history."""
+    check = getattr(agent, "mission_check", None)
+    hint = check() if check else ""
+    return agent.prompt + "\n\n" + hint if hint else agent.prompt
+
+
 IMAGE_REMOVED = "[harness] an attached image was removed because the API rejected it as invalid image data]"
 
 
@@ -341,7 +348,7 @@ class Responses:
         cfg = agent.cfg
         items = [{k: v for k, v in it.items() if k != "id"} if it.get("type") in self.UNSENT_ID and "id" in it else it
                  for it in self.sendable(agent.items)]
-        instructions = agent.prompt
+        instructions = request_prompt(agent)
         context = getattr(agent, "coordinator_context", None)
         if context and cfg["model"] == "gpt-6.3-astra":
             role, hint = context(items)
@@ -405,7 +412,7 @@ class Responses:
     def _after_upgrade(self, agent: Any, body: dict[str, Any]) -> dict[str, Any]:
         # Both handshake paths can overlap a pause, opt-out or ownership change. Recheck just before sending.
         context = getattr(agent, "coordinator_context", None)
-        if context and agent.cfg["model"] == "gpt-6.3-astra":
+        if (context and agent.cfg["model"] == "gpt-6.3-astra") or getattr(agent, "mission_check", None):
             fresh = self.body(agent, agent.meta.get("auth") == "chatgpt")
             if fresh != body:
                 agent.sending(fresh, "input")
@@ -1203,7 +1210,7 @@ class Chat:
         send_reasoning, fill_empty = _chat_sends_reasoning(cfg.get("send_reasoning", "auto"), host, slug, agent.items)
         mistral = host.endswith("mistral.ai") or slug.startswith(_MISTRAL_MODELS)
         id_map: dict[str, str] = {}
-        system_prompt = agent.prompt
+        system_prompt = request_prompt(agent)
         if getattr(agent, "_openrouter", False):
             try:
                 from . import subscriptions as _subs
@@ -1810,7 +1817,8 @@ class Anthropic:
             system and (i + 1 == len(messages) or messages[i + 1].get("role") == "assistant")) else m
             for i, m in enumerate(messages)]
         params: dict[str, Any] = {
-            "model": deployment(model, cfg.get("accounts")), "max_tokens": max_tokens, "system": agent.prompt, "messages": messages,
+            "model": deployment(model, cfg.get("accounts")), "max_tokens": max_tokens,
+            "system": request_prompt(agent), "messages": messages,
             "tools": self.tools(agent.tools), "cache_control": {"type": "ephemeral"},
         }
         effort = str(cfg.get("reasoning_effort") or "medium")
@@ -1953,8 +1961,8 @@ class Copilot(Chat):
                                   "modes, request_extra and max_output_tokens are not supported.")
         if self.bridge is None:
             self.bridge = copilot.Bridge()
-        body = {"model": cfg["model"], "prompt": agent.prompt, "items": agent.items, "tools": agent.tools,
-                "effort": cfg.get("reasoning_effort")}
+        body = {"model": cfg["model"], "prompt": request_prompt(agent), "items": agent.items,
+                "tools": agent.tools, "effort": cfg.get("reasoning_effort")}
         agent.sending(body, "items")
         agent._last_transport = "copilot-sdk"
         agent._resp = self.bridge
