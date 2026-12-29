@@ -888,8 +888,9 @@ class Agent:
         """Messages the running response took in mid-turn: out of the inbox, into the journal where they went in."""
         with self._inbox_lock:
             for text in texts:
+                is_phone = hasattr(text, "request_id")
                 for index, (queued, images) in enumerate(self._inbox):
-                    if queued is text or (not hasattr(queued, "request_id") and queued == text and not images):
+                    if queued is text or (not is_phone and not hasattr(queued, "request_id") and queued == text and not images):
                         del self._inbox[index]
                         break
         for text in texts:
@@ -900,9 +901,10 @@ class Agent:
     def unqueue(self, text: str) -> bool:
         """Take back the latest matching message, unless the live transport may already have it."""
         with self._inbox_lock:
+            is_phone = hasattr(text, "request_id")
             for i in range(len(self._inbox) - 1, -1, -1):
                 queued, images = self._inbox[i]
-                if queued is text or (not hasattr(queued, "request_id") and queued == text):
+                if queued is text or (not is_phone and not hasattr(queued, "request_id") and queued == text):
                     if self._steer is not None and not images:
                         return False
                     del self._inbox[i]

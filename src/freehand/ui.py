@@ -1857,27 +1857,32 @@ class Interactive:
                 self._said = ""
                 messages = data.get("messages") or []
                 phone_match = None
+                for candidate in messages:
+                    if hasattr(candidate, "request_id"):
+                        self._chat_attempted.add(candidate.request_id)
                 for candidate in reversed(messages):
                     if hasattr(candidate, "request_id"):
                         phone_match = next((item for item in self.queued if item is candidate), candidate)
                         break
-                if isinstance(phone_match, _PhoneText):
-                    self._preview_for(phone_match)
+                self._preview_for(phone_match)
         if kind == "delivered":
             with self.queue_lock:
                 candidate = data.get("message")
                 if hasattr(candidate, "request_id"):
                     delivered = next((item for item in self.queued if item is candidate), None)
                 else:
+                    active_display = getattr(self, "_active_drain_display", None)
                     delivered = next((item for item in self.queued
                                       if not isinstance(item, _PhoneText)
+                                      and item is not active_display
                                       and (str(item) == str(data.get("text"))
                                            or self.sent_as.get(item, item) == data.get("text"))), None)
                 self.agent.mission_check = None  # An owner steer supersedes the original scope.
                 self._set_mission_hold(coordinator.limited(data["text"]))
                 if delivered is not None:
                     self.queued = [item for item in self.queued if item is not delivered]
-                    self.sent_as.pop(delivered, None)
+                    if not isinstance(delivered, _PhoneText):
+                        self.sent_as.pop(delivered, None)
                 if isinstance(delivered, _PhoneText) and self._phone_reply is delivered.reply:
                     # Keep the live preview open if steer_continued already bound it.
                     self._commit_chat(delivered, close_reply=False)
@@ -2603,10 +2608,12 @@ class Interactive:
                 self._chat_paused = False
             # Keep phone identity even when the legacy text-only steering transport is in use.
             if self.busy and not self._managed and not self.queues_after_turn:
+                gate = getattr(self.agent, "take_pending_gate", None)
+                blocked_by_tail = callable(gate) and gate() is True
                 has_earlier_image = any(item.images for item in self._chat_pending)
                 self._chat_pending.append(text)
                 self.queued.append(text)
-                if not text.images and not has_earlier_image:
+                if not text.images and not has_earlier_image and not blocked_by_tail:
                     self.agent.queue_message(text)
                 self._revoke_admission()
                 return "queued"
@@ -3058,6 +3065,9 @@ class Interactive:
                     self._chat_acknowledged.pop(request_id, None)
                 else:
                     success = self._release_unsent_chat(request_id) and success
+            for chat in list(self._chat_pending):
+                if chat.request_id in self._chat_attempted and chat.request_id not in self._chat_uncertain:
+                    success = self._record_uncertain_chat(chat) and success
             self._chat_inflight = None
             self._chat_stream_head = None
             for chat in self._chat_pending:
@@ -3439,12 +3449,11 @@ class Interactive:
             finished = False
             previous_gate = getattr(self.agent, "take_pending_gate", None)
             display: str | None = None
-            has_tail = False
+            drain_tail: list[object] = []
+            self._active_drain_display = None
             def should_gate_pending() -> bool:
                 with self.queue_lock:
-                    if not has_tail:
-                        return False
-                    return len(self.queued) > (1 if display is not None else 0)
+                    return any(any(item is tail for item in self.queued) for tail in drain_tail)
             self.agent.take_pending_gate = should_gate_pending
             try:
                 if self._managed:
@@ -3498,16 +3507,26 @@ class Interactive:
                     with self.queue_lock:
                         # UI queued objects are authoritative; runtime copies are only the steering transport.
                         self.agent.take_inbox()
-                        if self.queued:
+                        self._active_drain_display = None
+                        if self.queued and not self._chat_paused:
                             self.agent.mission_check = None
                             self._set_mission_hold(any(coordinator.limited(str(t)) for t in self.queued))
+                            if self._chat_pending:
+                                head = self._chat_pending[0]
+                                if (head.request_id not in self._chat_uncertain
+                                        and head.request_id not in self._chat_committed
+                                        and head.request_id not in self._chat_native
+                                        and head.request_id not in self._chat_owned
+                                        and head.request_id not in self._chat_acknowledged
+                                        and not any(item is head for item in self.queued)):
+                                    self.queued.insert(0, head)
                             next_display = self.queued[0]
                             if isinstance(next_display, _PhoneText):
                                 next_phone = True
                                 message = next_display
                                 attached = next_display.images
                                 self.queued.pop(0)
-                                has_tail = bool(self.queued)
+                                drain_tail = list(self.queued)
                                 self._remove_pending_chat(message.request_id)
                                 self._chat_native.add(message.request_id)
                                 self._phone_reply_acp = False
@@ -3516,15 +3535,34 @@ class Interactive:
                                 display = None
                             else:
                                 display = next_display
-                                has_tail = len(self.queued) > 1
+                                self._active_drain_display = display
+                                drain_tail = list(self.queued[1:])
                                 message = self.sent_as.get(display, display)
                                 attached = []
                         else:
                             message = None
                             display = None
-                            has_tail = False
+                            drain_tail = []
                     if next_display is not None:
-                        self.renderer.user(message if next_phone else next_display)
+                        try:
+                            self.renderer.user(message if next_phone else next_display)
+                        except Exception as exc:  # noqa: BLE001
+                            self.renderer.notice(f"error: {exc!r}", "err")
+                            if next_phone and isinstance(message, _PhoneText):
+                                with self.queue_lock:
+                                    self._chat_native.discard(message.request_id)
+                                    self._chat_pending.appendleft(message)
+                                    self._chat_paused = True
+                                    self._write_chat_record(message, "pending")
+                            break
+                        if next_phone and isinstance(message, _PhoneText) and (
+                                self.stopping or (self._managed or self.agent)._cancel.is_set() is True):
+                            with self.queue_lock:
+                                self._chat_native.discard(message.request_id)
+                                self._chat_pending.appendleft(message)
+                                self._chat_paused = True
+                                self._write_chat_record(message, "pending")
+                            break
                 else:
                     finished = True
             finally:
@@ -3561,6 +3599,7 @@ class Interactive:
                         self._pause_chats()
                         self.renderer.notice("Pending phone chat not sent; review before retrying.", "warn")
                     self.stopping = False
+                    self._active_drain_display = None
                     self.agent.take_pending_gate = previous_gate
                     self.renderer.close_line()
                     self.busy = False
@@ -3654,29 +3693,31 @@ class Interactive:
         """Run one turn (in the working thread). Returns False when the turn was interrupted or failed."""
         if self.wren:
             return self.send_wren(text)
-        self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
-        before = self.agent.meta.get("output_tokens", 0), self.agent.meta.get("model_latency_s", 0)
-        request_id = text.request_id if isinstance(text, _PhoneText) else None
-        text = str(text)  # Keep terminal-only metadata and raw bytes out of stored input text.
-        asked, at, sent = text, len(self.agent.items), time.time()
-
-        def record(commit: str | None) -> None:
-            with self.snap_lock:
-                self.save_messages(self.messages()
-                                   + [{"items": at, "commit": commit, "text": asked[:4000], "time": sent}])
-        # the snapshot of the files is taken while the model is first called: commands wait for it, the model does not
-        ready = self.snaps.checkpoint_async(tui.fit((asked.strip().splitlines() or [""])[0], 80), record,
-                                            lock=self.snap_lock)
-        self._last_snap = ready
-        self.agent.tools_gate = ready
+        ready = None
         parts = []
         try:
+            self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
+            before = self.agent.meta.get("output_tokens", 0), self.agent.meta.get("model_latency_s", 0)
+            request_id = text.request_id if isinstance(text, _PhoneText) else None
+            text = str(text)  # Keep terminal-only metadata and raw bytes out of stored input text.
+            asked, at, sent = text, len(self.agent.items), time.time()
+
+            def record(commit: str | None) -> None:
+                with self.snap_lock:
+                    self.save_messages(self.messages()
+                                       + [{"items": at, "commit": commit, "text": asked[:4000], "time": sent}])
+            # the snapshot of the files is taken while the model is first called: commands wait for it, the model does not
+            ready = self.snaps.checkpoint_async(tui.fit((asked.strip().splitlines() or [""])[0], 80), record,
+                                                lock=self.snap_lock)
+            self._last_snap = ready
+            self.agent.tools_gate = ready
             for _, data in images or []:
                 export.store_image(self.dir, data)
                 parts.append(image_part(data))
         except Exception as exc:  # noqa: BLE001
             self._submit_not_started = True
-            ready.wait()
+            if ready is not None:
+                ready.wait()
             self.agent.tools_gate = None
             self.wait_stage(cut=True)
             self.renderer.settle(finished=False)
