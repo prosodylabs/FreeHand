@@ -447,7 +447,7 @@ class WakeServer:
         if (contract is None or self.chat is None or self.chat.inspect is None
                 or contract.fd < 0 or self._sock is None or self._sock_stat is None):
             return False
-        if contract.root.exists() and not contract._ledger_healthy():
+        if (contract.db is not None or contract.root.exists()) and not contract._ledger_healthy():
             return False
         return self._generation() is not None
 
@@ -559,6 +559,10 @@ class WakeServer:
                     return {"ok": False, "error": "duplicate"}
                 if time.time() >= expected["expires_at"]:
                     return {"ok": False, "error": "expired"}
+                # Commit ledger admission BEFORE making the note dispatchable or restart-recoverable.
+                with contract.db:
+                    contract._event("guarded_note_admitted", key)
+                    contract._bump_epoch()
                 self._on_wake({"source": "athena:project", "text": text, "wake_id": key})
                 if not receipt.is_file() or receipt.is_symlink() or receipt.stat().st_size > 4096:
                     return {"ok": False, "error": "unavailable"}
@@ -569,9 +573,6 @@ class WakeServer:
                         or saved.get("digest") != _digest("athena:project", text)
                         or saved.get("state") != "delivered"):
                     return {"ok": False, "error": "unavailable"}
-                with contract.db:
-                    contract._event("guarded_note_admitted", key)
-                    contract._bump_epoch()
                 return {"ok": True, "status": "delivered", "wake_id": key, "session_id": self.session_dir.name}
             except Exception:  # noqa: BLE001
                 return {"ok": False, "error": "unavailable"}

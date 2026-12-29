@@ -1071,7 +1071,12 @@ class Agent:
         before = self.saved_len
         old = self.items[:before]
         self.trace.edit(self.meta["turn"], when, old, items)
-        self.items = items + tail
+        merged = items + tail
+        # Preserve live unaccepted inputs (e.g. batched wakes) across a second editor save/reload.
+        for inp in getattr(self, "_turn_inputs", ()):
+            if not any(existing == inp for existing in merged):
+                merged.append(inp)
+        self.items = merged
         self.transcript_sha = sha(raw)
         self.edited_pending = True
         self.meta["transcript_edits"] += 1

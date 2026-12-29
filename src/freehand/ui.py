@@ -1789,6 +1789,8 @@ class Interactive:
         hooks.attach(self.agent, session_dir, self.cwd)
         self.resumed = bool(self.agent.start())
         self._mission_hold = bool(self.agent.meta.get("mission_hold", False))
+        saved_result = self.agent.meta.get("last_turn_result") if isinstance(self.agent.meta, dict) else None
+        self._last_result = saved_result if saved_result in ("completed", "failed") else None
         self.model_menu = connections.model_menu()
         self.fresh = not self.resumed or not self.agent.items
         self.renderer.workdir = Path(self.agent.cfg.get("workdir") or self.cwd)
@@ -2078,7 +2080,8 @@ class Interactive:
         area = tui.InputArea(self, commands=COMMANDS, files=inputs.FileIndex(self.cwd),
                              history=inputs.ProjectHistory(str(auth.home() / "history"), self.cwd), style=self.style,
                              needs_arg=NEEDS_ARG, input=self.pt_input, output=self.pt_output, log=self.log,
-                             vim=settings.get("editor_mode") == "vim")
+                             vim=settings.get("editor_mode") == "vim",
+                             on_draft_change=self._revoke_admission)
         kind = settings.get("context_bar")
         area.bar_kind = kind if kind in meter.KINDS else "wide"
         return area
@@ -2468,7 +2471,8 @@ class Interactive:
             server = self._wake_server = wake.WakeServer(
                 self.dir, receive, self._recover_wakes, on_chat=lambda text: self._on_chat(server, text),
                 inspect=inspect, queue_lock=self.queue_lock, notify=self._recover_wakes, interrupt=request_interrupt,
-                get_model=get_model, set_model=set_model)
+                get_model=get_model, set_model=set_model,
+                admission_check=lambda req: not self._mission_hold)
             if not server.start():
                 return  # Only the socket owner may recover pending receipts.
             directory = self.dir / ".state" / "wakes"
@@ -2858,6 +2862,7 @@ class Interactive:
         with self.queue_lock:
             self._wake_paused = False
             self.busy, self.stopping, self.quit_requested = True, False, False
+            self._revoke_admission()
             self._arm_mission_check(self._managed or self.agent, text, project_wake)
         self.turns_started += 1
         self.turn_t0 = time.time()
@@ -2908,6 +2913,13 @@ class Interactive:
                     if contract_turn:
                         contract.finish(contract_turn, finished)
                     self._last_result = "completed" if finished else "failed"
+                    if isinstance(self.agent.meta, dict):
+                        self.agent.meta["last_turn_result"] = self._last_result
+                        try:
+                            self.agent.save_meta()
+                        except OSError:
+                            pass
+                    self._revoke_admission()
                     (self._managed or self.agent).mission_check = None
                     self._managed = None
                     self._tools = 0

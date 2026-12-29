@@ -836,8 +836,10 @@ class InputArea:
 
     def __init__(self, host: Host, *, commands: dict[str, str], files: Any, history: History, style: Any,
                  needs_arg: set[str] = frozenset(), input: Any = None, output: Any = None,
-                 log: "ScreenLog | None" = None, vim: bool = False) -> None:
+                 log: "ScreenLog | None" = None, vim: bool = False,
+                 on_draft_change: Any = None) -> None:
         self.host, self.commands, self.files, self.needs_arg = host, commands, files, needs_arg
+        self._on_draft_change = on_draft_change
         self.buffer = InputBuffer(history=history, multiline=True, on_text_changed=lambda _: self._text_changed())
         self.find = Buffer(multiline=False, on_text_changed=lambda _: self._find_changed())   # Ctrl-F's query
         self.finding: str | None = None        # Ctrl-F: "typing" the query, or "moving" between its matches
@@ -1044,6 +1046,8 @@ class InputArea:
     def _text_changed(self) -> None:
         self.menu_closed = False
         self.help = False
+        if self._on_draft_change is not None:
+            self._on_draft_change()
         self.menu, self.menu_at = self._suggest(self.buffer.document.text_before_cursor), 0
 
     def _suggest(self, before: str) -> list[tuple[str, str, str]]:
