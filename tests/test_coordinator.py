@@ -288,3 +288,54 @@ def test_same_call_retry_and_bad_notice(terminal):
             app.busy = False
             app._wake_pending.clear()
             notice.pending.unlink()
+
+
+@pytest.mark.parametrize('revoke', ['pause', 'unlink', 'advance', 'ledger', 'unchanged'])
+def test_recheck_before_first_frame(terminal, monkeypatch, revoke):
+    from freehand.runtime import providers
+    drv, _ = terminal([])
+    app = drv.app
+    control(app, 'enrol', brief='fixture')
+    path = enable(app)
+    a = app.agent
+    a.items = [call('bash', 1, command='true', description='Fixture', timeout_s=2),
+               a.provider.tool_result('call_bash_1', 'ok')]
+    notice = wake.Notice('project:worker-done', 'Private result', wake_id='a' * 32).save(app.dir / '.state/wakes')
+    sent = []
+
+    class Channel:
+        def __init__(self, *args, **kwargs):
+            if revoke == 'unlink':
+                path.unlink()
+            elif revoke == 'pause':
+                control(app, 'pause')
+            elif revoke == 'advance':
+                control(app, 'advance_binding', new_revision=4)
+            elif revoke == 'ledger':
+                ledger = app.dir / '.state/session-contract/ledger.sqlite3'
+                ledger.rename(ledger.with_suffix('.moved'))
+
+        def send_json(self, request):
+            sent.append(request)
+
+        def recv_json(self):
+            return dict(type='response.completed', response={'status': 'completed', 'output': []})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(providers._wsclient(), 'WebSocket', Channel)
+    monkeypatch.setattr(a.provider, 'steerable', lambda _: True)
+    with app.queue_lock:
+        app.busy = True
+        app._wake_pending.append(notice)
+        try:
+            a.provider.send(a, None, 'none')
+            assert len(sent) == 1 and sent[0]['type'] == 'response.create'
+            assert (ROLE in sent[0]['instructions']) == (revoke == 'unchanged')
+            assert (HINT in str(sent)) == (revoke == 'unchanged')
+            assert 'Private result' not in str(sent) and notice.is_delivered(app.dir / '.state/wakes')
+        finally:
+            app.busy = False
+            app._wake_pending.clear()
+            notice.pending.unlink()

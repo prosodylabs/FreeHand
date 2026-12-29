@@ -392,12 +392,7 @@ class Responses:
                 agent._check_cancel()
                 # Corporate proxies or firewalls often block WebSocket upgrades or direct TCP; fall back to HTTP SSE.
                 agent.fallback_http(f"WebSocket connection failed ({exc}).")
-            # The failed upgrade may overlap a pause, opt-out or ownership transfer.
-            if getattr(agent, "coordinator_context", None) and cfg["model"] == "gpt-6.3-astra":
-                fresh = self.body(agent, kind == "chatgpt")
-                if fresh != body:
-                    body = fresh
-                    agent.sending(body, "input")
+            body = self._after_upgrade(agent, body)
         agent._last_transport = "http"
         agent._response_started = False
         out = _post(agent, url, headers, body, lambda resp: read_stream(resp, agent._on_stream))
@@ -406,6 +401,16 @@ class Responses:
         return check_json_reply(out, lambda d: d.get("status") in ("completed", "incomplete")
                                 and isinstance(d.get("output", []), list))
 
+
+    def _after_upgrade(self, agent: Any, body: dict[str, Any]) -> dict[str, Any]:
+        # Both handshake paths can overlap a pause, opt-out or ownership change. Recheck just before sending.
+        context = getattr(agent, "coordinator_context", None)
+        if context and agent.cfg["model"] == "gpt-6.3-astra":
+            fresh = self.body(agent, agent.meta.get("auth") == "chatgpt")
+            if fresh != body:
+                agent.sending(fresh, "input")
+                return fresh
+        return body
 
     def steerable(self, agent: Any) -> bool:
         """Whether this call goes over the WebSocket mode, where a message typed while the model works steers the
@@ -437,8 +442,6 @@ class Responses:
             ws = ws_mod.WebSocket("ws" + url[len("http"):] if url.startswith("http") else url, headers,
                                   timeout=response_timeout(agent), on_socket=tracker.track)
             agent._response_started = True
-            request = {k: v for k, v in body.items() if k not in ("stream", "background")}
-            request["type"] = "response.create"
             lock = threading.Lock()
             state: dict[str, Any] = {"current": None, "pending": [], "accepted": [], "early": [], "open": True}
 
@@ -468,6 +471,9 @@ class Responses:
             watch = _StallWatch(tracker, stall_timeout(agent))     # recv_json answers pings without returning
             try:
                 agent._steer = steer                          # before the request: a message typed at once is not lost
+                body = self._after_upgrade(agent, body)
+                request = {k: v for k, v in body.items() if k not in ("stream", "background")}
+                request["type"] = "response.create"
                 ws.send_json(request)
                 watch.start()
                 while True:
