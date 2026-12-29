@@ -1868,19 +1868,29 @@ class Interactive:
         if kind == "delivered":
             with self.queue_lock:
                 candidate = data.get("message")
+                delivered = None
+                delivered_idx = -1
                 if hasattr(candidate, "request_id"):
-                    delivered = next((item for item in self.queued if item is candidate), None)
+                    for idx, item in enumerate(self.queued):
+                        if item is candidate:
+                            delivered = item
+                            delivered_idx = idx
+                            break
                 else:
                     active_display = getattr(self, "_active_drain_display", None)
-                    delivered = next((item for item in self.queued
-                                      if not isinstance(item, _PhoneText)
-                                      and item is not active_display
-                                      and (str(item) == str(data.get("text"))
-                                           or self.sent_as.get(item, item) == data.get("text"))), None)
+                    for idx, item in enumerate(self.queued):
+                        if idx == 0 and active_display is not None and item is active_display:
+                            continue
+                        if (not isinstance(item, _PhoneText)
+                                and (str(item) == str(data.get("text"))
+                                     or self.sent_as.get(item, item) == data.get("text"))):
+                            delivered = item
+                            delivered_idx = idx
+                            break
                 self.agent.mission_check = None  # An owner steer supersedes the original scope.
                 self._set_mission_hold(coordinator.limited(data["text"]))
                 if delivered is not None:
-                    self.queued = [item for item in self.queued if item is not delivered]
+                    self.queued.pop(delivered_idx)
                     if not isinstance(delivered, _PhoneText):
                         self.sent_as.pop(delivered, None)
                 if isinstance(delivered, _PhoneText) and self._phone_reply is delivered.reply:
@@ -2339,7 +2349,19 @@ class Interactive:
                     pending_wake = self._wake_pending.popleft() if not chat and self._wake_ready() else None
                 if chat is not None:
                     self.prefill = prefill
-                    self.renderer.user(chat, [label for label, _ in chat.images])
+                    try:
+                        self.renderer.user(chat, [label for label, _ in chat.images])
+                    except Exception as exc:  # noqa: BLE001
+                        with self.queue_lock:
+                            self._chat_native.discard(chat.request_id)
+                            self._chat_pending.appendleft(chat)
+                            self._chat_paused = True
+                            self._write_chat_record(chat, "pending")
+                        try:
+                            self.renderer.notice(f"error: {exc!r}", "err")
+                        except Exception:  # noqa: BLE001
+                            pass
+                        continue
                     self.start_turn(chat, chat.images)
                     continue
                 if pending_wake is not None:
@@ -2610,14 +2632,28 @@ class Interactive:
             if self.busy and not self._managed and not self.queues_after_turn:
                 gate = getattr(self.agent, "take_pending_gate", None)
                 blocked_by_tail = callable(gate) and gate() is True
+                has_pending_only = any(not any(item is p for item in self.queued) for p in self._chat_pending)
                 has_earlier_image = any(item.images for item in self._chat_pending)
-                self._chat_pending.append(text)
-                self.queued.append(text)
-                if not text.images and not has_earlier_image and not blocked_by_tail:
-                    self.agent.queue_message(text)
+                after = getattr(self, "_chat_after_queued", None)
+                if after is None:
+                    after = {}
+                    self._chat_after_queued = after
+                if has_pending_only:
+                    after[text.request_id] = list(self.queued)
+                    self._chat_pending.append(text)
+                else:
+                    self._chat_pending.append(text)
+                    self.queued.append(text)
+                    if not text.images and not has_earlier_image and not blocked_by_tail:
+                        self.agent.queue_message(text)
                 self._revoke_admission()
                 return "queued"
             if self._is_acp() and self.busy and not self._managed:
+                after = getattr(self, "_chat_after_queued", None)
+                if after is None:
+                    after = {}
+                    self._chat_after_queued = after
+                after[text.request_id] = list(self.queued)
                 self._chat_pending.append(text)
                 self._revoke_admission()
                 return "queued"
@@ -2940,6 +2976,9 @@ class Interactive:
             self._chat_native.discard(chat.request_id)
             self._chat_uncertain.add(chat.request_id)
             self._chat_known.add(chat.request_id)
+            after = getattr(self, "_chat_after_queued", None)
+            if after is not None:
+                after.pop(chat.request_id, None)
             self.queued = [item for item in self.queued
                            if not (isinstance(item, _PhoneText) and item.request_id == chat.request_id)]
             chat.reply.close()
@@ -3075,10 +3114,13 @@ class Interactive:
             if self._chat_pending or self._chat_owned:
                 self._chat_paused = True
                 success = self._persist_pending_chats() and success
-                if success:
-                    self.renderer.notice(f"Pending phone chats preserved ({reason}); use an explicit owner turn to resume.", "warn")
-                else:
-                    self.renderer.notice("Phone chats remain in memory, but could not all be preserved on disk.", "err")
+                try:
+                    if success:
+                        self.renderer.notice(f"Pending phone chats preserved ({reason}); use an explicit owner turn to resume.", "warn")
+                    else:
+                        self.renderer.notice("Phone chats remain in memory, but could not all be preserved on disk.", "err")
+                except OSError:
+                    pass
             return success
 
     def _commit_chat(self, chat: _PhoneText, *, close_reply: bool = True) -> bool:
@@ -3094,6 +3136,9 @@ class Interactive:
             self._chat_settled.pop(chat.request_id, None)
             self._chat_uncertain.discard(chat.request_id)
             self._chat_native.discard(chat.request_id)
+            after = getattr(self, "_chat_after_queued", None)
+            if after is not None:
+                after.pop(chat.request_id, None)
             self._chat_quarantined = deque(item for item in self._chat_quarantined
                                            if item.request_id != chat.request_id)
             while self._chat_quarantined and len(self._chat_pending) + len(self._chat_owned) < 32:
@@ -3513,7 +3558,11 @@ class Interactive:
                             self._set_mission_hold(any(coordinator.limited(str(t)) for t in self.queued))
                             if self._chat_pending:
                                 head = self._chat_pending[0]
-                                if (head.request_id not in self._chat_uncertain
+                                after = getattr(self, "_chat_after_queued", None) or {}
+                                blocked_by = after.get(head.request_id, ())
+                                ahead_waiting = any(any(item is b for item in self.queued) for b in blocked_by)
+                                if (not ahead_waiting
+                                        and head.request_id not in self._chat_uncertain
                                         and head.request_id not in self._chat_committed
                                         and head.request_id not in self._chat_native
                                         and head.request_id not in self._chat_owned
@@ -3547,13 +3596,16 @@ class Interactive:
                         try:
                             self.renderer.user(message if next_phone else next_display)
                         except Exception as exc:  # noqa: BLE001
-                            self.renderer.notice(f"error: {exc!r}", "err")
                             if next_phone and isinstance(message, _PhoneText):
                                 with self.queue_lock:
                                     self._chat_native.discard(message.request_id)
                                     self._chat_pending.appendleft(message)
                                     self._chat_paused = True
                                     self._write_chat_record(message, "pending")
+                            try:
+                                self.renderer.notice(f"error: {exc!r}", "err")
+                            except Exception:  # noqa: BLE001
+                                pass
                             break
                         if next_phone and isinstance(message, _PhoneText) and (
                                 self.stopping or (self._managed or self.agent)._cancel.is_set() is True):
@@ -3597,11 +3649,17 @@ class Interactive:
                         self._revoke_admission()
                     if (self.stopping or not finished) and self._chat_pending:
                         self._pause_chats()
-                        self.renderer.notice("Pending phone chat not sent; review before retrying.", "warn")
+                        try:
+                            self.renderer.notice("Pending phone chat not sent; review before retrying.", "warn")
+                        except OSError:
+                            pass
                     self.stopping = False
                     self._active_drain_display = None
                     self.agent.take_pending_gate = previous_gate
-                    self.renderer.close_line()
+                    try:
+                        self.renderer.close_line()
+                    except OSError:
+                        pass
                     self.busy = False
                     if self.prompt is not None and (self._wake_ready() or self._chat_ready() or self._contract_ready()):
                         # The next read will redraw. Invalidating the closing prompt races its event loop.
@@ -3722,6 +3780,14 @@ class Interactive:
             self.wait_stage(cut=True)
             self.renderer.settle(finished=False)
             self.renderer.close_turn(Text(f"error: {exc!r}", style="err"))
+            return False
+        if (self._managed or self.agent)._cancel.is_set() is True:
+            self._submit_not_started = True
+            if ready is not None:
+                ready.wait()
+            self.agent.tools_gate = None
+            self.wait_stage(cut=True)
+            self.renderer.settle(finished=False)
             return False
         if self.fresh:
             neon_acp = (subscriptions.route(self.agent.cfg) == "neon"
