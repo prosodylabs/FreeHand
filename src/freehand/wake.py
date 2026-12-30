@@ -11,17 +11,20 @@ deliver side-chain events directly into that running session:
 """
 from __future__ import annotations
 
+import atexit
 import errno
 import hashlib
 import json
 import math
 import re
 import os
+import signal
 import socket
 import stat
 import tempfile
 import threading
 import time
+import weakref
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -33,6 +36,78 @@ from freehand.session_contract import CAPABILITIES, SessionContract
 
 WAKE_SOCK_NAME = "wake.sock"
 RECOVERY_SECONDS = 0.5
+
+_CLEANUP_LOCK = threading.Lock()
+_LIVE_WAKE_SERVERS: tuple[weakref.ReferenceType["WakeServer"], ...] = ()
+_ATEXIT_REGISTERED = False
+_INSTALLED_SIGNALS: dict[int, Any] = {}
+
+
+def _unlink_all_live_wake_servers() -> None:
+    for server_ref in _LIVE_WAKE_SERVERS:
+        srv = server_ref()
+        if srv is not None:
+            srv._unlink_owned()
+
+
+def _shared_signal_handler(signum: int, frame: Any) -> None:
+    try:
+        _unlink_all_live_wake_servers()
+    finally:
+        try:
+            signal.signal(signum, signal.SIG_DFL)
+        except (OSError, ValueError):
+            pass
+        os.kill(os.getpid(), signum)
+
+
+def _live_server_refs() -> tuple[weakref.ReferenceType["WakeServer"], ...]:
+    return tuple(ref for ref in _LIVE_WAKE_SERVERS if ref() is not None)
+
+
+def _publish_live_server_refs(srv: "WakeServer", *, register: bool) -> None:
+    global _LIVE_WAKE_SERVERS
+    refs = [ref for ref in _live_server_refs() if ref() is not srv]
+    if register:
+        refs.append(weakref.ref(srv))
+    # The caller holds the writer lock; signal cleanup only reads this immutable tuple.
+    _LIVE_WAKE_SERVERS = tuple(refs)
+
+
+def _register_live_server(srv: "WakeServer") -> None:
+    global _ATEXIT_REGISTERED
+    with _CLEANUP_LOCK:
+        _publish_live_server_refs(srv, register=True)
+        if not _ATEXIT_REGISTERED:
+            atexit.register(_unlink_all_live_wake_servers)
+            _ATEXIT_REGISTERED = True
+        if threading.current_thread() is not threading.main_thread():
+            return
+        for sig_name in ("SIGTERM", "SIGHUP"):
+            sig = getattr(signal, sig_name, None)
+            if sig is None or sig in _INSTALLED_SIGNALS:
+                continue
+            try:
+                # Only wrap default terminating dispositions; never unlink on SIG_IGN or custom returning handlers.
+                if signal.getsignal(sig) == signal.SIG_DFL:
+                    signal.signal(sig, _shared_signal_handler)
+                    _INSTALLED_SIGNALS[sig] = _shared_signal_handler
+            except (OSError, ValueError):
+                continue
+
+
+def _unregister_live_server(srv: "WakeServer") -> None:
+    with _CLEANUP_LOCK:
+        _publish_live_server_refs(srv, register=False)
+        if _live_server_refs() or threading.current_thread() is not threading.main_thread():
+            return
+        for sig, handler in list(_INSTALLED_SIGNALS.items()):
+            try:
+                if signal.getsignal(sig) is handler:
+                    signal.signal(sig, signal.SIG_DFL)
+            except (OSError, ValueError):
+                pass
+        _INSTALLED_SIGNALS.clear()
 MAX_PAYLOAD_BYTES = 256 * 1024
 
 
@@ -290,11 +365,14 @@ class WakeServer:
                      if on_chat and phonechat.enabled() else None)
         self.contract: SessionContract | None = None
         self._sock_stat: os.stat_result | None = None
+        self._bound_pid: int | None = None
         self._options = dict(lock=queue_lock, notify=notify, interrupt=interrupt,
                              get_model=get_model, set_model=set_model, on_resume=on_resume)
         self._stop = threading.Event()
         self._sock: socket.socket | None = None
+        self._sock_stat: os.stat_result | None = None
         self._thread: threading.Thread | None = None
+        self._close_lock = threading.Lock()
 
     def start(self) -> bool:
         if not hasattr(socket, "AF_UNIX"):
@@ -327,6 +405,7 @@ class WakeServer:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             sock.bind(str(self.path))
+            self._bound_pid = os.getpid()
             os.chmod(self.path, 0o600)
             sock.listen(8)
             sock.settimeout(0.5)
@@ -335,9 +414,31 @@ class WakeServer:
             sock.close()
             return False
         self._sock = sock
+        _register_live_server(self)
         self._thread = threading.Thread(target=self._serve, name=f"freehand-wake-{self.session_dir.name}", daemon=True)
         self._thread.start()
         return True
+
+    def _unlink_owned(self) -> None:
+        """Unlink wake.sock only if it still matches the exact inode bound by this listener.
+
+        Note: POSIX has no atomic unlink-by-inode syscall for AF_UNIX sockets; callers must
+        not replace a bound session socket concurrently with listener shutdown.
+        """
+        if os.getpid() != self._bound_pid:
+            return
+        expected = self._sock_stat
+        if expected is None:
+            return
+        try:
+            current = self.path.lstat()
+        except OSError:
+            return
+        if current.st_dev == expected.st_dev and current.st_ino == expected.st_ino:
+            try:
+                self.path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _serve(self) -> None:
         assert self._sock is not None
@@ -603,27 +704,30 @@ class WakeServer:
             pass
 
     def close(self) -> None:
-        if self._sock is None:  # Another terminal may already own the listener for this session.
-            return
-        self._stop.set()
-        try:
-            self._sock.close()
-        except OSError:
-            pass
-        if self._thread is not None:
-            self._thread.join(timeout=3.0)
-            self._thread = None
-        self._sock = None
-        self._sock_stat = None
-        if self.chat and self.chat.latest:
-            self.chat.latest[1].close()
-        try:
-            self.path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        if self.contract:
-            self.contract.revoke_admission()
-            self.contract.close()
+        with self._close_lock:
+            if self._sock is None:  # Another terminal may already own the listener for this session.
+                _unregister_live_server(self)
+                return
+            self._stop.set()
+            try:
+                try:
+                    self._sock.close()
+                except OSError:
+                    pass
+                if self._thread is not None:
+                    self._thread.join(timeout=3.0)
+                    self._thread = None
+                if self.chat and self.chat.latest:
+                    self.chat.latest[1].close()
+            finally:
+                self._unlink_owned()
+                self._sock = None
+                self._sock_stat = None
+                self._bound_pid = None
+                _unregister_live_server(self)
+                if self.contract:
+                    self.contract.revoke_admission()
+                    self.contract.close()
 
 
 def _rpc(session_dir: Path, payload: dict[str, Any], *, timeout: float = 5.0) -> dict[str, Any]:
