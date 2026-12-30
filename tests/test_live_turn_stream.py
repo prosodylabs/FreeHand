@@ -433,3 +433,243 @@ def test_acp_disconnect_and_failed_flush_preserves_protocol_error_and_cancel(tmp
     assert caught.value.disconnected
     assert caught.value.conversation_id == "cid"
     assert any(message.get("method") == "session/cancel" for message in sent)
+
+
+def _utf16(value):
+    return len(value.encode("utf-16-le")) // 2
+
+
+def test_live_unicode_and_encoded_json_budgets(tmp_path):
+    publisher = LiveTurn(tmp_path)
+    publisher.start("request")
+    publisher.text("🦉" * 12500)
+    publisher._flush()
+    raw = publisher.path.read_bytes()
+    data = json.loads(raw)
+    assert len(raw) <= 65536
+    assert _utf16(data["text"]) == 24000
+    assert data["text"] == "🦉" * 12000
+    publisher.text("界" * 24000)
+    publisher._flush()
+    raw = publisher.path.read_bytes()
+    data = json.loads(raw)
+    assert len(raw) <= 65536
+    assert _utf16(data["text"]) <= 24000
+    assert data["text"]
+    publisher.progress("🦉" * 125 + ".", complete=True)
+    publisher._flush()
+    data = json.loads(publisher.path.read_bytes())
+    assert len(raw) <= 65536
+    assert all(_utf16(item) <= 240 for item in data["progress"])
+    assert data["progress"] == []
+    publisher.finish()
+
+
+def test_live_progress_preserves_chunks_filenames_decimals_and_whole_units(tmp_path):
+    publisher = LiveTurn(tmp_path)
+    publisher.start("request")
+    for chunk in ("Check", "ing the re", "sults. Read config", ".json then run tests. Reviewing 3", ".14 seconds."):
+        publisher.progress(chunk)
+    publisher._flush()
+    data = json.loads(publisher.path.read_bytes())
+    assert data["progress"] == ["Checking the results.", "Read config.json then run tests.",
+                                "Reviewing 3.14 seconds."]
+    publisher.progress("x" * 250 + ".", complete=True)
+    publisher._flush()
+    assert json.loads(publisher.path.read_bytes())["progress"] == data["progress"]
+    publisher.finish()
+
+
+def test_live_owner_sequence_and_clock_are_fail_closed(tmp_path):
+    with pytest.raises(ValueError):
+        LiveTurn(tmp_path, session_id="wrong")
+    publisher = LiveTurn(tmp_path)
+    assert publisher.session_id == tmp_path.resolve().name
+    (tmp_path / ".state").mkdir()
+    (tmp_path / ".state/live.seq").write_text(str(9007199254740991))
+    exhausted = LiveTurn(tmp_path)
+    exhausted.start()
+    assert isinstance(exhausted.last_error, OverflowError)
+    assert not (tmp_path / ".state/live.json").exists()
+    clock = [100.0, 99.0, float("nan")]
+    timed = LiveTurn(tmp_path.parent / "timed", clock=lambda: clock.pop(0))
+    timed.start()
+    timed.text("one", force=True)
+    data = json.loads(timed.path.read_bytes())
+    assert data["updated_at"] >= data["started_at"]
+    timed.finish()
+
+
+def test_live_successful_retry_and_failed_initial_write_do_not_overwrite_newer_turn(tmp_path, monkeypatch):
+    publisher = LiveTurn(tmp_path)
+    publisher.start("A")
+    original = __import__("os").replace
+    calls = [0]
+    def transient(source, destination):
+        calls[0] += 1
+        if calls[0] == 1:
+            raise OSError("first replace failed")
+        return original(source, destination)
+    monkeypatch.setattr("freehand.runtime.live_turn.os.replace", transient)
+    publisher.finish()
+    assert publisher.last_error is None
+    assert publisher._seq == publisher._last_published_seq
+    assert not publisher._dirty
+    assert json.loads(publisher.path.read_bytes())["active"] is False
+
+
+def test_live_failed_initial_write_cannot_overwrite_newer_publisher(tmp_path, monkeypatch):
+    first = LiveTurn(tmp_path)
+    second = LiveTurn(tmp_path)
+    original = __import__("os").replace
+    calls = [0]
+    def fail_first(source, destination):
+        calls[0] += 1
+        if calls[0] == 1:
+            raise OSError("A initial write failed")
+        return original(source, destination)
+    monkeypatch.setattr("freehand.runtime.live_turn.os.replace", fail_first)
+    first.start("A")
+    assert first.last_error is not None and not first.path.exists()
+    second.start("B")
+    assert json.loads(first.path.read_bytes())["request_id"] == "B"
+    first.finish()
+    assert json.loads(first.path.read_bytes())["request_id"] == "B"
+    assert json.loads(first.path.read_bytes())["active"] is True
+    second.finish()
+
+
+def test_acp_post_dispatch_keyerror_preserves_evidence_and_never_fresh_fallback(tmp_path, monkeypatch):
+    from freehand.runtime import neon_acp, subscriptions
+    from test_subscriptions import routed
+
+    owner = routed(tmp_path, monkeypatch, "neon", agy_transport="acp", agy_homes=[str(tmp_path)],
+                   reasoning_effort="xhigh", mid_turn_steering=True, openrouter_credits=False)
+    owner.take_acp_chat = Mock(side_effect=KeyError("chat missing"))
+    client = _acp_client(tmp_path, [
+        _acp_update("tool_call", toolCallId="edit-1", kind="edit", title="Edit", status="completed",
+                    content=[{"type": "diff", "path": "a.py", "oldText": "a", "newText": "b"}]),
+        _acp_update("agent_message_chunk", content={"type": "text", "text": "partial"}),
+        {"id": 1, "result": {"stopReason": "end_turn"}},
+    ])
+    _stub_child(monkeypatch, neon_acp)
+    wire = []
+    client._send = lambda **message: wire.append(message)
+    home = str(tmp_path / "profile")
+    Path(home).mkdir()
+    owner.cfg["agy_homes"] = [home]
+    owner._profile_keys[home] = None
+    owner.items.append({"role": "user", "content": "do it"})
+    owner.meta["antigravity"] = {"id": "cid", "home": home, "len": 1,
+                                 "prefix": subscriptions._fingerprint(owner, home, owner.items[:-1])}
+    monkeypatch.setattr(subscriptions, "login_status", lambda home: (True, None))
+    monkeypatch.setattr(subscriptions, "select_profile", lambda *args, **kwargs: (home, None))
+    monkeypatch.setattr(subscriptions, "_acp", lambda *args, **kwargs: client.prompt(owner, args[5]))
+    monkeypatch.setattr(subscriptions, "_has_agy_conversation_db", lambda *args: False)
+    monkeypatch.setattr(subscriptions, "_agy_db_stamp", lambda *args: None)
+    monkeypatch.setattr(neon_acp, "close", lambda agent: None)
+    owner.submit("do it")
+    prompts = [m for m in wire if m.get("method") == "session/prompt"]
+    assert len(prompts) == 1
+    assert not any(m.get("method") == "session/new" for m in wire)
+
+
+def test_acp_cancelled_result_failed_append_preserves_partial_and_persistence_error(tmp_path, monkeypatch):
+    from freehand.runtime import agent as runtime_agent, neon_acp
+
+    owner = runtime_agent.Agent(tmp_path)
+    owner.observe("model_call", turn=1)
+    client = _acp_client(tmp_path, [
+        _acp_update("tool_call", toolCallId="read-1", kind="read", title="Read", status="completed"),
+        _acp_update("agent_message_chunk", content={"type": "text", "text": "done"}),
+        {"id": 1, "result": {"stopReason": "cancelled"}},
+    ])
+    _stub_child(monkeypatch, neon_acp)
+    monkeypatch.setattr(owner, "journal", Mock(side_effect=OSError("append failed")))
+    with pytest.raises(neon_acp.ProtocolError) as caught:
+        client.prompt(owner, [{"type": "text", "text": "test"}])
+    assert caught.value.partial_text == "done"
+    assert caught.value.conversation_id == "cid"
+    assert caught.value.mutated
+    assert "journal" in str(caught.value)
+    assert any(call.kwargs.get("method") == "session/cancel" for call in client._send.call_args_list)
+
+
+def test_acp_end_turn_journal_error_retains_partial_text(tmp_path, monkeypatch):
+    from freehand.runtime import agent as runtime_agent, neon_acp
+
+    owner = runtime_agent.Agent(tmp_path)
+    owner.observe("model_call", turn=1)
+    client = _acp_client(tmp_path, [
+        _acp_update("tool_call", toolCallId="read-1", kind="read", title="Read", status="completed"),
+        _acp_update("agent_message_chunk", content={"type": "text", "text": "done"}),
+        {"id": 1, "result": {"stopReason": "end_turn"}},
+    ])
+    _stub_child(monkeypatch, neon_acp)
+    monkeypatch.setattr(owner, "journal", Mock(side_effect=OSError("append failed")))
+    with pytest.raises(neon_acp.ProtocolError) as caught:
+        client.prompt(owner, [{"type": "text", "text": "test"}])
+    assert caught.value.partial_text == "done"
+    assert caught.value.prompt_dispatched
+    assert caught.value.conversation_id == "cid"
+
+
+def test_legacy_tool_replay_has_no_identity_dedup(tmp_path):
+    from freehand.runtime import agent as runtime_agent, subscriptions
+
+    owner = runtime_agent.Agent(tmp_path)
+    tool = {"title": "Tool", "tool_kind": "other", "status": "completed"}
+    subscriptions._record_agy_tools(owner, [tool] * 2)
+    for _ in range(100):
+        subscriptions._record_agy_tools(owner, [{"title": "Tool", "tool_kind": "other", "status": "completed"}])
+    rows = [json.loads(line) for line in (tmp_path / "log/journal.jsonl").read_text().splitlines()]
+    assert len([row for row in rows if row["kind"] == "agy_tool"]) == 102
+
+
+def test_acp_disconnect_persists_in_progress_tool_without_masking_protocol_error(tmp_path, monkeypatch):
+    from freehand.runtime import agent as runtime_agent, neon_acp
+
+    owner = runtime_agent.Agent(tmp_path)
+    owner.observe("model_call", turn=1)
+    client = _acp_client(tmp_path, [
+        _acp_update("tool_call", toolCallId="edit-1", kind="edit", title="Edit", status="in_progress"), None,
+    ])
+    _stub_child(monkeypatch, neon_acp)
+    monkeypatch.setattr(owner, "journal", Mock(side_effect=OSError("secondary append failed")))
+    with pytest.raises(neon_acp.ProtocolError) as caught:
+        client.prompt(owner, [{"type": "text", "text": "test"}])
+    assert caught.value.disconnected
+    assert caught.value.conversation_id == "cid"
+    assert caught.value.tools[0]["status"] == "in_progress"
+    assert any(call.kwargs.get("method") == "session/cancel" for call in client._send.call_args_list)
+
+
+def test_worker_popen_oserror_is_clean_setup_protocol_error(tmp_path, monkeypatch):
+    from freehand.runtime import neon_acp
+
+    key = neon_acp.WorkerKey(str(tmp_path), None, str(tmp_path), None, False, True, "")
+    monkeypatch.setattr(neon_acp.subprocess, "Popen", Mock(side_effect=OSError("spawn failed")))
+    with pytest.raises(neon_acp.ProtocolError, match="could not be started"):
+        neon_acp.Client({}, key)
+
+
+def test_live_writer_matches_mobile_reader_contract(tmp_path, monkeypatch):
+    import importlib.util
+    reader_path = Path("/home/jordan/Documents/worktrees/agents-live-chat-1230/mobile/node.py")
+    monkeypatch.syspath_prepend(str(reader_path.parent.parent))
+    spec = importlib.util.spec_from_file_location("mobile.node", reader_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    publisher = LiveTurn(tmp_path)
+    publisher.start("a" * 32)
+    publisher.text("界" * 24000)
+    publisher.progress("🦉" * 125 + ".", complete=True)
+    publisher._flush()
+    assert publisher.path.stat().st_size <= 65536
+    assert module.read_live_turn(publisher.path) is not None
+    data = json.loads(publisher.path.read_bytes())
+    assert _utf16(data["text"]) <= 24000
+    assert _utf16(data["tool_summary"]) <= 240
+    publisher.finish()
+    assert module.read_live_turn(publisher.path) is not None

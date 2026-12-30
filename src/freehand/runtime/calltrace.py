@@ -99,7 +99,8 @@ class Trace:
         while keep < min(len(hs), len(self.last)) and hs[keep] == self.last[keep]:
             keep += 1
         sent = {**body, key: mark_cache_points(body.get(key) or [], cache_points)} if cache_points else body
-        raw = _json(sent).encode("utf-8")
+        # HTTP uses the default json.dumps representation; the compact diagnostic blob is a different encoding.
+        raw = json.dumps(sent).encode("utf-8")
         self.n += 1
         self._write({"n": self.n, "kind": "request", "ts": round(time.time(), 3), "turn": turn,
                      "frame": self.put({k: HOLE if k == key else v for k, v in body.items()}), "key": key,

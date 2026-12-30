@@ -17,7 +17,10 @@ MAX_PROGRESS = 6
 MAX_PROGRESS_CHARS = 240
 MAX_TEXT = 24000
 MAX_TOOL_TITLE = 180
+MAX_TOOL_SUMMARY = 240
 MAX_ACTIVE_TOOLS = 64
+MAX_JSON_BYTES = 65536
+MAX_SEQUENCE = 9007199254740991
 WRITE_INTERVAL_S = 0.25
 TOOL_KINDS = frozenset({"read", "edit", "delete", "move", "search", "execute", "think", "fetch", "switch_mode", "other"})
 TOOL_STATUSES = frozenset({"pending", "in_progress", "completed", "failed", "cancelled"})
@@ -46,6 +49,25 @@ def _safe_text(value: Any) -> str:
     return value.encode("utf-8", errors="replace").decode("utf-8")
 
 
+def _utf16_len(value: str) -> int:
+    return len(value.encode("utf-16-le", errors="surrogatepass")) // 2
+
+
+def _utf16_trim(value: str, limit: int) -> str:
+    """Trim whole Unicode scalars to a UTF-16 code-unit bound."""
+    if _utf16_len(value) <= limit:
+        return value
+    units = 0
+    end = 0
+    for char in value:
+        width = 2 if ord(char) > 0xFFFF else 1
+        if units + width > limit:
+            break
+        units += width
+        end += 1
+    return value[:end]
+
+
 def _redact(value: str) -> str:
     return _CREDENTIALS.sub("[redacted]", value)
 
@@ -60,7 +82,30 @@ def _finite(value: Any, default: float = 0.0) -> float:
 
 
 def _sentence(value: Any) -> str:
-    return " ".join(_redact(_safe_text(value)).split())[:MAX_PROGRESS_CHARS]
+    return _redact(_safe_text(value)).strip()
+
+
+def _sentence_end(value: str) -> int | None:
+    """Return the first complete sentence boundary without splitting filenames or decimals."""
+    for index, char in enumerate(value):
+        if char not in ".!?" or index + 1 < len(value) and not value[index + 1].isspace():
+            continue
+        if char == ".":
+            before = value[index - 1] if index else ""
+            after = value[index + 1:].lstrip()
+            if before.isdigit() and after[:1].isdigit():
+                continue
+            if index > 0 and index + 1 < len(value) and value[index - 1].isalnum() and value[index + 1].isalnum():
+                continue
+        return index + 1 + len(value[index + 1:]) - len(value[index + 1:].lstrip())
+    return None
+
+
+def _valid_sentence(value: str) -> bool:
+    if not value or _utf16_len(value) > MAX_PROGRESS_CHARS:
+        return False
+    end = _sentence_end(value)
+    return end is not None and not value[end:].strip()
 
 
 def _kind(value: Any, prior: str = "other") -> str:
@@ -98,12 +143,16 @@ class LiveTurn:
 
     def __init__(self, session_dir: Path, session_id: str | None = None,
                  clock: Callable[[], float] = time.time) -> None:
-        self.path = Path(session_dir) / ".state" / "live.json"
+        self.session_dir = Path(session_dir).resolve()
+        resolved = self.session_dir
+        if session_id is not None and session_id != resolved.name:
+            raise ValueError("live-turn session ID does not match its session directory")
+        self.path = self.session_dir / ".state" / "live.json"
         self.highwater_path = self.path.with_name("live.seq")
-        self.session_id = session_id or Path(session_dir).name
+        self.session_id = resolved.name
         self.clock = clock
         # Publishers in different already-open agents must serialize their turns as well as their files.
-        self._lock = _publisher_lock(self.path)
+        self._lock = _publisher_lock(self.path.resolve())
         self._seq = max(self._read_seq(), self._read_highwater())
         self._started_at = 0.0
         self._active = False
@@ -132,16 +181,24 @@ class LiveTurn:
                 return 0
             data = json.loads(self.path.read_text(encoding="utf-8"))
             if (isinstance(data, dict) and data.get("schema") == SCHEMA
-                    and data.get("session_id") == self.session_id and type(data.get("seq")) is int):
-                return max(0, data["seq"])
+                    and data.get("session_id") == self.session_id and "seq" in data):
+                seq = data["seq"]
+                if type(seq) is not int or not 0 <= seq <= MAX_SEQUENCE:
+                    return MAX_SEQUENCE
+                return seq
+        except FileNotFoundError:
+            return 0
         except (OSError, ValueError, TypeError, UnicodeError):
-            pass
+            return MAX_SEQUENCE
         return 0
 
     def _read_highwater(self) -> int:
         try:
             value = self.highwater_path.read_text(encoding="ascii").strip()
-            return max(0, int(value)) if value.isdigit() and len(value) <= 18 else 0
+            if not value.isdigit() or len(value) > 16:
+                return MAX_SEQUENCE
+            number = int(value)
+            return number if 0 <= number <= MAX_SEQUENCE else MAX_SEQUENCE
         except (OSError, ValueError):
             return 0
 
@@ -154,6 +211,8 @@ class LiveTurn:
                 if self._active:
                     return
                 self._refresh_seq_locked()
+                if self._seq >= MAX_SEQUENCE:
+                    raise OverflowError("live-turn sequence exhausted; refusing to write")
                 self._active = True
                 self._stale = False
                 self._request_id = _safe_text(request_id) or None
@@ -166,18 +225,20 @@ class LiveTurn:
                 self._active_tool = None
                 self._active_started = self._started_at
                 self._published = None
+                self._last_published_seq = self._seq
                 self._dirty = True
                 self._generation += 1
                 self._cancel_timer_locked()
                 self._write_locked(immediate=True, force=True)
         except Exception as exc:  # noqa: BLE001  (live metadata is advisory)
             self.last_error = exc
+            self._active = False
             self._dirty = False
 
     def progress(self, chunk: Any, *, complete: bool = False) -> None:
         """Publish only bounded, redacted complete sentences, never raw thought fragments."""
         try:
-            raw = " ".join(_redact(_safe_text(chunk)).split())
+            raw = _redact(_safe_text(chunk))
             if not raw:
                 return
             with self._lock:
@@ -186,19 +247,19 @@ class LiveTurn:
                 if complete:
                     candidates, self._progress_parts = [raw], ""
                 else:
-                    self._progress_parts = (self._progress_parts + " " + raw)[-4 * MAX_PROGRESS_CHARS:]
-                    matches = list(re.finditer(r"[^.!?]+[.!?](?:\s|$)", self._progress_parts))
-                    if not matches:
-                        if len(self._progress_parts) >= 4 * MAX_PROGRESS_CHARS:
-                            self._progress_parts = ""  # discard an unvetted overlong fragment
+                    # Stream chunks are fragments; do not invent spaces between words.
+                    self._progress_parts += raw
+                    end = _sentence_end(self._progress_parts)
+                    if end is None:
+                        if _utf16_len(self._progress_parts) > MAX_PROGRESS_CHARS:
+                            self._progress_parts = ""
                         return
-                    last = matches[-1]
-                    candidates = [m.group(0).strip() for m in matches]
-                    self._progress_parts = self._progress_parts[last.end():]
+                    candidates = [self._progress_parts[:end]]
+                    self._progress_parts = self._progress_parts[end:]
                 changed = False
                 for candidate in candidates:
                     candidate = _sentence(candidate)
-                    if candidate and self._progress[-1:] != [candidate]:
+                    if _valid_sentence(candidate) and self._progress[-1:] != [candidate]:
                         self._progress = [*(self._progress + [candidate])[-MAX_PROGRESS:]]
                         changed = True
                 if changed:
@@ -210,7 +271,7 @@ class LiveTurn:
 
     def text(self, text: Any, *, force: bool = False) -> None:
         try:
-            value = _redact(_safe_text(text))[:MAX_TEXT]
+            value = _utf16_trim(_redact(_safe_text(text)), MAX_TEXT)
             with self._lock:
                 if not self._active or value == self._text:
                     return
@@ -228,7 +289,7 @@ class LiveTurn:
                 if not self._active:
                     return
                 request_id = _safe_text(request_id) or None
-                value = _redact(_safe_text(text))[:MAX_TEXT]
+                value = _utf16_trim(_redact(_safe_text(text)), MAX_TEXT)
                 if value == self._text and request_id == self._request_id:
                     return
                 self._request_id = request_id
@@ -301,12 +362,25 @@ class LiveTurn:
 
     def _append_progress(self, sentence: str) -> None:
         text = _sentence(sentence)
-        if text and self._progress[-1:] != [text]:
+        if _valid_sentence(text) and self._progress[-1:] != [text]:
             self._progress = [*(self._progress + [text])[-MAX_PROGRESS:]]
+
+    def _read_current(self) -> dict[str, Any] | None:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) and data.get("session_id") == self.session_id else None
+        except (OSError, ValueError, TypeError, UnicodeError):
+            return None
 
     def finish(self) -> None:
         try:
             with self._lock:
+                current = self._read_current()
+                if current is not None and type(current.get("seq")) is int and current["seq"] > self._seq:
+                    self._stale = True
+                    self._dirty = False
+                    self._cancel_timer_locked()
+                    return
                 self._active = False
                 self._active_tool = None
                 self._request_id = None
@@ -326,13 +400,17 @@ class LiveTurn:
             self._timer = None
         self._timer_token = None
 
+    def _clock_now(self) -> float:
+        now = _finite(self.clock())
+        return max(now, self._started_at) if self._started_at else now
+
     def _write_locked(self, *, immediate: bool = False, force: bool = False) -> None:
         if not self._dirty or self._stale:
             return
         delay = WRITE_INTERVAL_S - (time.monotonic() - self._last_write_mono)
         if immediate or delay <= 0:
             self._cancel_timer_locked()
-            self._write_now_locked(_finite(self.clock()), force=force)
+            self._write_now_locked(self._clock_now(), force=force)
         elif self._timer is None:
             generation = self._generation
             token = object()
@@ -353,7 +431,7 @@ class LiveTurn:
                     self._timer = None
                     self._timer_token = None
                 if self._dirty and not self._stale:
-                    self._write_now_locked(_finite(self.clock()))
+                    self._write_now_locked(self._clock_now())
         except Exception as exc:  # noqa: BLE001
             self.last_error = exc
             self._dirty = False
@@ -370,6 +448,19 @@ class LiveTurn:
         if self._stale:
             return
         self._refresh_seq_locked()
+        if self._seq >= MAX_SEQUENCE:
+            self.last_error = OverflowError("live-turn sequence exhausted; refusing to write")
+            self._dirty = False
+            self._cancel_timer_locked()
+            return
+        # A newer on-disk publisher owns the file even if this publisher never published its first write.
+        current = self._read_current()
+        if current is not None and type(current.get("seq")) is int and current["seq"] > self._seq:
+            self._stale = True
+            self._dirty = False
+            self.last_error = OSError("live state changed by another publisher")
+            self._cancel_timer_locked()
+            return
         if self._published is not None and self._seq > self._last_published_seq:
             self._stale = True
             self._dirty = False
@@ -381,22 +472,43 @@ class LiveTurn:
             item = self._tools[self._active_tool]
             started = self._starts.get(self._active_tool, self._active_started)
             elapsed = _finite(now - started) if now > started else 0.0
-            active_tool = {"title": item["title"], "kind": item["tool_kind"], "elapsed_s": round(elapsed, 3)}
+            active_tool = {"title": _utf16_trim(item["title"], MAX_TOOL_TITLE), "kind": item["tool_kind"],
+                           "elapsed_s": round(elapsed, 3)}
         data = {
             "schema": SCHEMA, "session_id": _safe_text(self.session_id), "seq": self._seq + 1,
-            "active": self._active, "started_at": _finite(self._started_at), "updated_at": _finite(now),
+            "active": self._active, "started_at": _finite(self._started_at),
+            "updated_at": max(_finite(now), _finite(self._started_at)),
             "request_id": self._request_id, "progress": list(self._progress) if self._active else [],
-            "text": self._text[:MAX_TEXT] if self._active else "",
-            "tool_summary": tool_summary(list(self._tools.values())) if self._active else "",
+            "text": _utf16_trim(self._text, MAX_TEXT) if self._active else "",
+            "tool_summary": _utf16_trim(tool_summary(list(self._tools.values())), MAX_TOOL_SUMMARY)
+            if self._active else "",
             "active_tool": active_tool,
         }
         visible = self._visible(data)
         if not force and visible == self._published:
             self._dirty = False
             return
+        payload = self._encode_payload(data)
+        if payload is None:
+            # Preserve a valid snapshot by trimming text, never by splitting a Unicode scalar.
+            original = data["text"]
+            while original and payload is None:
+                next_text = _utf16_trim(original, _utf16_len(original) - 1)
+                if next_text == original:
+                    break
+                original = next_text
+                data["text"] = original
+                payload = self._encode_payload(data)
+            if payload is None:
+                data["text"] = ""
+                payload = self._encode_payload(data)
+        if payload is None:
+            self.last_error = ValueError("live-turn metadata exceeded the encoded JSON budget")
+            self._dirty = False
+            self._cancel_timer_locked()
+            return
+        visible = self._visible(data)
         try:
-            payload = (json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n").encode(
-                "utf-8", errors="replace")
             self._atomic_write(payload)
         except (OSError, ValueError, TypeError, UnicodeError) as exc:
             self.last_error = exc
@@ -412,10 +524,12 @@ class LiveTurn:
                     self.last_error = retry_exc
                     self._dirty = False
                     self._cancel_timer_locked()
+                    return
             else:
-                self._dirty = False
+                self._dirty = True
                 self._cancel_timer_locked()
-            return
+                return
+        # A successful retry follows the same bookkeeping as the initial successful write.
         self._seq = data["seq"]
         self._last_published_seq = self._seq
         self._last_write_mono = time.monotonic()
@@ -423,6 +537,15 @@ class LiveTurn:
         self._published = visible
         self.last_error = None
         self._write_highwater()
+
+    @staticmethod
+    def _encode_payload(data: dict[str, Any]) -> bytes | None:
+        try:
+            payload = (json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n").encode(
+                "utf-8", errors="replace")
+        except (ValueError, TypeError, UnicodeError):
+            return None
+        return payload if len(payload) <= MAX_JSON_BYTES else None
 
     def _atomic_write(self, payload: bytes) -> None:
         directory = self.path.parent

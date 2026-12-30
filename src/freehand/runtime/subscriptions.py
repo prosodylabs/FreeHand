@@ -962,19 +962,12 @@ def _record_agy_tools(agent: Any, tools: list[dict[str, Any]] | None) -> None:
     for tool in tools or []:
         logical_id = tool.get("_acp_id") if isinstance(tool.get("_acp_id"), str) else None
         if not isinstance(logical_id, str) or not logical_id:
-            # Preserve the legacy path for results without ACP identity.
-            recorded = getattr(agent, "_acp_legacy_journaled_tools", None)
-            if not isinstance(recorded, set):
-                recorded = agent._acp_legacy_journaled_tools = set()
-            marker = id(tool)
-            if marker in recorded:
-                continue
+            # Legacy results have no stable ACP identity; each replay is a distinct journal record.
             agent.journal("agy_tool", title=tool.get("title", "Tool"),
                           tool_kind=tool.get("tool_kind", "other"), status=tool.get("status", "completed"),
                           paths=tool.get("paths") or [],
                           **({"command": tool["command"]} if tool.get("command") else {}),
                           **({"diff": tool["diff"]} if tool.get("diff") else {}))
-            recorded.add(marker)
             continue
         try:
             neon_acp._journal_tool(agent, logical_id, tool, logical_id=logical_id)
@@ -1306,7 +1299,12 @@ def neon(agent: Any) -> str | None:
                 )
                 if ((exc.timed_out or exc.disconnected) and not exc.quota_exhausted
                         and turn_persisted and not exc.has_chats):
-                    _record_agy_tools(agent, exc.tools)
+                    try:
+                        _record_agy_tools(agent, exc.tools)
+                    except Exception:
+                        # Recovery persistence is best effort and must not replace the transport failure.
+                        agent._acp_persistence_failed = True
+                        raise AntigravityError(_format_protocol_error(exc)) from None
                     reason_label = "timed out" if exc.timed_out else "disconnected"
                     if transient_recoveries < 1 and not exc.has_running_child:
                         transient_recoveries += 1
@@ -1325,8 +1323,9 @@ def neon(agent: Any) -> str | None:
                                       preserve_output=True)
                         continue
                     _save_agy_conversation(agent, home, cid)
-                if (cross_profile and not exc.mutated and not exc.has_chats and continue_from is None
-                    and fallback_blocks is not None):
+                setup_rejected = not exc.prompt_dispatched or getattr(exc, "setup_rejected", False)
+                if (cross_profile and setup_rejected and not exc.mutated and not exc.has_chats
+                    and continue_from is None and fallback_blocks is not None):
                     # Cross-profile trajectory rejected before any workspace mutation: start fresh with handoff.
                     neon_acp.close(agent)
                     agent.observe("transport_fallback",

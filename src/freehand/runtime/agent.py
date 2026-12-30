@@ -805,6 +805,7 @@ class Agent:
         self._acp_legacy_journaled_tools: set[int] = set()
         self._acp_prompt_serial = 0
         self._acp_prompt_dispatched = False
+        self._acp_prompt_rejected = False
         self._acp_persistence_failed = False
         self._acp_persistence_error: Exception | None = None
         self._acp_failed_tool_ids: set[str] = set()
@@ -898,11 +899,12 @@ class Agent:
         if request_id is not None and request_id != self._live_stream_request_id:
             # A merely queued response must not appear under the primary request's label.
             key = str(request_id)
-            self._live_text_by_request[key] = (self._live_text_by_request.get(key, "") + text)[:_live_turn.MAX_TEXT]
+            combined = self._live_text_by_request.get(key, "") + text
+            self._live_text_by_request[key] = _live_turn._utf16_trim(combined, _live_turn.MAX_TEXT)
             return
         if request_id is not None:
             self._live_text = self._live_text_by_request.get(str(request_id), "")
-        self._live_text = (self._live_text + text)[:_live_turn.MAX_TEXT]
+        self._live_text = _live_turn._utf16_trim(self._live_text + text, _live_turn.MAX_TEXT)
         if request_id is not None:
             self._live_text_by_request[str(request_id)] = self._live_text
         self.live_turn.text(self._live_text)
