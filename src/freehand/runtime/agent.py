@@ -2022,6 +2022,9 @@ class Agent:
                 raise
             self.meta["status"] = "idle" if status in ("replied", "done") else status
             self.meta["finish_summary"] = None if status in ("replied", "done") else summary
+            if request_id and status in ("replied", "done"):
+                # The user row above is written before submission; this row records completed delivery.
+                self.journal("chat_committed", requestId=request_id)
             if status == "error":
                 self.journal("turn_end", status=status, summary=summary)
             self.save_meta()

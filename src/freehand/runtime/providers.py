@@ -458,6 +458,7 @@ class Responses:
                 except Exception:  # noqa: BLE001  -- not steered: it waits in the inbox for the next call
                     return False
                 state["pending"].append(text)
+                agent.observe("steer_sent", message=text)
                 return True
 
             def steer(text: str) -> bool:
@@ -498,11 +499,14 @@ class Responses:
                     if kind == "response.steer.accepted":
                         with lock:
                             if state["pending"]:
-                                state["accepted"].append(state["pending"].pop(0))
+                                accepted = state["pending"].pop(0)
+                                state["accepted"].append(accepted)
+                                agent.observe("steer_accepted", message=accepted)
                     elif kind == "response.steer.failed":
                         with lock:
                             if state["pending"]:
-                                state["pending"].pop(0)
+                                rejected = state["pending"].pop(0)
+                                agent.observe("steer_rejected", message=rejected)
                     else:
                         if kind == "response.created":
                             continued: list[str] = []

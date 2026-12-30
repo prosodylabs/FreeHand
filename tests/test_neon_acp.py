@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import os
@@ -2201,7 +2202,7 @@ def test_acp_interrupt_preserves_two_phone_chats(neon, monkeypatch, partial):
     app.prompt.app.is_running = False
     app.setup_due = False
     app.busy = True
-    a.cfg.update(mid_turn_steering=True, stream_idle_timeout_ms=350, openrouter_credits=False)
+    a.cfg.update(mid_turn_steering=True, stream_idle_timeout_ms=60000, openrouter_credits=False)
     a.take_acp_wake = app._take_acp_wake
     a.observer = app.observe
     first = _phone_message("first exact ACP draft 🦉", "11" * 16)
@@ -2217,6 +2218,8 @@ def test_acp_interrupt_preserves_two_phone_chats(neon, monkeypatch, partial):
     chat_attempted = threading.Event()
     allow_chat = threading.Event()
     wire = []
+    cancelled = []
+    failures = []
     client = neon_acp.Client.__new__(neon_acp.Client)
     client.session = "cid"
     client.sequence = 0
@@ -2243,8 +2246,10 @@ def test_acp_interrupt_preserves_two_phone_chats(neon, monkeypatch, partial):
 
     a.take_acp_chat = take_chat
 
+    abort = Mock(side_effect=lambda: client.inbox.put(None))
+
     def peer(owner, home, model, mode, resume, fork_from, blocks, **kwargs):
-        a._set_abort(lambda: client.inbox.put(None))
+        a._set_abort(abort)
         return client.prompt(owner, blocks)
 
     monkeypatch.setattr(subs, "_acp", peer)
@@ -2252,9 +2257,20 @@ def test_acp_interrupt_preserves_two_phone_chats(neon, monkeypatch, partial):
     def send_turn(text, images):
         try:
             status, _ = a.submit(str(text), clear_cancel=False)
+            cancelled.append(str(text))
+            assert a._cancel.is_set(), f"turn ended without interruption: {status}"
             return status in ("replied", "done")
-        except Exception:
+        except agent.Cancelled:
+            cancelled.append(str(text))
             return False
+        except subs.AntigravityError as exc:
+            assert a._cancel.is_set(), f"unexpected ACP error: {exc}"
+            assert "disconnected" in str(exc), str(exc)
+            cancelled.append(str(text))
+            return False
+        except Exception as exc:
+            failures.append(exc)
+            raise
 
     app.send = send_turn
     try:
@@ -2272,6 +2288,11 @@ def test_acp_interrupt_preserves_two_phone_chats(neon, monkeypatch, partial):
         app.interrupt()
         app.worker.join(5)
         assert not app.worker.is_alive() and not app.busy and app._chat_paused
+        assert abort.call_count == 1, "interrupt did not abort the in-flight ACP exchange"
+        assert a._cancel.is_set()
+        assert cancelled == ["start"]
+        assert not failures
+        assert any(message.get("method") == "session/cancel" for message in wire)
         expected_states = {"first": "uncertain" if partial else "pending", "second": "pending"}
         records = {
             chat.request_id: json.loads((app.dir / ".state/phone-chat" / f"{chat.request_id}.json").read_text())
@@ -2283,6 +2304,10 @@ def test_acp_interrupt_preserves_two_phone_chats(neon, monkeypatch, partial):
         assert records[second.request_id]["state"] == expected_states["second"]
         assert records[second.request_id]["image_count"] == 1
         assert len(records[second.request_id]["images"]) == 1
+        png = base64.b64decode(PHONE_PNG.split(",", 1)[1])
+        assert records[second.request_id]["images"][0]["sha256"] == hashlib.sha256(png).hexdigest()
+        assert records[first.request_id]["image_count"] == 0
+        assert records[first.request_id]["images"] == []
         assert all(row["state"] not in ("committed", "completed") for row in records.values())
         if partial:
             assert first.request_id in app._chat_uncertain
