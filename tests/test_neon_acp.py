@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import os
@@ -2184,3 +2185,184 @@ def test_real_acp_phone_handoff_preserves_order_and_reply(neon, monkeypatch):
         {'type': 'text', 'text': 'phone handoff'},
         {'type': 'image', 'mimeType': 'image/png', 'data': PHONE_PNG.split(',')[1]},
     ]
+
+
+@pytest.mark.parametrize("partial", [False, True], ids=["both-queued", "first-attempted"])
+def test_acp_interrupt_preserves_two_phone_chats(neon, monkeypatch, partial):
+    import contextlib
+    import queue
+    from types import SimpleNamespace as NS
+    from test_phonechat import _phone_message, PNG as PHONE_PNG
+
+    a, homes, _ = neon
+    app = ui.Interactive(a.h, homes[0], console=Mock())
+    app.agent = a
+    app.renderer = Mock()
+    app.prompt = Mock()
+    app.prompt.app.is_running = False
+    app.setup_due = False
+    app.busy = True
+    a.cfg.update(mid_turn_steering=True, stream_idle_timeout_ms=60000, openrouter_credits=False)
+    a.take_acp_wake = app._take_acp_wake
+    a.observer = app.observe
+    first = _phone_message("first exact ACP draft 🦉", "11" * 16)
+    second = _phone_message("second exact ACP draft", "22" * 16,
+                            [("phone image", base64.b64decode(PHONE_PNG.split(",", 1)[1]))])
+    owner = Mock(chat=Mock(), contract=None)
+    app._wake_server = owner
+    assert app._on_chat(owner, first) == "queued"
+    assert app._on_chat(owner, second) == "queued"
+    assert [str(chat) for chat in app._chat_pending] == [str(first), str(second)]
+
+    primary_started = threading.Event()
+    chat_attempted = threading.Event()
+    allow_chat = threading.Event()
+    wire = []
+    cancelled = []
+    failures = []
+    client = neon_acp.Client.__new__(neon_acp.Client)
+    client.session = "cid"
+    client.sequence = 0
+    client.identity = NS(home=str(homes[0]))
+    client.proc = NS(pid=None, poll=lambda: 1)
+    client.inbox = queue.Queue()
+    client._stderr_thread = Mock()
+    client.stderr_tail = []
+    client.capabilities = {}
+
+    def send(**message):
+        wire.append(message)
+        if message.get("method") == "session/prompt":
+            text = message["params"]["prompt"][0].get("text", "")
+            if text == "start":
+                primary_started.set()
+            elif str(first) in text:
+                chat_attempted.set()
+
+    client._send = send
+
+    def take_chat():
+        return app._take_acp_chat() if allow_chat.is_set() else None
+
+    a.take_acp_chat = take_chat
+
+    abort = Mock(side_effect=lambda: client.inbox.put(None))
+
+    def peer(owner, home, model, mode, resume, fork_from, blocks, **kwargs):
+        a._set_abort(abort)
+        return client.prompt(owner, blocks)
+
+    monkeypatch.setattr(subs, "_acp", peer)
+
+    def send_turn(text, images):
+        try:
+            status, _ = a.submit(str(text), clear_cancel=False)
+            cancelled.append(str(text))
+            assert a._cancel.is_set(), f"turn ended without interruption: {status}"
+            return status in ("replied", "done")
+        except agent.Cancelled:
+            cancelled.append(str(text))
+            return False
+        except subs.AntigravityError as exc:
+            assert a._cancel.is_set(), f"unexpected ACP error: {exc}"
+            assert "disconnected" in str(exc), str(exc)
+            cancelled.append(str(text))
+            return False
+        except Exception as exc:
+            failures.append(exc)
+            raise
+
+    app.send = send_turn
+    try:
+        ui.Interactive.start_turn(app, "start")
+        assert primary_started.wait(3), "primary ACP prompt was not sent"
+        if partial:
+            allow_chat.set()
+            assert chat_attempted.wait(3), "first phone chat was not attempted over ACP"
+            assert first.request_id in a.acp_chat_attempted
+            assert [str(chat) for chat in app._chat_pending] == [str(second)]
+        else:
+            assert not a.acp_chat_attempted
+            assert [str(chat) for chat in app._chat_pending] == [str(first), str(second)]
+
+        app.interrupt()
+        app.worker.join(5)
+        assert not app.worker.is_alive() and not app.busy and app._chat_paused
+        assert abort.call_count == 1, "interrupt did not abort the in-flight ACP exchange"
+        assert a._cancel.is_set()
+        assert cancelled == ["start"]
+        assert not failures
+        assert any(message.get("method") == "session/cancel" for message in wire)
+        expected_states = {"first": "uncertain" if partial else "pending", "second": "pending"}
+        records = {
+            chat.request_id: json.loads((app.dir / ".state/phone-chat" / f"{chat.request_id}.json").read_text())
+            for chat in (first, second)
+        }
+        assert records[first.request_id]["message"] == str(first)
+        assert records[second.request_id]["message"] == str(second)
+        assert records[first.request_id]["state"] == expected_states["first"]
+        assert records[second.request_id]["state"] == expected_states["second"]
+        assert records[second.request_id]["image_count"] == 1
+        assert len(records[second.request_id]["images"]) == 1
+        png = base64.b64decode(PHONE_PNG.split(",", 1)[1])
+        assert records[second.request_id]["images"][0]["sha256"] == hashlib.sha256(png).hexdigest()
+        assert records[first.request_id]["image_count"] == 0
+        assert records[first.request_id]["images"] == []
+        assert all(row["state"] not in ("committed", "completed") for row in records.values())
+        if partial:
+            assert first.request_id in app._chat_uncertain
+            assert [str(chat) for chat in app._chat_pending] == [str(second)]
+        else:
+            assert [str(chat) for chat in app._chat_pending] == [str(first), str(second)]
+        assert not app._chat_ready()
+        prompts = [message for message in wire if message.get("method") == "session/prompt"]
+        assert sum(str(first) in message["params"]["prompt"][0].get("text", "") for message in prompts) == int(partial)
+        assert all(str(second) not in str(message) for message in prompts)
+
+        app._close_listeners()
+        other = ui.Interactive(app.dir, app.cwd, console=Mock())
+        other.prompt = Mock()
+        other.renderer = Mock()
+        other.prompt.app.is_running = False
+        assert other._chat_paused and not other._chat_ready()
+        assert other._chat_known == {first.request_id, second.request_id}
+        if partial:
+            assert first.request_id in other._chat_uncertain
+            assert [str(chat) for chat in other._chat_pending] == [str(second)]
+        else:
+            assert [str(chat) for chat in other._chat_pending] == [str(first), str(second)]
+        assert other._chat_pending[-1].images[0][1] == second.images[0][1]
+        reloaded = {
+            chat.request_id: json.loads((other.dir / ".state/phone-chat" / f"{chat.request_id}.json").read_text())
+            for chat in (first, second)
+        }
+        assert reloaded[first.request_id]["message"] == str(first)
+        assert reloaded[second.request_id]["message"] == str(second)
+        assert reloaded[first.request_id]["state"] == expected_states["first"]
+        assert reloaded[second.request_id]["state"] == "pending"
+        assert reloaded[second.request_id]["image_count"] == 1
+        other._check_interrupts()
+        other._recover_wakes()
+        other.prompt.interrupt_for_wake.assert_not_called()
+        assert other._take_acp_chat() is None
+        other.start_turn = Mock()
+        other.prompt.read.side_effect = EOFError
+        other.loop(lambda raw: contextlib.nullcontext())
+        other.start_turn.assert_not_called()
+        del other.start_turn
+
+        # A non-owner turn start is not explicit owner resumption and must not replay either chat.
+        other.send = Mock(return_value=True)
+        ui.Interactive.start_turn(other, "ordinary wake turn", turn_origin="wake")
+        other.worker.join(5)
+        assert other.send.call_count == 1 and other.send.call_args.args[0] == "ordinary wake turn"
+        assert other._chat_paused
+        assert [str(chat) for chat in other._chat_pending] == (
+            [str(second)] if partial else [str(first), str(second)])
+        other._close_listeners()
+    finally:
+        a._set_abort(None)
+        if app.busy:
+            app.interrupt()
+            app.worker.join(5)
+        app._close_listeners()
