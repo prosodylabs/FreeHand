@@ -47,6 +47,10 @@ from freehand import (__version__, brand, cli, connections, export, hooks, input
 from freehand import coordinator
 from freehand.integrations import wren
 from freehand.phonechat import PhoneText as _PhoneText, Reply
+
+
+class _LocalText(str):
+    """Non-interned local queue occurrence so repeated 1-char inputs retain distinct identity."""
 from freehand.runtime import auth, neon_acp, providers, subscriptions
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
 from freehand.session_contract import Turn
@@ -1891,7 +1895,8 @@ class Interactive:
                 self._set_mission_hold(coordinator.limited(data["text"]))
                 if delivered is not None:
                     self.queued.pop(delivered_idx)
-                    if not isinstance(delivered, _PhoneText):
+                    if (not isinstance(delivered, _PhoneText)
+                            and not any(not isinstance(item, _PhoneText) and item == delivered for item in self.queued)):
                         self.sent_as.pop(delivered, None)
                 if isinstance(delivered, _PhoneText) and self._phone_reply is delivered.reply:
                     # Keep the live preview open if steer_continued already bound it.
@@ -3377,8 +3382,9 @@ class Interactive:
                                          "message is back in the input.", "warn")
                     self.prefill = text
                     return None
-                self.queued.append(text)
-                self.sent_as[text] = model_text
+                queued_text = _LocalText(text)
+                self.queued.append(queued_text)
+                self.sent_as[queued_text] = model_text
                 self.agent.queue_message(model_text)
                 return None
         self.renderer.user(stripped, labels)
@@ -3421,8 +3427,9 @@ class Interactive:
         shared = f"I ran this command myself:\n$ {command}\n{output.rstrip()}\n[exit {rc}]"
         if self.busy:
             with self.queue_lock:
-                self.queued.append(shared)
-                self.sent_as[shared] = shared
+                queued_shared = _LocalText(shared)
+                self.queued.append(queued_shared)
+                self.sent_as[queued_shared] = shared
             self.agent.queue_message(shared)
         else:
             try:
@@ -3639,12 +3646,18 @@ class Interactive:
                     if not finished or self.stopping:
                         self._pause_chats("turn ended")
                     for path in unconfirmed:
-                        self.renderer.notice(f"Wake unconfirmed; check {path} before retrying.", "warn")
+                        try:
+                            self.renderer.notice(f"Wake unconfirmed; check {path} before retrying.", "warn")
+                        except OSError:
+                            pass
                     if self.stopping and not contract_turn:
                         self._set_mission_hold(True)
                     if self.stopping and self._wake_pending:
                         self._wake_paused = True
-                        self.renderer.notice("Pending wakes saved until your next turn or session resume.", "warn")
+                        try:
+                            self.renderer.notice("Pending wakes saved until your next turn or session resume.", "warn")
+                        except OSError:
+                            pass
                     if self.stopping or self._wake_paused or self._mission_hold:
                         self._revoke_admission()
                     if (self.stopping or not finished) and self._chat_pending:
@@ -3696,12 +3709,15 @@ class Interactive:
                     restored.append(item)
             self.sent_as.clear()
             if restored:
-                self.renderer.info(Text("Not sent: " + " / ".join(t.splitlines()[0][:60] for t in restored)
-                                        + " · back in the input", style="dim"))
                 if self.prompt is not None and self.prompt.app.is_running:
                     self.prompt.give_back("\n\n".join(restored))
                 else:
                     self.prefill = "\n\n".join([*restored, *([self.prefill] if self.prefill else [])])
+                try:
+                    self.renderer.info(Text("Not sent: " + " / ".join(t.splitlines()[0][:60] for t in restored)
+                                            + " · back in the input", style="dim"))
+                except OSError:
+                    pass
 
     def search_history(self) -> None:
         """Ctrl-R: what was sent, newest first, filtered by typing; the pick goes in the input, else what was there."""
