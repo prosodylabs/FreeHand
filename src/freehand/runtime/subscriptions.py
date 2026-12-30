@@ -1323,7 +1323,14 @@ def neon(agent: Any) -> str | None:
                                       preserve_output=True)
                         continue
                     _save_agy_conversation(agent, home, cid)
-                setup_rejected = not exc.prompt_dispatched or getattr(exc, "setup_rejected", False)
+                trajectory_rejected = (
+                    getattr(exc, "setup_rejected", False)
+                    and not agent._acp_persistence_failed
+                    and not exc.mutated and not exc.has_children and not exc.has_wakes
+                    and not exc.has_chats and not exc.partial_text
+                    and not exc.disconnected and not exc.timed_out
+                )
+                setup_rejected = not exc.prompt_dispatched or trajectory_rejected
                 if (cross_profile and setup_rejected and not exc.mutated and not exc.has_chats
                     and continue_from is None and fallback_blocks is not None):
                     # Cross-profile trajectory rejected before any workspace mutation: start fresh with handoff.

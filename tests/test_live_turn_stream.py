@@ -673,3 +673,54 @@ def test_live_writer_matches_mobile_reader_contract(tmp_path, monkeypatch):
     assert _utf16(data["tool_summary"]) <= 240
     publisher.finish()
     assert module.read_live_turn(publisher.path) is not None
+
+
+def test_acp_midstream_keyerror_is_non_replayable_with_full_evidence(tmp_path, monkeypatch):
+    from freehand.runtime import agent as runtime_agent, neon_acp
+
+    owner = runtime_agent.Agent(tmp_path)
+    owner.observe("model_call", turn=1)
+    owner.take_acp_chat = Mock(side_effect=KeyError("chat missing"))
+    client = _acp_client(tmp_path, [
+        _acp_update("tool_call", toolCallId="edit-1", kind="edit", title="Edit", status="completed",
+                    content=[{"type": "diff", "path": "a.py", "oldText": "a", "newText": "b"}]),
+        _acp_update("agent_message_chunk", content={"type": "text", "text": "partial"}),
+    ])
+    _stub_child(monkeypatch, neon_acp)
+    client.model = "m"
+    client.mode = "auto"
+    client.capabilities = {}
+    client.close = Mock()
+    owner._neon_client = client
+    owner.cfg["mid_turn_steering"] = True
+    sent = []
+    client._send = lambda **message: sent.append(message)
+    with pytest.raises(neon_acp.ProtocolError) as caught:
+        neon_acp.run(owner, {}, client.identity, "cid", [{"type": "text", "text": "test"}], model="m")
+    error = caught.value
+    assert error.prompt_dispatched
+    assert not error.setup_rejected
+    assert error.conversation_id == "cid"
+    assert error.mutated
+    assert error.partial_text == "partial"
+    assert error.tools and error.tools[0]["tool_kind"] == "edit"
+    assert any(message.get("method") == "session/cancel" for message in sent)
+
+
+def test_live_invalid_seed_and_backwards_clock_fail_closed(tmp_path):
+    (tmp_path / ".state").mkdir()
+    (tmp_path / ".state/live.seq").write_text("not-a-number")
+    publisher = LiveTurn(tmp_path)
+    publisher.start()
+    assert isinstance(publisher.last_error, OverflowError)
+    assert not publisher.path.exists()
+
+    clock = [100.0, 99.0, 98.0]
+    timed = LiveTurn(tmp_path.parent / "monotonic", clock=lambda: clock.pop(0))
+    timed.start()
+    timed.text("one", force=True)
+    first = json.loads(timed.path.read_bytes())
+    timed.text("two", force=True)
+    second = json.loads(timed.path.read_bytes())
+    assert second["updated_at"] >= first["updated_at"]
+    timed.finish()

@@ -925,8 +925,9 @@ class Client:
                 in_thought = False
                 try:
                     agent._on_stream("response.reasoning_summary_part.done", {})
-                except Exception:  # noqa: BLE001  (diagnostic publication must not replay a dispatched prompt)
+                except Exception as exc:  # noqa: BLE001  (diagnostic publication must not replay a dispatched prompt)
                     agent._acp_persistence_failed = True
+                    agent._acp_persistence_error = exc
 
         def update(item: dict) -> None:
             nonlocal blocked_title, boundary, in_thought, mutated
@@ -1010,6 +1011,7 @@ class Client:
         agent._acp_prompt_rejected = False
         agent._acp_persistence_failed = False
         agent._acp_persistence_error = None
+        agent._acp_prompt_evidence = {}
         children = _ChildProgress(self.identity.home, self.session, proc_pid=self.proc.pid)
         params = {"sessionId": self.session, "prompt": blocks}
         wakes: dict[int, tuple[str, Path]] = {}
@@ -1020,7 +1022,7 @@ class Client:
             has_children = bool(children.steps) or running_child
             has_wakes = bool(agent.acp_receipts)
             has_chats = bool(agent.acp_chat_attempted or agent.acp_chats or acknowledged_chats)
-            return {
+            result = {
                 "mutated": mutated or has_children or has_wakes or has_chats or agent._acp_persistence_failed,
                 "conversation_id": self.session,
                 "tools": [tools[k] for k in tool_order if k in tools],
@@ -1033,11 +1035,13 @@ class Client:
                 "partial_text": "".join(parts).strip(),
                 "prompt_dispatched": agent._acp_prompt_dispatched,
             }
+            agent._acp_prompt_evidence = dict(result)
+            return result
 
         def cancel() -> None:
             try:
                 self._send(method="session/cancel", params={"sessionId": self.session})
-            except (OSError, ValueError):
+            except Exception:
                 pass
 
         try:
@@ -1080,6 +1084,12 @@ class Client:
                             agent._acp_persistence_failed = True
                             exc.mutated = True
                             exc.conversation_id = exc.conversation_id or self.session
+                if agent._acp_persistence_failed:
+                    exc.mutated = True
+                    exc.conversation_id = exc.conversation_id or self.session
+                    exc.setup_rejected = False
+                    exc.tools = exc.tools or details["tools"]
+                    exc.partial_text = exc.partial_text or details["partial_text"]
                 cancel()
             raise
         except BaseException as exc:
@@ -1095,6 +1105,9 @@ class Client:
                         except Exception:
                             agent._acp_persistence_failed = True
                             protocol.mutated = True
+                if agent._acp_persistence_failed:
+                    protocol.mutated = True
+                    protocol.setup_rejected = False
                 cancel()
                 raise protocol from exc
             cancel()
@@ -1178,13 +1191,16 @@ def run(agent: Any, env: dict, identity: WorkerKey, resume: str | None, blocks: 
     except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
         dispatched = client is not None and getattr(agent, "_acp_prompt_dispatched", False)
         if dispatched and client.session:
-            raise ProtocolError(
-                "Invalid or interrupted ACP exchange after prompt dispatch.", mutated=True,
-                conversation_id=client.session, has_wakes=bool(agent.acp_receipts),
-                wakes=[item for lane, item in agent.acp_prompt_order if lane == "wake"],
-                has_chats=bool(agent.acp_chat_attempted or agent.acp_chats),
-                chats=[item for lane, item in agent.acp_prompt_order if lane == "chat"],
-                prompt_dispatched=True) from exc
+            details = dict(getattr(agent, "_acp_prompt_evidence", {}) or {})
+            details.update({
+                "mutated": True, "conversation_id": client.session, "prompt_dispatched": True,
+                "setup_rejected": False,
+            })
+            details.setdefault("has_wakes", bool(agent.acp_receipts))
+            details.setdefault("wakes", [item for lane, item in agent.acp_prompt_order if lane == "wake"])
+            details.setdefault("has_chats", bool(agent.acp_chat_attempted or agent.acp_chats))
+            details.setdefault("chats", [item for lane, item in agent.acp_prompt_order if lane == "chat"])
+            raise ProtocolError("Invalid or interrupted ACP exchange after prompt dispatch.", **details) from exc
         raise ProtocolError("Invalid or interrupted ACP exchange.") from exc
     finally:
         agent._set_abort(None)

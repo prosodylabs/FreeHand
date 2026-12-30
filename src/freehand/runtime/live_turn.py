@@ -170,6 +170,7 @@ class LiveTurn:
         self._timer_token: object | None = None
         self._generation = 0
         self._published: dict[str, Any] | None = None
+        self._published_full: dict[str, Any] | None = None
         self._last_published_seq = self._seq
         self._stale = False
         self.last_error: Exception | None = None
@@ -199,8 +200,10 @@ class LiveTurn:
                 return MAX_SEQUENCE
             number = int(value)
             return number if 0 <= number <= MAX_SEQUENCE else MAX_SEQUENCE
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return 0
+        except (OSError, ValueError):
+            return MAX_SEQUENCE
 
     def _refresh_seq_locked(self) -> None:
         self._seq = max(self._seq, self._read_seq(), self._read_highwater())
@@ -225,6 +228,7 @@ class LiveTurn:
                 self._active_tool = None
                 self._active_started = self._started_at
                 self._published = None
+                self._published_full = None
                 self._last_published_seq = self._seq
                 self._dirty = True
                 self._generation += 1
@@ -402,7 +406,11 @@ class LiveTurn:
 
     def _clock_now(self) -> float:
         now = _finite(self.clock())
-        return max(now, self._started_at) if self._started_at else now
+        if self._started_at:
+            now = max(now, self._started_at)
+        if self._published_full is not None:
+            now = max(now, _finite(self._published_full.get("updated_at", 0.0)))
+        return now
 
     def _write_locked(self, *, immediate: bool = False, force: bool = False) -> None:
         if not self._dirty or self._stale:
@@ -535,6 +543,7 @@ class LiveTurn:
         self._last_write_mono = time.monotonic()
         self._dirty = False
         self._published = visible
+        self._published_full = dict(data)
         self.last_error = None
         self._write_highwater()
 
