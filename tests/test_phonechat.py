@@ -736,3 +736,101 @@ def test_acp_chat_steering_gates_and_inbox_drain(terminal, monkeypatch):
     app.stopping = True
     app._pause_chats("test")
     assert list(app._chat_pending) == [chat] and app._chat_paused
+
+
+@pytest.mark.parametrize("partial", [False, True], ids=["both-queued", "first-attempted"])
+def test_terminal_interrupt_preserves_two_phone_chats(terminal, hub, partial):
+    app = terminal
+    app._listen_for_wakes()
+    path = app.dir / "wake.sock"
+    first = {**MESSAGE, "requestId": "11" * 16, "message": "first exact draft 🦉"}
+    second = {**MESSAGE, "requestId": "22" * 16, "message": "second exact draft", "images": [PNG]}
+    local_entered = threading.Event()
+    local_release = threading.Event()
+    phone_entered = threading.Event()
+    interrupt_release = threading.Event()
+    sent = []
+
+    def send(text, images):
+        sent.append(str(text))
+        if str(text) == "local active":
+            local_entered.set()
+            assert local_release.wait(5)
+            if partial:
+                return True
+            assert interrupt_release.wait(5)
+            return False
+        if partial and str(text) == first["message"]:
+            app._chat_attempted.add(first["requestId"])
+            phone_entered.set()
+            assert interrupt_release.wait(5)
+            return False
+        return True
+
+    app.send = send
+    app.agent.cancel.side_effect = interrupt_release.set
+    ui.Interactive.start_turn(app, "local active")
+    assert local_entered.wait(3)
+    assert rpc(path, first)["status"] == "queued"
+    assert rpc(path, second)["status"] == "queued"
+    assert [str(chat) for chat in app._chat_pending] == [first["message"], second["message"]]
+
+    if partial:
+        local_release.set()
+        assert phone_entered.wait(3)
+        assert app._chat_attempted == {first["requestId"]}
+        assert [str(chat) for chat in app._chat_pending] == [second["message"]]
+        assert sent == ["local active", first["message"]]
+    else:
+        assert not app._chat_attempted
+
+    app.interrupt()
+    local_release.set()
+    app.worker.join(3)
+    assert not app.worker.is_alive() and not app.busy and app._chat_paused
+    assert second["requestId"] not in sent
+    records = {
+        request_id: json.loads((app.dir / ".state/phone-chat" / f"{request_id}.json").read_text())
+        for request_id in (first["requestId"], second["requestId"])
+    }
+    assert records[first["requestId"]]["message"] == first["message"]
+    assert records[second["requestId"]]["message"] == second["message"]
+    assert records[first["requestId"]]["state"] == ("uncertain" if partial else "pending")
+    assert records[second["requestId"]]["state"] == "pending"
+    assert records[second["requestId"]]["image_count"] == 1
+    assert all(row["state"] not in ("committed", "completed") for row in records.values())
+    if partial:
+        assert first["requestId"] in app._chat_uncertain
+        assert [str(chat) for chat in app._chat_pending] == [second["message"]]
+    else:
+        assert [str(chat) for chat in app._chat_pending] == [first["message"], second["message"]]
+    assert not app._chat_ready()
+
+    app._close_listeners()
+    other = ui.Interactive(app.dir, app.cwd, console=Mock())
+    other.prompt = Mock()
+    other.renderer = Mock()
+    assert other._chat_paused and not other._chat_ready()
+    if partial:
+        assert first["requestId"] in other._chat_uncertain
+        assert [str(chat) for chat in other._chat_pending] == [second["message"]]
+    else:
+        assert [str(chat) for chat in other._chat_pending] == [first["message"], second["message"]]
+    assert other._chat_pending[-1].images[0][1] == base64.b64decode(PNG.split(",", 1)[1])
+    other._check_interrupts()
+    other._recover_wakes()
+    other.prompt.interrupt_for_wake.assert_not_called()
+    other.start_turn = Mock()
+    other.prompt.read.side_effect = EOFError
+    other.loop(lambda raw: contextlib.nullcontext())
+    other.start_turn.assert_not_called()
+    del other.start_turn
+
+    other.send = Mock(return_value=True)
+    ui.Interactive.start_turn(other, "ordinary wake turn", turn_origin="wake")
+    other.worker.join(3)
+    assert other.send.call_count == 1 and other.send.call_args.args[0] == "ordinary wake turn"
+    assert other._chat_paused
+    assert [str(chat) for chat in other._chat_pending] == (
+        [second["message"]] if partial else [first["message"], second["message"]])
+    other._close_listeners()
