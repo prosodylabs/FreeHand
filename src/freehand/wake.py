@@ -38,29 +38,46 @@ WAKE_SOCK_NAME = "wake.sock"
 RECOVERY_SECONDS = 0.5
 
 _CLEANUP_LOCK = threading.Lock()
-_LIVE_WAKE_SERVERS: weakref.WeakSet["WakeServer"] = weakref.WeakSet()
+_LIVE_WAKE_SERVERS: tuple[weakref.ReferenceType["WakeServer"], ...] = ()
 _ATEXIT_REGISTERED = False
 _INSTALLED_SIGNALS: dict[int, Any] = {}
 
 
 def _unlink_all_live_wake_servers() -> None:
-    for srv in list(_LIVE_WAKE_SERVERS):
-        srv._unlink_owned()
+    for server_ref in _LIVE_WAKE_SERVERS:
+        srv = server_ref()
+        if srv is not None:
+            srv._unlink_owned()
 
 
 def _shared_signal_handler(signum: int, frame: Any) -> None:
-    _unlink_all_live_wake_servers()
     try:
-        signal.signal(signum, signal.SIG_DFL)
-    except (OSError, ValueError):
-        pass
-    os.kill(os.getpid(), signum)
+        _unlink_all_live_wake_servers()
+    finally:
+        try:
+            signal.signal(signum, signal.SIG_DFL)
+        except (OSError, ValueError):
+            pass
+        os.kill(os.getpid(), signum)
+
+
+def _live_server_refs() -> tuple[weakref.ReferenceType["WakeServer"], ...]:
+    return tuple(ref for ref in _LIVE_WAKE_SERVERS if ref() is not None)
+
+
+def _publish_live_server_refs(srv: "WakeServer", *, register: bool) -> None:
+    global _LIVE_WAKE_SERVERS
+    refs = [ref for ref in _live_server_refs() if ref() is not srv]
+    if register:
+        refs.append(weakref.ref(srv))
+    # The caller holds the writer lock; signal cleanup only reads this immutable tuple.
+    _LIVE_WAKE_SERVERS = tuple(refs)
 
 
 def _register_live_server(srv: "WakeServer") -> None:
     global _ATEXIT_REGISTERED
     with _CLEANUP_LOCK:
-        _LIVE_WAKE_SERVERS.add(srv)
+        _publish_live_server_refs(srv, register=True)
         if not _ATEXIT_REGISTERED:
             atexit.register(_unlink_all_live_wake_servers)
             _ATEXIT_REGISTERED = True
@@ -81,8 +98,8 @@ def _register_live_server(srv: "WakeServer") -> None:
 
 def _unregister_live_server(srv: "WakeServer") -> None:
     with _CLEANUP_LOCK:
-        _LIVE_WAKE_SERVERS.discard(srv)
-        if _LIVE_WAKE_SERVERS or threading.current_thread() is not threading.main_thread():
+        _publish_live_server_refs(srv, register=False)
+        if _live_server_refs() or threading.current_thread() is not threading.main_thread():
             return
         for sig, handler in list(_INSTALLED_SIGNALS.items()):
             try:
@@ -348,6 +365,7 @@ class WakeServer:
                      if on_chat and phonechat.enabled() else None)
         self.contract: SessionContract | None = None
         self._sock_stat: os.stat_result | None = None
+        self._bound_pid: int | None = None
         self._options = dict(lock=queue_lock, notify=notify, interrupt=interrupt,
                              get_model=get_model, set_model=set_model, on_resume=on_resume)
         self._stop = threading.Event()
@@ -387,6 +405,7 @@ class WakeServer:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             sock.bind(str(self.path))
+            self._bound_pid = os.getpid()
             os.chmod(self.path, 0o600)
             sock.listen(8)
             sock.settimeout(0.5)
@@ -406,6 +425,8 @@ class WakeServer:
         Note: POSIX has no atomic unlink-by-inode syscall for AF_UNIX sockets; callers must
         not replace a bound session socket concurrently with listener shutdown.
         """
+        if os.getpid() != self._bound_pid:
+            return
         expected = self._sock_stat
         if expected is None:
             return
@@ -702,6 +723,7 @@ class WakeServer:
                 self._unlink_owned()
                 self._sock = None
                 self._sock_stat = None
+                self._bound_pid = None
                 _unregister_live_server(self)
                 if self.contract:
                     self.contract.revoke_admission()

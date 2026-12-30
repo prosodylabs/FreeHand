@@ -159,3 +159,121 @@ assert not (Path({str(d2)!r}) / "wake.sock").exists()
     env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
     proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=10)
     assert proc.returncode == 0, proc.stderr
+
+
+def test_concurrent_unregister_during_sigterm_preserves_exit_and_remaining_socket(tmp_path: Path) -> None:
+    first, second = tmp_path / "first", tmp_path / "second"
+    script = f"""
+import linecache, os, signal, sys, threading, time, weakref
+from pathlib import Path
+from freehand import wake
+
+first = wake.WakeServer(Path({str(first)!r}), lambda n: None)
+second = wake.WakeServer(Path({str(second)!r}), lambda n: None)
+assert first.start() and second.start()
+paused = threading.Event()
+resume = threading.Event()
+errors = []
+cleanup_first_line = wake._unlink_all_live_wake_servers.__code__.co_firstlineno
+wake_file = wake.__file__
+weakref_file = weakref.WeakSet.__iter__.__code__.co_filename
+
+
+def pause_cleanup():
+    paused.set()
+    if not resume.wait(5):
+        raise RuntimeError("timed out waiting to resume signal cleanup")
+
+
+def trace(frame, event, arg):
+    if event != "line" or paused.is_set():
+        return trace
+    filename = frame.f_code.co_filename
+    source_line = linecache.getline(filename, frame.f_lineno).strip()
+    snapshot_iteration = (
+        filename == wake_file
+        and frame.f_code.co_name == "_unlink_all_live_wake_servers"
+        and frame.f_lineno == cleanup_first_line + 1
+        and source_line == "for server_ref in _LIVE_WAKE_SERVERS:"
+    )
+    weakset_yield = (
+        filename == weakref_file
+        and frame.f_code.co_name == "__iter__"
+        and source_line.startswith("yield")
+    )
+    if snapshot_iteration or weakset_yield:
+        pause_cleanup()
+    return trace
+
+
+def unregister_first():
+    try:
+        if not paused.wait(5):
+            raise RuntimeError("signal cleanup was not paused")
+        first.close()
+    except BaseException as exc:
+        errors.append(exc)
+    finally:
+        resume.set()
+
+
+worker = threading.Thread(target=unregister_first)
+worker.start()
+sys.settrace(trace)
+os.kill(os.getpid(), signal.SIGTERM)
+time.sleep(10)
+if errors:
+    raise RuntimeError(errors)
+"""
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script], env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        returncode = proc.wait(timeout=10)
+        assert returncode == -signal.SIGTERM, proc.stderr.read()
+        assert not (first / "wake.sock").exists()
+        assert not (second / "wake.sock").exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+@pytest.mark.parametrize("action", ["exit", "SIGTERM"])
+def test_fork_child_cleanup_does_not_unlink_parent_sockets(tmp_path: Path, action: str) -> None:
+    first, second = tmp_path / "first", tmp_path / "second"
+    script = f"""
+import os, signal, sys
+from pathlib import Path
+from freehand.wake import WakeServer, probe_wake
+
+first = WakeServer(Path({str(first)!r}), lambda n: None)
+second = WakeServer(Path({str(second)!r}), lambda n: None)
+assert first.start() and second.start()
+servers = (first, second)
+directories = (first.session_dir, second.session_dir)
+inodes = tuple((directory / "wake.sock").lstat().st_ino for directory in directories)
+pid = os.fork()
+if pid == 0:
+    if {action!r} == "exit":
+        sys.exit(0)
+    os.kill(os.getpid(), signal.SIGTERM)
+    os._exit(120)
+_, status = os.waitpid(pid, 0)
+expected = 0 if {action!r} == "exit" else -signal.SIGTERM
+assert os.waitstatus_to_exitcode(status) == expected, status
+assert all(server._thread is not None and server._thread.is_alive() for server in servers)
+for directory, inode in zip(directories, inodes):
+    assert (directory / "wake.sock").lstat().st_ino == inode
+    assert probe_wake(directory)
+for server in servers:
+    server.close()
+"""
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    proc = subprocess.run(
+        [sys.executable, "-c", script], env=env,
+        capture_output=True, text=True, timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
