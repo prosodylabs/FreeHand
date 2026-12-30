@@ -1,0 +1,108 @@
+"""Tests ensuring WakeServer always unlinks only its owned wake.sock on exit or signal."""
+from __future__ import annotations
+
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+
+from freehand.wake import WakeServer
+
+
+def _child_script(session_dir: Path, action: str) -> str:
+    return f"""
+import os, signal, sys, time
+from pathlib import Path
+from freehand.wake import WakeServer
+if {action!r} in ("SIGTERM", "SIGHUP"):
+    signal.signal(getattr(signal, {action!r}), signal.SIG_DFL)
+srv = WakeServer(Path({str(session_dir)!r}), lambda n: None)
+assert srv.start(), "failed to bind wake.sock"
+sys.stdout.write("READY\\n")
+sys.stdout.flush()
+if {action!r} == "exit":
+    sys.exit(0)
+time.sleep(10)
+"""
+
+
+def test_close_unlinks_owned_socket_and_ignores_replacement(tmp_path: Path) -> None:
+    srv = WakeServer(tmp_path, lambda n: None)
+    assert srv.start()
+    sock_path = tmp_path / "wake.sock"
+    assert sock_path.exists()
+    # Replace wake.sock with a different inode to prove close() never unlinks a newer listener's file.
+    sock_path.unlink()
+    other = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        other.bind(str(sock_path))
+        other_ino = sock_path.lstat().st_ino
+        srv.close()
+        assert sock_path.exists()
+        assert sock_path.lstat().st_ino == other_ino
+    finally:
+        other.close()
+        sock_path.unlink(missing_ok=True)
+
+
+def test_normal_exit_unlinks_socket_via_atexit(tmp_path: Path) -> None:
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    proc = subprocess.run(
+        [sys.executable, "-c", _child_script(tmp_path, "exit")],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "READY" in proc.stdout
+    assert not (tmp_path / "wake.sock").exists()
+
+
+@pytest.mark.parametrize("sig_name", ["SIGTERM", "SIGHUP"])
+def test_signal_unlinks_socket_and_preserves_signal_exit(tmp_path: Path, sig_name: str) -> None:
+    sig = getattr(signal, sig_name)
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _child_script(tmp_path, sig_name)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == "READY"
+        assert (tmp_path / "wake.sock").exists()
+        proc.send_signal(sig)
+        rc = proc.wait(timeout=5)
+        assert rc == -sig
+        assert not (tmp_path / "wake.sock").exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_non_main_thread_start_and_close_cleanly(tmp_path: Path) -> None:
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            srv = WakeServer(tmp_path, lambda n: None)
+            assert srv.start()
+            assert (tmp_path / "wake.sock").exists()
+            srv.close()
+            assert not (tmp_path / "wake.sock").exists()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t = threading.Thread(target=run)
+    t.start()
+    t.join(timeout=5)
+    assert not errors
