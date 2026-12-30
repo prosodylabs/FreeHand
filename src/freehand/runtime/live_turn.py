@@ -85,10 +85,16 @@ def _sentence(value: Any) -> str:
     return _redact(_safe_text(value)).strip()
 
 
-def _sentence_end(value: str) -> int | None:
-    """Return the first complete sentence boundary without splitting filenames or decimals."""
+def _sentence_end(value: str, *, final: bool = False) -> int | None:
+    """Find a boundary without finalising punctuation that a later chunk may extend."""
     for index, char in enumerate(value):
-        if char not in ".!?" or index + 1 < len(value) and not value[index + 1].isspace():
+        if char not in ".!?":
+            continue
+        if index + 1 == len(value):
+            if final:
+                return index + 1
+            continue
+        if not value[index + 1].isspace():
             continue
         if char == ".":
             before = value[index - 1] if index else ""
@@ -104,7 +110,7 @@ def _sentence_end(value: str) -> int | None:
 def _valid_sentence(value: str) -> bool:
     if not value or _utf16_len(value) > MAX_PROGRESS_CHARS:
         return False
-    end = _sentence_end(value)
+    end = _sentence_end(value, final=True)
     return end is not None and not value[end:].strip()
 
 
@@ -159,6 +165,7 @@ class LiveTurn:
         self._request_id: str | None = None
         self._progress: list[str] = []
         self._progress_parts = ""
+        self._progress_dropping = False
         self._text = ""
         self._tools: dict[str, dict[str, Any]] = {}
         self._starts: dict[str, float] = {}
@@ -172,6 +179,8 @@ class LiveTurn:
         self._published: dict[str, Any] | None = None
         self._published_full: dict[str, Any] | None = None
         self._last_published_seq = self._seq
+        self._baseline_seq = self._seq
+        self._baseline_owner: str | None = None
         self._stale = False
         self.last_error: Exception | None = None
 
@@ -208,6 +217,45 @@ class LiveTurn:
     def _refresh_seq_locked(self) -> None:
         self._seq = max(self._seq, self._read_seq(), self._read_highwater())
 
+    def _mark_stale_locked(self) -> None:
+        self._stale = True
+        self._dirty = False
+        self.last_error = OSError("live state changed by another publisher")
+        self._cancel_timer_locked()
+
+    def _check_disk_baseline_locked(self) -> bool:
+        """Refuse to adopt a sequence or owner published after the last owned write."""
+        current = self._read_current()
+        highwater = self._read_highwater()
+        current_seq = current.get("seq") if current is not None else None
+        expected_seq = self._last_published_seq if self._published_full is not None else self._baseline_seq
+        expected_owner = (self._published_full.get("request_id") if self._published_full is not None
+                          else self._baseline_owner)
+        if highwater > expected_seq or (type(current_seq) is int and current_seq > expected_seq):
+            self._mark_stale_locked()
+            return False
+        if type(current_seq) is int and current_seq == expected_seq:
+            if current.get("request_id") != expected_owner:
+                self._mark_stale_locked()
+                return False
+        return True
+
+    def _capture_baseline_locked(self) -> None:
+        current = self._read_current()
+        self._baseline_seq = self._seq
+        self._baseline_owner = (current.get("request_id") if current is not None
+                                and isinstance(current.get("request_id"), str) else None)
+
+    def _release_stale_locked(self) -> None:
+        self._active = False
+        self._active_tool = None
+        self._request_id = None
+        self._tools = {}
+        self._starts = {}
+        self._dirty = False
+        self._generation += 1
+        self._cancel_timer_locked()
+
     def start(self, request_id: str | None = None) -> None:
         try:
             with self._lock:
@@ -216,12 +264,15 @@ class LiveTurn:
                 self._refresh_seq_locked()
                 if self._seq >= MAX_SEQUENCE:
                     raise OverflowError("live-turn sequence exhausted; refusing to write")
+                # Capture ownership before the initial write, including when that write fails.
+                self._capture_baseline_locked()
                 self._active = True
                 self._stale = False
                 self._request_id = _safe_text(request_id) or None
                 self._started_at = _finite(self.clock())
                 self._progress = []
                 self._progress_parts = ""
+                self._progress_dropping = False
                 self._text = ""
                 self._tools = {}
                 self._starts = {}
@@ -243,35 +294,75 @@ class LiveTurn:
         """Publish only bounded, redacted complete sentences, never raw thought fragments."""
         try:
             raw = _redact(_safe_text(chunk))
-            if not raw:
-                return
             with self._lock:
                 if not self._active:
                     return
-                if complete:
-                    candidates, self._progress_parts = [raw], ""
-                else:
-                    # Stream chunks are fragments; do not invent spaces between words.
-                    self._progress_parts += raw
-                    end = _sentence_end(self._progress_parts)
-                    if end is None:
-                        if _utf16_len(self._progress_parts) > MAX_PROGRESS_CHARS:
-                            self._progress_parts = ""
-                        return
-                    candidates = [self._progress_parts[:end]]
-                    self._progress_parts = self._progress_parts[end:]
+                if not raw and not complete:
+                    return
                 changed = False
-                for candidate in candidates:
-                    candidate = _sentence(candidate)
-                    if _valid_sentence(candidate) and self._progress[-1:] != [candidate]:
-                        self._progress = [*(self._progress + [candidate])[-MAX_PROGRESS:]]
-                        changed = True
+                if complete:
+                    # A complete unit explicitly ends the preceding thought part.
+                    changed = self._drain_progress(final=True)
+                    self._progress_parts = ""
+                    self._progress_dropping = False
+                self._progress_parts += raw
+                changed = self._drain_progress(final=complete) or changed
+                if complete:
+                    self._progress_parts = ""
+                    self._progress_dropping = False
                 if changed:
                     self._dirty = True
                     self._write_locked()
         except Exception as exc:  # noqa: BLE001
             self.last_error = exc
             self._dirty = False
+
+    def progress_part_end(self) -> None:
+        """Finish a thought part without joining it to the next part or agent message."""
+        try:
+            with self._lock:
+                if not self._active:
+                    return
+                changed = self._drain_progress(final=True)
+                self._progress_parts = ""
+                self._progress_dropping = False
+                if changed:
+                    self._dirty = True
+                    self._write_locked()
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = exc
+            self._dirty = False
+
+    def _drain_progress(self, *, final: bool) -> bool:
+        """Drain whole units and discard an overlong unit through its next boundary."""
+        changed = False
+        while self._progress_parts:
+            end = _sentence_end(self._progress_parts, final=final)
+            if self._progress_dropping:
+                if end is None:
+                    # Retain only enough context to recognise a boundary spanning two chunks.
+                    self._progress_parts = self._progress_parts[-2:]
+                    return changed
+                self._progress_parts = self._progress_parts[end:]
+                self._progress_dropping = False
+                continue
+            if end is not None:
+                candidate = _sentence(self._progress_parts[:end])
+                if _utf16_len(candidate) > MAX_PROGRESS_CHARS:
+                    # Discard an overlong complete unit without exposing its suffix.
+                    self._progress_parts = self._progress_parts[end:]
+                    continue
+                if _valid_sentence(candidate) and self._progress[-1:] != [candidate]:
+                    self._progress = [*(self._progress + [candidate])[-MAX_PROGRESS:]]
+                    changed = True
+                self._progress_parts = self._progress_parts[end:]
+                continue
+            if _utf16_len(self._progress_parts) > MAX_PROGRESS_CHARS:
+                # No boundary yet: discard the whole overlong unit through its next boundary.
+                self._progress_dropping = True
+                self._progress_parts = self._progress_parts[-2:]
+            return changed
+        return changed
 
     def text(self, text: Any, *, force: bool = False) -> None:
         try:
@@ -379,11 +470,8 @@ class LiveTurn:
     def finish(self) -> None:
         try:
             with self._lock:
-                current = self._read_current()
-                if current is not None and type(current.get("seq")) is int and current["seq"] > self._seq:
-                    self._stale = True
-                    self._dirty = False
-                    self._cancel_timer_locked()
+                if self._stale or not self._check_disk_baseline_locked():
+                    self._release_stale_locked()
                     return
                 self._active = False
                 self._active_tool = None
@@ -431,6 +519,7 @@ class LiveTurn:
     def _flush(self, generation: int | None = None, token: object | None = None) -> None:
         try:
             with self._lock:
+                explicit = generation is None and token is None
                 if generation is not None and generation != self._generation:
                     return
                 if token is not None and token is not self._timer_token:
@@ -438,6 +527,13 @@ class LiveTurn:
                 if token is not None:
                     self._timer = None
                     self._timer_token = None
+                if explicit and self._active:
+                    # Only an explicit flush makes a trailing punctuation mark final; timer writes do not.
+                    changed = self._drain_progress(final=True)
+                    self._progress_parts = ""
+                    self._progress_dropping = False
+                    if changed:
+                        self._dirty = True
                 if self._dirty and not self._stale:
                     self._write_now_locked(self._clock_now())
         except Exception as exc:  # noqa: BLE001
@@ -453,7 +549,7 @@ class LiveTurn:
                 "text": data["text"], "tool_summary": data["tool_summary"], "active_tool": active_tool}
 
     def _write_now_locked(self, now: float, *, force: bool = False) -> None:
-        if self._stale:
+        if self._stale or not self._check_disk_baseline_locked():
             return
         self._refresh_seq_locked()
         if self._seq >= MAX_SEQUENCE:
@@ -464,16 +560,10 @@ class LiveTurn:
         # A newer on-disk publisher owns the file even if this publisher never published its first write.
         current = self._read_current()
         if current is not None and type(current.get("seq")) is int and current["seq"] > self._seq:
-            self._stale = True
-            self._dirty = False
-            self.last_error = OSError("live state changed by another publisher")
-            self._cancel_timer_locked()
+            self._mark_stale_locked()
             return
         if self._published is not None and self._seq > self._last_published_seq:
-            self._stale = True
-            self._dirty = False
-            self.last_error = OSError("live state changed by another publisher")
-            self._cancel_timer_locked()
+            self._mark_stale_locked()
             return
         active_tool = None
         if self._active and self._active_tool in self._tools:
@@ -498,16 +588,27 @@ class LiveTurn:
             return
         payload = self._encode_payload(data)
         if payload is None:
-            # Preserve a valid snapshot by trimming text, never by splitting a Unicode scalar.
+            # Find the largest scalar-safe prefix whose complete JSON is within the byte budget.  Each added
+            # scalar adds a positive encoded contribution, so binary search avoids one full encode per scalar.
             original = data["text"]
-            while original and payload is None:
-                next_text = _utf16_trim(original, _utf16_len(original) - 1)
-                if next_text == original:
-                    break
-                original = next_text
-                data["text"] = original
-                payload = self._encode_payload(data)
-            if payload is None:
+            low, high = 0, len(original)
+            best_payload = None
+            best_text = ""
+            while low <= high:
+                middle = (low + high) // 2
+                candidate = original[:middle]
+                data["text"] = candidate
+                candidate_payload = self._encode_payload(data)
+                if candidate_payload is not None:
+                    best_payload = candidate_payload
+                    best_text = candidate
+                    low = middle + 1
+                else:
+                    high = middle - 1
+            if best_payload is not None:
+                data["text"] = best_text
+                payload = best_payload
+            else:
                 data["text"] = ""
                 payload = self._encode_payload(data)
         if payload is None:

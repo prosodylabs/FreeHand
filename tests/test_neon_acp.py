@@ -83,6 +83,9 @@ for line in sys.stdin:
         if sid == "stale-session" or (home / "reject_resume").exists():
             send(id=req["id"], error=dict(code=-32002, message="Session not found"))
             continue
+        if home.name == "second" and (home / "reject_cross_resume").exists():
+            send(id=req["id"], error=dict(code=-32000, message="Incompatible trajectory signature"))
+            continue
         synced_db = home / ".gemini" / "antigravity-cli" / "conversations" / f"{sid}.db"
         assert sid == "conversation-" + home.name or synced_db.is_file()
         result = dict(sessionId=sid)
@@ -119,7 +122,8 @@ for line in sys.stdin:
         ])
         update("tool_call", toolCallId="one", kind="read", title="Read a file", status="in_progress",
                rawInput={"hidden": "secret_internal", "Path": "notes.txt"})
-        if prompt.strip().endswith("reject_cross_resume") and home.name == "second" and sid != "conversation-second":
+        if prompt.strip().endswith("trajectory_after_read"):
+            update("tool_call_update", toolCallId="one", status="completed")
             send(id=req["id"], error=dict(code=-32000, message="Incompatible trajectory signature"))
             continue
         if prompt.strip().endswith("hold-for-wake"):
@@ -1033,7 +1037,8 @@ def test_cross_profile_agy_cycles_state_and_resumes_without_handoff(neon, monkey
     last_p1_prompt = [r for r in p1_records if r["method"] == "session/prompt"][-1]["params"]["prompt"][0]["text"]
     assert last_p1_prompt == "back on p1"
 
-    # If a cross-profile resumed prompt is rejected pre-mutation, FreeHand falls back cleanly to session/new + handoff.
+    # A cross-profile resume rejected during setup may fall back cleanly to session/new + handoff.
+    (homes[1] / "reject_cross_resume").touch()
     remaining[homes[0]] = 0
     remaining[homes[1]] = 50
     for h in homes:
@@ -1047,6 +1052,67 @@ def test_cross_profile_agy_cycles_state_and_resumes_without_handoff(neon, monkey
     assert any(r["method"] == "session/new" for r in p2_records2)
     fallback_prompt = [r for r in p2_records2 if r["method"] == "session/prompt"][-1]["params"]["prompt"][0]["text"]
     assert "Previous conversation (for context):" in fallback_prompt and "back on p1" in fallback_prompt
+
+
+def test_neon_completed_read_trajectory_error_never_starts_fresh_session(neon, monkeypatch):
+    import sqlite3
+
+    a, homes, remaining = neon
+    monkeypatch.setattr(subs, "login_status", lambda h: (True, subs.cooldowns.account_key("neon", h)))
+    assert a.submit("hello") == ("replied", "answer")
+    cid = a.meta["antigravity"]["id"]
+    conv_dir = homes[0] / ".gemini/antigravity-cli/conversations"
+    conv_dir.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(str(conv_dir / f"{cid}.db")) as con:
+        con.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, label TEXT)")
+        con.execute("INSERT INTO steps VALUES (1, 'completed read')")
+
+    remaining[homes[0]] = 0
+    remaining[homes[1]] = 50
+    for home in homes:
+        key = a._profile_keys.get(str(home))
+        if key:
+            subs.cooldowns.clear(key)
+    a.agy_balances.clear()
+    before = [json.loads(line) for line in (homes[1] / "meta.jsonl").read_text().splitlines()] \
+        if (homes[1] / "meta.jsonl").exists() else []
+    journal_before = (a.h / "log/journal.jsonl").read_text().splitlines()
+    status, _ = a.submit("trajectory_after_read")
+    assert status == "error"
+    records = [json.loads(line) for line in (homes[1] / "meta.jsonl").read_text().splitlines()]
+    new_records = records[len(before):]
+    assert len([r for r in new_records if r["method"] == "session/prompt"]) == 1
+    assert not any(r["method"] == "session/new" for r in new_records)
+    journal = [json.loads(line) for line in (a.h / "log/journal.jsonl").read_text().splitlines()]
+    current_rows = journal[len(journal_before):]
+    assert any(row.get("kind") == "agy_tool" and row.get("tool_kind") == "read"
+               and row.get("status") == "completed" for row in current_rows)
+
+
+def test_neon_session_unavailable_callback_after_completed_edit_never_replays(neon, monkeypatch):
+    a, homes, _ = neon
+    assert a.submit("hello") == ("replied", "answer")
+    original_observe = a.observe
+
+    def unavailable_after_edit(kind, **data):
+        original_observe(kind, **data)
+        if (kind == "agy_tool" and data.get("tool_kind") == "edit"
+                and data.get("status") == "completed"):
+            raise neon_acp.SessionUnavailable("injected callback failure")
+
+    monkeypatch.setattr(a, "observe", unavailable_after_edit)
+    before = [json.loads(line) for line in (homes[0] / "meta.jsonl").read_text().splitlines()]
+    journal_before = (a.h / "log/journal.jsonl").read_text().splitlines()
+    status, _ = a.submit("callback_after_edit")
+    assert status == "error"
+    records = [json.loads(line) for line in (homes[0] / "meta.jsonl").read_text().splitlines()]
+    new_records = records[len(before):]
+    assert len([r for r in new_records if r["method"] == "session/prompt"]) == 1
+    assert not any(r["method"] == "session/new" for r in new_records)
+    journal = [json.loads(line) for line in (a.h / "log/journal.jsonl").read_text().splitlines()]
+    current_rows = journal[len(journal_before):]
+    assert any(row.get("kind") == "agy_tool" and row.get("tool_kind") == "edit"
+               and row.get("status") == "completed" for row in current_rows)
 
 
 def test_openrouter_detour_resumes_natively_on_cycled_agy_profile(neon, monkeypatch):

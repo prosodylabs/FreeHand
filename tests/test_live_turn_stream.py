@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import collections
 import json
+import os
 import queue
 import socket
 import stat
@@ -480,6 +481,100 @@ def test_live_progress_preserves_chunks_filenames_decimals_and_whole_units(tmp_p
     publisher.finish()
 
 
+def test_live_progress_holds_chunk_periods_and_discards_overflow_units(tmp_path):
+    publisher = LiveTurn(tmp_path)
+    publisher.start("request")
+    for chunks, expected in (
+            (tuple("Read config.json then run tests."), ["Read config.json then run tests."]),
+            (("Reviewing 3.", "14 seconds."), ["Reviewing 3.14 seconds."])):
+        for chunk in chunks:
+            publisher.progress(chunk)
+        publisher._flush()
+        assert json.loads(publisher.path.read_bytes())["progress"] == expected
+        publisher.finish()
+        publisher = LiveTurn(tmp_path)
+        publisher.start("request")
+    publisher.progress("x" * 241)
+    publisher.progress("yyyyyyyy.")
+    publisher._flush()
+    assert json.loads(publisher.path.read_bytes())["progress"] == []
+    publisher.progress("🦉" * 121)
+    publisher.progress("🦉" * 4 + ".")
+    publisher._flush()
+    assert json.loads(publisher.path.read_bytes())["progress"] == []
+    publisher.progress("One. Two. Three.")
+    publisher._flush()
+    assert json.loads(publisher.path.read_bytes())["progress"] == ["One.", "Two.", "Three."]
+    publisher.finish()
+    publisher = LiveTurn(tmp_path)
+    publisher.start("request")
+    publisher.progress("Not done yet")
+    publisher.progress_part_end()
+    publisher.progress("Next task done.")
+    publisher._flush()
+    assert json.loads(publisher.path.read_bytes())["progress"] == ["Next task done."]
+    publisher.finish()
+
+
+def test_live_failed_initial_publication_cannot_steal_new_owner(tmp_path, monkeypatch):
+    original_replace = __import__("os").replace
+    for variant in ("text", "tool", "switch", "flush"):
+        root = tmp_path / variant
+        first, second = LiveTurn(root), LiveTurn(root)
+        calls = [0]
+        def fail_first(source, destination):
+            calls[0] += 1
+            if calls[0] == 1:
+                raise OSError("A initial write failed")
+            return original_replace(source, destination)
+        monkeypatch.setattr("freehand.runtime.live_turn.os.replace", fail_first)
+        first.start("A")
+        assert first.last_error is not None and not first.path.exists()
+        monkeypatch.setattr("freehand.runtime.live_turn.os.replace", original_replace)
+        second.start("B")
+        before = json.loads(first.path.read_bytes())
+        if variant == "text":
+            first.text("came late", force=True)
+        elif variant == "tool":
+            first.tool("late", {"tool_kind": "read", "status": "in_progress"})
+        elif variant == "switch":
+            first.switch_request("late", "came late")
+        else:
+            first._dirty = True
+            first._flush()
+        assert first._stale
+        assert json.loads(first.path.read_bytes()) == before
+        first.finish()
+        assert not first._active
+        assert json.loads(first.path.read_bytes()) == before
+        second.finish()
+        first.start("C")
+        current = json.loads(first.path.read_bytes())
+        assert current["request_id"] == "C" and current["text"] == ""
+        first.finish()
+
+
+def test_live_encoded_size_trimming_uses_binary_search(tmp_path, monkeypatch):
+    import freehand.runtime.live_turn as runtime_live
+    original = runtime_live.LiveTurn.__dict__["_encode_payload"].__func__
+    for label, text in (("CJK", "界" * 24000), ("controls", "\x01" * 24000)):
+        monkeypatch.setattr(runtime_live.LiveTurn, "_encode_payload", staticmethod(original), raising=True)
+        publisher = LiveTurn(tmp_path / label)
+        publisher.start("request")
+        monkeypatch.setattr(runtime_live.LiveTurn, "_encode_payload", staticmethod(original))
+        calls = [0]
+        def counted(data):
+            calls[0] += 1
+            return original(data)
+        monkeypatch.setattr(runtime_live.LiveTurn, "_encode_payload", staticmethod(counted))
+        publisher.text(text, force=True)
+        assert publisher.path.stat().st_size <= 65536
+        assert calls[0] < 50, (label, calls[0])
+        data = json.loads(publisher.path.read_bytes())
+        assert data["text"]
+        publisher.finish()
+
+
 def test_live_owner_sequence_and_clock_are_fail_closed(tmp_path):
     with pytest.raises(ValueError):
         LiveTurn(tmp_path, session_id="wrong")
@@ -653,24 +748,102 @@ def test_worker_popen_oserror_is_clean_setup_protocol_error(tmp_path, monkeypatc
         neon_acp.Client({}, key)
 
 
-def test_live_writer_matches_mobile_reader_contract(tmp_path, monkeypatch):
-    import importlib.util
-    reader_path = Path("/home/jordan/Documents/worktrees/agents-live-chat-1230/mobile/node.py")
-    monkeypatch.syspath_prepend(str(reader_path.parent.parent))
-    spec = importlib.util.spec_from_file_location("mobile.node", reader_path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+def _validate_live_turn_file(path: Path) -> dict | None:
+    """Self-contained strict reader for the freehand-live-turn-v1 on-disk contract."""
+    import math
+    import re
 
+    def reject_constant(_):
+        raise ValueError("non-finite JSON")
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    try:
+        path = path.resolve()
+        raw = path.read_bytes()
+        if len(raw) > 65536:
+            return None
+        value = json.loads(raw.decode("utf-8", errors="strict"), parse_constant=reject_constant,
+                           object_pairs_hook=unique_object)
+    except (OSError, UnicodeError, ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(value, dict) or set(value) != {
+            "schema", "session_id", "seq", "active", "started_at", "updated_at", "request_id", "progress",
+            "text", "tool_summary", "active_tool"}:
+        return None
+    if value["schema"] != SCHEMA or value["session_id"] != path.parent.parent.name:
+        return None
+    if type(value["seq"]) is not int or not 1 <= value["seq"] <= 9007199254740991:
+        return None
+    if type(value["active"]) is not bool:
+        return None
+
+    def number(item):
+        if type(item) not in (int, float):
+            return False
+        try:
+            return math.isfinite(item) and 0 <= item <= 253402300799
+        except (OverflowError, ValueError):
+            return False
+
+    def scalar(value, limit):
+        return (isinstance(value, str) and not any(0xD800 <= ord(char) <= 0xDFFF for char in value)
+                and _utf16(value) <= limit)
+
+    started, updated = value["started_at"], value["updated_at"]
+    if not number(started) or not number(updated) or updated < started:
+        return None
+    request_id = value["request_id"]
+    if request_id is not None and (not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{32}", request_id)):
+        return None
+    progress = value["progress"]
+    if (not isinstance(progress, list) or len(progress) > 6
+            or not all(scalar(item, 240) for item in progress)):
+        return None
+    if not scalar(value["text"], 24000) or not scalar(value["tool_summary"], 240):
+        return None
+    tool = value["active_tool"]
+    if tool is not None and (not isinstance(tool, dict) or set(tool) != {"title", "kind", "elapsed_s"}
+                             or not scalar(tool["title"], 180) or not scalar(tool["kind"], 80)
+                             or not number(tool["elapsed_s"])):
+        return None
+    return value
+
+
+def test_live_writer_matches_mobile_reader_contract(tmp_path, monkeypatch):
     publisher = LiveTurn(tmp_path)
     publisher.start("a" * 32)
     publisher.text("界" * 24000)
     publisher.progress("🦉" * 125 + ".", complete=True)
     publisher._flush()
     assert publisher.path.stat().st_size <= 65536
-    assert module.read_live_turn(publisher.path) is not None
+    assert _validate_live_turn_file(publisher.path) is not None
     data = json.loads(publisher.path.read_bytes())
     assert _utf16(data["text"]) <= 24000
     assert _utf16(data["tool_summary"]) <= 240
+    publisher.finish()
+    assert _validate_live_turn_file(publisher.path) is not None
+
+
+def test_live_writer_matches_external_reader_when_configured(tmp_path, monkeypatch):
+    agents_repo = os.environ.get("FREEHAND_AGENTS_REPO")
+    if not agents_repo:
+        pytest.skip("optional external reader integration; set FREEHAND_AGENTS_REPO to enable")
+    import importlib.util
+    reader_path = Path(agents_repo) / "mobile" / "node.py"
+    monkeypatch.syspath_prepend(str(reader_path.parent.parent))
+    spec = importlib.util.spec_from_file_location("mobile.node", reader_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    publisher = LiveTurn(tmp_path)
+    publisher.start("a" * 32)
+    publisher.text("界" * 24000)
     publisher.finish()
     assert module.read_live_turn(publisher.path) is not None
 

@@ -804,7 +804,8 @@ class Client:
                     if latest is not None:
                         return latest
                 detail = _sanitize_error(err.get("message"))
-                if method == "session/prompt" and key == primary and "incompatible trajectory" in detail.lower():
+                if (method == "session/prompt" and key == primary
+                        and not agent._acp_prompt_dispatched and "incompatible trajectory" in detail.lower()):
                     agent._acp_prompt_rejected = True
                 suffix = f": {detail}" if detail else "."
                 raise ProtocolError(f"ACP failed during {method}{suffix}", code=code, detail=detail)
@@ -1070,8 +1071,13 @@ class Client:
                     exc.chats = value
                 elif key != "prompt_dispatched":
                     setattr(exc, key, getattr(exc, key) or value)
-            exc.prompt_dispatched = bool(agent._acp_prompt_dispatched)
-            exc.setup_rejected = bool(agent._acp_prompt_rejected)
+            # Preserve evidence carried by the exception as well as the agent's current run state.
+            exc.prompt_dispatched = bool(agent._acp_prompt_dispatched or exc.prompt_dispatched)
+            # A peer rejection after dispatch or a tool result is not a setup rejection and must never authorize replay.
+            exc.setup_rejected = bool(
+                (exc.setup_rejected or agent._acp_prompt_rejected)
+                and not exc.prompt_dispatched and not exc.mutated and not details["tools"]
+            )
             exc.quota_exhausted = exc.quota_exhausted or _is_quota_error(
                 exc.code, exc.detail, str(exc), self.stderr_tail)
             if agent._acp_prompt_dispatched:
@@ -1096,6 +1102,9 @@ class Client:
             close_thought()
             if agent._acp_prompt_dispatched:
                 protocol = ProtocolError("Invalid or interrupted ACP exchange after prompt dispatch.", **evidence())
+                protocol.prompt_dispatched = bool(
+                    protocol.prompt_dispatched or getattr(exc, "prompt_dispatched", False))
+                protocol.setup_rejected = False
                 protocol.disconnected = isinstance(exc, OSError)
                 for key in tool_order:
                     if key in tools:
@@ -1166,6 +1175,10 @@ def run(agent: Any, env: dict, identity: WorkerKey, resume: str | None, blocks: 
     complete = False
     watchdog: threading.Timer | None = None
     client = None
+    # Each ACP run owns its dispatch evidence; a setup failure must not inherit the previous turn's prompt.
+    agent._acp_prompt_dispatched = False
+    agent._acp_prompt_rejected = False
+    agent._acp_prompt_evidence = {}
     try:
         if not agent._neon_client:
             agent._neon_client = Client(env, identity)

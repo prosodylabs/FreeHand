@@ -860,6 +860,33 @@ def _format_protocol_error(exc: neon_acp.ProtocolError) -> str:
     return f"{text} Check the workspace before retrying. No task was replayed."
 
 
+def _pre_dispatch_setup_failure(exc: BaseException, agent: Any = None) -> bool:
+    """Return whether an ACP failure proves that no prompt or workspace action was dispatched."""
+    evidence = getattr(agent, "_acp_prompt_evidence", {}) if agent is not None else {}
+    if not isinstance(evidence, dict):
+        evidence = {}
+    dispatched = bool(
+        getattr(exc, "prompt_dispatched", False)
+        or getattr(agent, "_acp_prompt_dispatched", False)
+        or evidence.get("prompt_dispatched", False)
+    )
+    mutated = bool(getattr(exc, "mutated", False) or evidence.get("mutated", False))
+    tools = getattr(exc, "tools", None) or evidence.get("tools")
+    partial_text = getattr(exc, "partial_text", "") or evidence.get("partial_text", "")
+    return (
+        not dispatched
+        and not mutated
+        and not tools
+        and not partial_text
+        and not getattr(exc, "has_children", False)
+        and not evidence.get("has_children", False)
+        and not getattr(exc, "has_wakes", False)
+        and not evidence.get("has_wakes", False)
+        and not getattr(exc, "has_chats", False)
+        and not evidence.get("has_chats", False)
+    )
+
+
 def _acp(agent: Any, home: str, model: str, mode: str, resume: str | None, fork_from: str | None,
          blocks: list[dict[str, Any]], *, fallback_blocks: list[dict[str, Any]] | None = None) -> dict:
     # ACP has no per-prompt --settings override. Verify the effective setting before opening a worker.
@@ -890,13 +917,15 @@ def _acp(agent: Any, home: str, model: str, mode: str, resume: str | None, fork_
     try:
         return neon_acp.run(agent, env, identity, resume, blocks, model=model, mode=mode, fork_from=fork_from,
                             mcp_servers=mcp_servers, system_append=sys_append)
-    except neon_acp.SessionUnavailable:
-        # Stale/purged external session ID or failed fork before any tool ran: start fresh with visible history.
-        if fallback_blocks is None:
-            raise AntigravityError(
-                "Antigravity could not resume the saved session. Check the workspace before retrying. "
-                "No task was replayed."
-            ) from None
+    except neon_acp.SessionUnavailable as exc:
+        # Only a failure proven before dispatch may start a fresh session. Exception subtype alone is not evidence.
+        if fallback_blocks is None or not _pre_dispatch_setup_failure(exc, agent):
+            if fallback_blocks is None:
+                raise AntigravityError(
+                    "Antigravity could not resume the saved session. Check the workspace before retrying. "
+                    "No task was replayed."
+                ) from exc
+            raise AntigravityError(_format_protocol_error(exc)) from exc
         neon_acp.close(agent)
         return neon_acp.run(agent, env, identity, None, fallback_blocks, model=model, mode=mode,
                             mcp_servers=mcp_servers, system_append=sys_append)
@@ -1323,14 +1352,11 @@ def neon(agent: Any) -> str | None:
                                       preserve_output=True)
                         continue
                     _save_agy_conversation(agent, home, cid)
-                trajectory_rejected = (
-                    getattr(exc, "setup_rejected", False)
+                setup_rejected = (
+                    _pre_dispatch_setup_failure(exc, agent)
                     and not agent._acp_persistence_failed
-                    and not exc.mutated and not exc.has_children and not exc.has_wakes
-                    and not exc.has_chats and not exc.partial_text
                     and not exc.disconnected and not exc.timed_out
                 )
-                setup_rejected = not exc.prompt_dispatched or trajectory_rejected
                 if (cross_profile and setup_rejected and not exc.mutated and not exc.has_chats
                     and continue_from is None and fallback_blocks is not None):
                     # Cross-profile trajectory rejected before any workspace mutation: start fresh with handoff.

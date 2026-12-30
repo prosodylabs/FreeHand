@@ -859,10 +859,14 @@ class Agent:
             event = data.get("event")
             payload = data.get("data") or {}
             if event == "response.output_text.delta":
+                # Agent output ends the current thought part; never join later thoughts to it.
+                self.live_turn.progress_part_end()
                 self._live_text_delta(payload.get("request_id") or data.get("request_id"),
                                       payload.get("delta") or "")
             elif event == "response.reasoning_summary_text.delta":
                 self.live_turn.progress(payload.get("delta"))
+            elif event in ("response.reasoning_summary_part.added", "response.reasoning_summary_part.done"):
+                self.live_turn.progress_part_end()
         elif kind == "agy_stream_handoff":
             self._switch_live_request(data.get("request_id"))
         elif kind == "steer_continued":
