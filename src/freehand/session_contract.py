@@ -45,13 +45,15 @@ class SessionContract:
     def __init__(self, directory: Path, inspect: Callable[[], dict], *, lock=None,
                  notify: Callable[[], None] | None = None, interrupt: Callable[[], None] | None = None,
                  get_model: Callable[[], dict] | None = None,
-                 set_model: Callable[[str, str | None, bool, bool], dict] | None = None):
+                 set_model: Callable[[str, str | None, bool, bool], dict] | None = None,
+                 on_resume: Callable[[], None] | None = None):
         import fcntl  # The authenticated listener is Linux-only.
 
         self.sid, self.inspect = directory.name, inspect
         self.lock = lock or threading.RLock()
         self.notify, self.interrupt = notify, interrupt
         self.get_model, self.set_model = get_model, set_model
+        self.on_resume = on_resume
         self.root = directory / ".state/session-contract"
         self.db: sqlite3.Connection | None = None
         self.recovery: str | None = None
@@ -298,6 +300,9 @@ class SessionContract:
             if self.notify and (op == "session.submit" or op == "session.recover" or op == "session.set_model"
                                 or (op == "session.control" and args["action"] == "resume")):
                 self.notify()
+            if (op == "session.control" and args["action"] == "resume" and self.on_resume is not None
+                    and not ui.get("busy") and not self.recovery):
+                self.on_resume()
             return dict(envelope, ok=True, **data)
 
     def _operation(self, op: str, args: dict, ui: dict) -> dict:

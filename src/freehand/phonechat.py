@@ -137,9 +137,9 @@ class Reply:
                 while time.monotonic() < deadline:
                     with self.changed:
                         self.changed.wait_for(lambda: self.closed or self.text != previous, 4)
-                        if self.closed:
-                            return
                         current = self.text
+                        if self.closed and current == previous:
+                            return
                     # A retry or a tool boundary replaces the provisional text, never the saved journal.
                     if current == previous:
                         send({})  # Heartbeat for the hub during a long model call.
@@ -173,6 +173,7 @@ class OwnerChat:
         self.sid = sid
         self.on_chat = on_chat
         self.seen: set[str] = set()
+        self.durable: set[str] = set()
         self.inspect = inspect
         self.contract: SessionContract | None = None
         self.latest: tuple[str, Reply] | None = None
@@ -219,19 +220,22 @@ class OwnerChat:
                 or req["session_id"] != self.sid):
             raise ValueError
         key, text = req["requestId"], req["message"]
-        if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{32}", key) or key in self.seen:
+        if not hub_peer(conn):
+            raise ValueError
+        if (not isinstance(key, str) or not re.fullmatch("[0-9a-f]{32}", key)
+                or key in self.seen or key in self.durable):
             raise ValueError
         if (not isinstance(text, str) or not text.strip() or len(text.encode()) > 8192
                 or text.lstrip().startswith(("/", "!")) or re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", text)):
             raise ValueError
-        if not hub_peer(conn):
-            raise ValueError
         message = PhoneText(text)
         message.images = _images(req["images"]) if "images" in req else []
         message.request_id = key
-        self.seen.add(key)
         message.reply = Reply()
         status = self.on_chat(message)
+        if status in ("full", "storage"):
+            return {"ok": False, "error": "chat queue full" if status == "full" else "chat could not be preserved"}
+        self.seen.add(key)
         if self.latest:
             self.latest[1].close()
         self.latest = key, message.reply

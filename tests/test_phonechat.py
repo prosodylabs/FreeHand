@@ -17,6 +17,8 @@ from unittest.mock import Mock
 import pytest
 
 from freehand import ui, wake
+from freehand.phonechat import Reply
+from repl_driver import wait_until
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux" or not hasattr(socket, "SO_PEERCRED"), reason="Linux peers")
 MESSAGE = {"op": "chat", "session_id": "one", "requestId": "ab" * 16, "message": "literal @notes [Image #1]\nhi 🦉"}
@@ -260,7 +262,10 @@ def test_acp_queue_on_turn_completion_or_failure(terminal, hub, monkeypatch, suc
         app.start_turn.assert_called_once_with(MESSAGE["message"], [])
     else:
         app.start_turn.assert_not_called()
-    assert not app._chat_pending and not (app.dir / ".state").exists()
+    if success:
+        assert not app._chat_pending and not (app.dir / ".state").exists()
+    else:
+        assert len(app._chat_pending) == 1 and app._chat_paused
 
 
 def test_private_host_opt_in_and_explicit_opt_out(terminal, hub, monkeypatch):
@@ -336,6 +341,8 @@ def test_terminal_to_authenticated_wake_and_back(tmp_path, monkeypatch):
                 rows = [json.loads(line) for line in (directory / "log/journal.jsonl").read_text().splitlines()]
                 users = [r["text"] for r in rows if r.get("kind") == "user" and not r.get("context_only")]
                 assert users[-2:] == ["Continue from phone", "Back at terminal"]
+                phone_row = next(r for r in rows if r.get("kind") == "user" and r.get("requestId") == request["requestId"])
+                assert phone_row["text"].endswith("Continue from phone") and phone_row["images"] == 0
             finally:
                 driver.send("\x15")
                 wait_until(lambda: not driver.app.prompt.buffer.text)
@@ -569,7 +576,6 @@ def test_busy_image_pty_native_turn_once(tmp_path, monkeypatch):
     from fakes import FakeResponses, say
     from freehand import session
     from pty_driver import Pty, environment
-    from repl_driver import wait_until
 
     release = threading.Event()
 
@@ -623,3 +629,110 @@ def test_busy_image_pty_native_turn_once(tmp_path, monkeypatch):
             release.set()
             term.close()
             fake.close()
+
+
+def _phone_message(text, request_id, images=None):
+    message = ui._PhoneText(text)
+    message.request_id = request_id
+    message.images = images or []
+    message.reply = Reply()
+    return message
+
+
+def test_cap_counts_settled_and_acknowledged_chats(terminal):
+    app = terminal
+    owner = Mock()
+    owner.chat = Mock()
+    owner.contract = None
+    app._wake_server = owner
+    chats = [_phone_message(str(n), f"{n:032x}") for n in range(1, 33)]
+    app._chat_pending.extend(chats[:30])
+    app._chat_acknowledged[chats[30].request_id] = chats[30]
+    app._chat_settled[chats[31].request_id] = chats[31]
+    overflow = _phone_message("overflow", "f" * 32)
+    assert app._on_chat(owner, overflow) == "full"
+    assert len(app._chat_pending) == 30
+    assert len(app._chat_acknowledged) == 1
+    assert len(app._chat_settled) == 1
+    assert overflow.request_id not in app._chat_settled
+
+
+def test_recovery_rejects_non_list_images(terminal):
+    app = terminal
+    chat = _phone_message("recover", "1" * 32)
+    assert app._write_chat_record(chat, "pending")
+    path = app._chat_review_path(chat.request_id)
+    data = json.loads(path.read_text())
+    data["images"] = None
+    path.write_text(json.dumps(data))
+    other = ui.Interactive(app.dir, app.cwd, console=Mock())
+    other.prompt = Mock()
+    other.renderer = Mock()
+    assert not other._chat_ready()
+
+
+def test_acp_chat_fifo_gates_and_confirmation_are_exact(terminal):
+    app = terminal
+    first = _phone_message("first", "1" * 32)
+    second = _phone_message("second", "2" * 32, [("image", b"\x89PNG\r\n\x1a\n" + b"x")])
+    app._chat_pending.extend([first, second])
+    app.busy = True
+    assert app._take_acp_chat() == ("first", [], "1" * 32)
+    assert app._take_acp_chat() is None
+    app.observe("agy_chat_complete", {"request_id": first.request_id})
+    assert app._take_acp_chat() == ("second", second.images, second.request_id)
+    app.observe("agy_chats_confirmed", {"request_ids": [first.request_id, second.request_id]})
+    assert not app._chat_pending and app._chat_inflight is None
+
+
+def test_acp_chat_rejection_pauses_without_duplicate_or_primary_cancel(terminal):
+    app = terminal
+    chat = _phone_message("keep me", "3" * 32)
+    app._chat_pending.append(chat)
+    app.busy = True
+    app._take_acp_chat()
+    app.observe("agy_chat_rejected", {"request_id": chat.request_id})
+    assert list(app._chat_pending) == [chat] and app._chat_paused
+    assert app._take_acp_chat() is None
+    app.agent.items = []
+    app.agent.meta = {}
+    app.send = Mock(return_value=True)
+    ui.Interactive.start_turn(app, "explicit resume")
+    app.worker.join(3)
+    assert not app._chat_paused and len(app._chat_pending) == 1
+
+
+def test_acp_chat_unconfirmed_is_durable_review_only(terminal):
+    app = terminal
+    chat = _phone_message("uncertain", "4" * 32, [("image", b"\x89PNG\r\n\x1a\n" + b"x")])
+    app._chat_pending.append(chat)
+    app.busy = True
+    app._take_acp_chat()
+    app.observe("agy_chat_unconfirmed", {"request_id": chat.request_id})
+    receipt = app.dir / ".state/phone-chat" / f"{chat.request_id}.json"
+    assert json.loads(receipt.read_text())["state"] == "uncertain"
+    assert len(json.loads(receipt.read_text())["images"]) == 1
+    assert chat.request_id in app._chat_uncertain and not app._chat_pending
+    app._chat_paused = False
+    app._chat_pending.append(chat)
+    assert app._take_acp_chat() is None and app._chat_ready() is False
+
+
+def test_acp_chat_steering_gates_and_inbox_drain(terminal, monkeypatch):
+    app = terminal
+    monkeypatch.setattr(ui.subscriptions, "route", lambda cfg: "neon")
+    chat = _phone_message("wait", "5" * 32)
+    app._chat_pending.append(chat)
+    app.busy = True
+    for gate in ("stopping", "_chat_paused", "_wake_paused", "_managed", "wren", "setup_due"):
+        setattr(app, gate, True)
+        assert app._take_acp_chat() is None
+        setattr(app, gate, False if gate not in ("_managed", "wren") else None)
+    app.agent.cfg["mid_turn_steering"] = "off"
+    assert app._take_acp_chat() is None
+    app.agent.cfg["mid_turn_steering"] = True
+    assert app._take_acp_chat() is not None
+    app._chat_inflight = None
+    app.stopping = True
+    app._pause_chats("test")
+    assert list(app._chat_pending) == [chat] and app._chat_paused

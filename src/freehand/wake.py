@@ -278,6 +278,7 @@ class WakeServer:
                  notify: Callable[[], None] | None = None, interrupt: Callable[[], None] | None = None,
                  get_model: Callable[[], dict] | None = None,
                  set_model: Callable[[str, str | None, bool, bool], dict] | None = None,
+                 on_resume: Callable[[], None] | None = None,
                  admission_check: Callable[[dict[str, Any]], bool] | None = None) -> None:
         self.session_dir = Path(session_dir)
         self.path = socket_path(self.session_dir)
@@ -290,7 +291,7 @@ class WakeServer:
         self.contract: SessionContract | None = None
         self._sock_stat: os.stat_result | None = None
         self._options = dict(lock=queue_lock, notify=notify, interrupt=interrupt,
-                             get_model=get_model, set_model=set_model)
+                             get_model=get_model, set_model=set_model, on_resume=on_resume)
         self._stop = threading.Event()
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None

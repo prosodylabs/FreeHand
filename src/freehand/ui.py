@@ -47,6 +47,10 @@ from freehand import (__version__, brand, cli, connections, export, hooks, input
 from freehand import coordinator
 from freehand.integrations import wren
 from freehand.phonechat import PhoneText as _PhoneText, Reply
+
+
+class _LocalText(str):
+    """Non-interned local queue occurrence so repeated 1-char inputs retain distinct identity."""
 from freehand.runtime import auth, neon_acp, providers, subscriptions
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
 from freehand.session_contract import Turn
@@ -1738,7 +1742,24 @@ class Interactive:
         self._wake_paused = False
         self._wake_server: wake.WakeServer | None = None
         self._chat_pending: deque[_PhoneText] = deque()
+        self._chat_quarantined: deque[_PhoneText] = deque()
+        self._chat_paused = False
+        self._chat_inflight: _PhoneText | None = None
+        self._chat_owned: dict[str, _PhoneText] = {}
+        self._chat_acknowledged: dict[str, _PhoneText] = {}
+        self._chat_settled: dict[str, _PhoneText] = {}
+        self._chat_stream_head: str | None = None
+        self._chat_attempted: set[str] = set()
+        self._chat_uncertain: set[str] = set()
+        self._chat_known: set[str] = set()
+        self._chat_committed: set[str] = set()
+        self._chat_review_sequences: dict[str, int] = {}
+        self._chat_sequence = 0
+        self._chat_native: set[str] = set()
         self._phone_reply: Reply | None = None
+        self._phone_reply_acp = False
+        self._acp_reply_output: dict[str, list[str]] = {}
+        self._acp_reply_acked: set[str] = set()
         self._perm_lock = threading.RLock()
         self._pending_permission: dict[str, Any] | None = None
         self.sent_as: dict[str, str] = {}       # a queued message as typed -> as the model gets it (@ expanded)
@@ -1770,6 +1791,23 @@ class Interactive:
             self._close_listeners(switching=True)
         if hasattr(self, "agent"):
             self.agent.close_neon()
+        if switching:
+            self._chat_pending.clear()
+            self._chat_quarantined.clear()
+            self._chat_owned.clear()
+            self._chat_acknowledged.clear()
+            self._chat_settled.clear()
+            self._chat_inflight = None
+            self._chat_stream_head = None
+            self._chat_attempted.clear()
+            self._chat_uncertain.clear()
+            self._chat_known.clear()
+            self._chat_committed.clear()
+            self._chat_native.clear()
+            self._chat_paused = False
+            self.queued = [item for item in self.queued if not isinstance(item, _PhoneText)]
+            self.agent.take_inbox()
+            self.queued = [item for item in self.queued if not isinstance(item, _PhoneText)]
         self.dir = session_dir
         self.agent = Agent(session_dir)
         self.agent.log_to_stderr = False
@@ -1785,6 +1823,7 @@ class Interactive:
         self._mission_hold = False
         self.agent.coordinator_context = self._coordinator_context
         self.agent.take_acp_wake = self._take_acp_wake
+        self.agent.take_acp_chat = self._take_acp_chat
         self.agent.steerable = True                # someone types here: a message can steer a running response
         hooks.attach(self.agent, session_dir, self.cwd)
         self.resumed = bool(self.agent.start())
@@ -1798,24 +1837,75 @@ class Interactive:
         self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or self.cwd))
         self.snap_warned = False
         self._said, self._said_at = "", -1                # the reply being streamed, and the items before it
+        self._load_chat_records()
         if switching:
             self._listen_for_wakes()
 
     def _preview_for(self, message: str | None = None) -> None:
-        if self._phone_reply is not None:
+        if self._phone_reply is not None and self._phone_reply is not (message.reply if isinstance(message, _PhoneText) else None):
             self._phone_reply.close()
         self._phone_reply = message.reply if isinstance(message, _PhoneText) else None
 
+    def _bind_phone_reply(self, request_id: str) -> None:
+        # ACP output is routed by request_id; never replace a native or legacy preview here.
+        return None
+
     def observe(self, kind: str, data: dict[str, Any]) -> None:
+        if kind.startswith("agy_chat") or kind == "agy_stream_handoff":
+            self._chat_event(kind, data)
         if kind in ("tool_start", "tool_end"):
             with self.queue_lock:
                 self._tools = max(0, self._tools + (1 if kind == "tool_start" else -1))
+        if kind == "steer_continued":
+            with self.queue_lock:
+                self._said = ""
+                messages = data.get("messages") or []
+                phone_match = None
+                for candidate in messages:
+                    if hasattr(candidate, "request_id"):
+                        self._chat_attempted.add(candidate.request_id)
+                for candidate in reversed(messages):
+                    if hasattr(candidate, "request_id"):
+                        phone_match = next((item for item in self.queued if item is candidate), candidate)
+                        break
+                self._preview_for(phone_match)
         if kind == "delivered":
             with self.queue_lock:
-                delivered = self.queued.pop(0) if self.queued else None
+                candidate = data.get("message")
+                delivered = None
+                delivered_idx = -1
+                if hasattr(candidate, "request_id"):
+                    for idx, item in enumerate(self.queued):
+                        if item is candidate:
+                            delivered = item
+                            delivered_idx = idx
+                            break
+                else:
+                    active_display = getattr(self, "_active_drain_display", None)
+                    for idx, item in enumerate(self.queued):
+                        if idx == 0 and active_display is not None and item is active_display:
+                            continue
+                        if (not isinstance(item, _PhoneText)
+                                and (str(item) == str(data.get("text"))
+                                     or self.sent_as.get(item, item) == data.get("text"))):
+                            delivered = item
+                            delivered_idx = idx
+                            break
                 self.agent.mission_check = None  # An owner steer supersedes the original scope.
                 self._set_mission_hold(coordinator.limited(data["text"]))
-                self._preview_for(delivered if delivered == data.get("text") else None)
+                if delivered is not None:
+                    self.queued.pop(delivered_idx)
+                    if (not isinstance(delivered, _PhoneText)
+                            and not any(not isinstance(item, _PhoneText) and item == delivered for item in self.queued)):
+                        self.sent_as.pop(delivered, None)
+                if isinstance(delivered, _PhoneText) and self._phone_reply is delivered.reply:
+                    # Keep the live preview open if steer_continued already bound it.
+                    self._commit_chat(delivered, close_reply=False)
+                else:
+                    self._preview_for(delivered)
+                    if isinstance(delivered, _PhoneText):
+                        # The journal commits delivery; a legacy preview remains open for its first delta.
+                        self._commit_chat(delivered, close_reply=False)
         if kind == "agy_wake":
             self._preview_for()
             self._wake_turn.steered_prompt_sent()
@@ -1823,13 +1913,17 @@ class Interactive:
             self._wake_turn.model_call()
             self._said, self._said_at = "", len(self.agent.items)
         elif kind == "stream" and data.get("event") == "response.output_text.delta":
-            self._said += (data.get("data") or {}).get("delta", "")
+            payload = data.get("data") or {}
+            if not (data.get("request_id") or payload.get("request_id")):
+                self._said += payload.get("delta", "")
         elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed"):
             if not (kind == "transport_fallback" and data.get("preserve_output")):
                 self._said = ""                               # the call streams the whole reply again
         if self._phone_reply is not None:
             if kind == "stream" and data.get("event") == "response.output_text.delta":
-                self._phone_reply.update(self._said)
+                payload = data.get("data") or {}
+                if not (data.get("request_id") or payload.get("request_id")) and not self._phone_reply_acp:
+                    self._phone_reply.update(self._said)
             elif kind in ("model_call", "retry", "tool_start", "compaction_start", "transport_fallback"):
                 if kind != "transport_fallback" or not data.get("preserve_output"):
                     self._phone_reply.update("")
@@ -2250,13 +2344,29 @@ class Interactive:
                     turn = contract.take() if contract else None
                     if turn:
                         self.prefill = prefill
-                        self.start_turn(turn.text, [], contract_turn=turn)
+                        self.start_turn(turn.text, [], contract_turn=turn, turn_origin="contract")
                         continue
                     chat = self._chat_pending.popleft() if self._chat_ready() else None
+                    if chat is not None:
+                        self._chat_native.add(chat.request_id)
+                        self.queued = [item for item in self.queued if item is not chat]
+                        self.agent.unqueue(chat)
                     pending_wake = self._wake_pending.popleft() if not chat and self._wake_ready() else None
                 if chat is not None:
                     self.prefill = prefill
-                    self.renderer.user(chat, [label for label, _ in chat.images])
+                    try:
+                        self.renderer.user(chat, [label for label, _ in chat.images])
+                    except Exception as exc:  # noqa: BLE001
+                        with self.queue_lock:
+                            self._chat_native.discard(chat.request_id)
+                            self._chat_pending.appendleft(chat)
+                            self._chat_paused = True
+                            self._write_chat_record(chat, "pending")
+                        try:
+                            self.renderer.notice(f"error: {exc!r}", "err")
+                        except Exception:  # noqa: BLE001
+                            pass
+                        continue
                     self.start_turn(chat, chat.images)
                     continue
                 if pending_wake is not None:
@@ -2375,16 +2485,18 @@ class Interactive:
         with self.queue_lock:
             if switching and self._wake_pending and not self._wake_paused:
                 raise OSError("Wake pending in this session; try switching again after delivery.")
-            if switching and (self._chat_pending or self.busy):
+            if switching and (self._chat_pending or self._chat_owned or self._chat_quarantined or self.busy):
                 raise OSError("Chat pending in this session; try switching again after delivery.")
             self._wake_pending.clear()  # paused receipts stay with the old session
             self._wake_paused = False
-            self._chat_pending.clear()
+            preserved = self._pause_chats()
             previous, self._wake_server = self._wake_server, None
             if previous is not None and previous.contract is not None:
                 previous.contract.revoke_admission()
         if previous is not None:
             previous.close()
+        if not preserved and switching:
+            raise OSError("Phone chat could not be preserved; session left unchanged.")
 
     def _revoke_admission(self) -> None:
         server = self._wake_server
@@ -2408,7 +2520,7 @@ class Interactive:
                 if (self.stopping or self.quit_requested or self.setup_due or self.asking or self.first
                         or self.wren or self.prompt is None or self._pending_permission is not None):
                     readiness = "blocked"
-                elif self._wake_paused:
+                elif self._wake_paused or self._chat_paused:
                     readiness = "paused"
                 elif self.busy:
                     readiness = "busy"
@@ -2471,10 +2583,13 @@ class Interactive:
             server = self._wake_server = wake.WakeServer(
                 self.dir, receive, self._recover_wakes, on_chat=lambda text: self._on_chat(server, text),
                 inspect=inspect, queue_lock=self.queue_lock, notify=self._recover_wakes, interrupt=request_interrupt,
-                get_model=get_model, set_model=set_model,
+                get_model=get_model, set_model=set_model, on_resume=self._resume_owner_chats,
                 admission_check=lambda req: not self._mission_hold)
             if not server.start():
                 return  # Only the socket owner may recover pending receipts.
+            if server.chat is not None:
+                server.chat.durable.update(self._chat_known)
+                server.chat.seen.update(self._chat_known)
             directory = self.dir / ".state" / "wakes"
             if any(directory.glob("*.unconfirmed.json")):
                 self.renderer.notice(f"Unconfirmed wakes in {directory}; check before retrying.", "warn")
@@ -2501,28 +2616,74 @@ class Interactive:
             with self._perm_lock:
                 if self._pending_permission is not None:
                     raise RuntimeError("Permission pending")
-            if len(self._chat_pending) + len(self.queued) >= 32:
-                raise RuntimeError("Queue full")
-            # Steering may only consume text. Keep every attachment with its caption for a full native turn.
-            if self.busy and not self._managed and not text.images and not self.queues_after_turn and not self._chat_pending:
-                message = text
-                self.queued.append(message)
-                self.agent.queue_message(message)
+            if text.request_id in self._chat_committed:
+                raise RuntimeError("Request already committed")
+            retained = {item.request_id for item in self._chat_pending}
+            retained.update(self._chat_owned)
+            retained.update(self._chat_acknowledged)
+            retained.update(self._chat_settled)
+            retained.update(self._chat_uncertain)
+            retained.update(self._chat_native)
+            retained.update(item.request_id for item in self._chat_quarantined)
+            if len(retained) >= 32:
+                return "full"
+            was_paused = self._chat_paused
+            head_blocked = (bool(self._chat_pending)
+                            and self._chat_pending[0].request_id in self._chat_uncertain)
+            resume_idle = not self.busy and was_paused and not head_blocked
+            if resume_idle:
+                self._chat_paused = False
+            # Keep phone identity even when the legacy text-only steering transport is in use.
+            if self.busy and not self._managed and not self.queues_after_turn:
+                gate = getattr(self.agent, "take_pending_gate", None)
+                blocked_by_tail = callable(gate) and gate() is True
+                has_pending_only = any(not any(item is p for item in self.queued) for p in self._chat_pending)
+                has_earlier_image = any(item.images for item in self._chat_pending)
+                after = getattr(self, "_chat_after_queued", None)
+                if after is None:
+                    after = {}
+                    self._chat_after_queued = after
+                if has_pending_only:
+                    after[text.request_id] = list(self.queued)
+                    self._chat_pending.append(text)
+                else:
+                    self._chat_pending.append(text)
+                    self.queued.append(text)
+                    if not text.images and not has_earlier_image and not blocked_by_tail:
+                        self.agent.queue_message(text)
                 self._revoke_admission()
                 return "queued"
-            # ACP's live wake transport accepts notices, never user messages. Wait for a native turn instead.
+            if self._is_acp() and self.busy and not self._managed:
+                after = getattr(self, "_chat_after_queued", None)
+                if after is None:
+                    after = {}
+                    self._chat_after_queued = after
+                after[text.request_id] = list(self.queued)
+                self._chat_pending.append(text)
+                self._revoke_admission()
+                return "queued"
             self._chat_pending.append(text)
             self._revoke_admission()
-            if self.busy or len(self._chat_pending) > 1:
+            if self.busy or (len(self._chat_pending) > 1 and not resume_idle) or self._chat_paused:
                 return "queued"
             self.prompt.interrupt_for_wake()  # end read() with the draft intact, without injecting input
             return "started"
+
+    def _resume_owner_chats(self) -> None:
+        with self.queue_lock:
+            head_blocked = (bool(self._chat_pending)
+                            and self._chat_pending[0].request_id in self._chat_uncertain)
+            if self._chat_pending and not head_blocked:
+                self._chat_paused = False
+                self._check_interrupts()
 
     def _contract_ready(self) -> bool:
         return bool(self._wake_server and self._wake_server.contract and self._wake_server.contract.ready())
 
     def _chat_ready(self) -> bool:
-        return bool(self._chat_pending) and not self.busy and not self.wren
+        return (bool(self._chat_pending) and self._chat_pending[0].request_id not in self._chat_uncertain
+                and not self.busy and not self.wren and not self._chat_paused
+                and not self.stopping and not self._managed and not self.setup_due and self.prompt is not None)
 
     def _wake_ready(self) -> bool:
         return bool(self._wake_pending) and not self.busy and not self._wake_paused and not self.wren
@@ -2645,6 +2806,461 @@ class Interactive:
 
         agent.mission_check = check
 
+    def _chat_review_path(self, request_id: str) -> Path:
+        return self.dir / ".state" / "phone-chat" / f"{request_id}.json"
+
+    def _pending_chat(self, request_id: str) -> _PhoneText | None:
+        return next((item for item in self._chat_pending if item.request_id == request_id), None)
+
+    def _remove_pending_chat(self, request_id: str) -> _PhoneText | None:
+        for index, item in enumerate(self._chat_pending):
+            if item.request_id == request_id:
+                del self._chat_pending[index]
+                return item
+        return None
+
+    def _delete_chat_record(self, request_id: str) -> bool:
+        try:
+            path = self._chat_review_path(request_id)
+            if path.is_symlink():
+                return False
+            data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+            if data and (data.get("session_id") != self.dir.name or data.get("request_id") != request_id):
+                return False
+            image_folder = self.dir / ".state" / "phone-chat" / "images"
+            for item in data.get("images", []):
+                image = self.dir / item["path"]
+                if image.parent != image_folder or image.is_symlink():
+                    return False
+            path.unlink(missing_ok=True)
+            for item in data.get("images", []):
+                try:
+                    (self.dir / item["path"]).unlink()
+                except OSError:
+                    pass
+            return True
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+
+    def _write_chat_record(self, chat: _PhoneText, state: str) -> bool:
+        self._chat_sequence += 1
+        path = self._chat_review_path(chat.request_id)
+        data = {"schema": "freehand-phone-chat-v1", "request_id": chat.request_id,
+                "session_id": self.dir.name, "sequence": self._chat_sequence, "message": str(chat), "state": state,
+                "image_count": len(chat.images), "images": []}
+        if state == "uncertain":
+            data["reason"] = "acp_delivery_unconfirmed"
+        stored = []
+        previous = None
+        replaced = False
+        try:
+            if path.exists() and not path.is_symlink():
+                previous = json.loads(path.read_text(encoding="utf-8"))
+            for _, payload in chat.images:
+                image = export.store_image(self.dir / ".state" / "phone-chat", payload, private=True)
+                stored.append(image)
+                data["images"].append({"path": str(image.relative_to(self.dir)),
+                                       "sha256": hashlib.sha256(payload).hexdigest()})
+            try:
+                session._atomic_write_json(path, data, private=True)
+            except session.AtomicWriteSyncError:
+                replaced = True
+                raise
+            replaced = True
+            if previous:
+                for item in previous.get("images", []):
+                    image = self.dir / item["path"]
+                    if image.parent == self.dir / ".state" / "phone-chat" / "images" and image not in stored:
+                        try:
+                            image.unlink(missing_ok=True)
+                        except OSError:
+                            # The replacement record is valid; leave an unreferenced old image for later cleanup.
+                            pass
+            self._chat_review_sequences[chat.request_id] = self._chat_sequence
+            self._trim_chat_review()
+            return True
+        except OSError:
+            # Once replacement succeeds, the new record owns its images even if directory fsync failed.
+            if not replaced:
+                for image in stored:
+                    try:
+                        image.unlink()
+                    except OSError:
+                        pass
+            return False
+
+    def _persist_pending_chats(self) -> bool:
+        success = True
+        retained = {item.request_id: item for item in self._chat_pending}
+        retained.update(self._chat_owned)
+        retained.update(self._chat_acknowledged)
+        for request_id, chat in retained.items():
+            state = "uncertain" if request_id in self._chat_uncertain else "pending"
+            success = self._write_chat_record(chat, state) and success
+        return success
+
+    def _load_chat_records(self) -> None:
+        self._chat_known.clear()
+        self._chat_uncertain.clear()
+        self._chat_committed.clear()
+        try:
+            for row in export.journal(self.dir):
+                if row.get("kind") == "user" and isinstance(row.get("requestId"), str):
+                    self._chat_committed.add(row["requestId"])
+        except OSError:
+            pass
+        self._chat_pending.clear()
+        self._chat_owned.clear()
+        self._chat_acknowledged.clear()
+        folder = self.dir / ".state" / "phone-chat"
+        if folder.is_symlink() or not folder.is_dir():
+            self._chat_paused = False
+            return
+        records = []
+        for path in folder.glob("*.json"):
+            if path.is_symlink():
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                request_id = data["request_id"]
+                if (not isinstance(request_id, str) or not re.fullmatch("[0-9a-f]{32}", request_id)
+                        or data.get("session_id") != self.dir.name or path.name != f"{request_id}.json"):
+                    continue
+                records.append((path, data))
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        records.sort(key=lambda item: item[1].get("sequence", 0))
+        self._chat_sequence = max((data.get("sequence", 0) for _, data in records), default=0)
+        for path, data in records:
+            request_id = data["request_id"]
+            if request_id in self._chat_committed:
+                continue
+            state = data.get("state")
+            self._chat_known.add(request_id)
+            if state == "committed":
+                self._chat_committed.add(request_id)
+                continue
+            images = []
+            valid = True
+            image_folder = self.dir / ".state" / "phone-chat" / "images"
+            saved_images = data.get("images", [])
+            if not isinstance(saved_images, list):
+                self._chat_uncertain.add(request_id)
+                continue
+            for item in saved_images:
+                try:
+                    stored = self.dir / item["path"]
+                    if (stored.parent != image_folder or image_folder.is_symlink()
+                            or stored.is_symlink() or not stored.is_file()):
+                        raise OSError("invalid recovered image")
+                    payload = stored.read_bytes()
+                    if hashlib.sha256(payload).hexdigest() != item.get("sha256"):
+                        raise OSError("recovered image hash mismatch")
+                except (OSError, KeyError, TypeError):
+                    valid = False
+                    break
+                images.append((f"Recovered image {len(images) + 1}", payload))
+            if not valid or len(images) != data.get("image_count", len(images)):
+                self._chat_uncertain.add(request_id)
+                continue
+            if not isinstance(data.get("message"), str):
+                self._chat_uncertain.add(request_id)
+                continue
+            chat = _PhoneText(data["message"])
+            chat.request_id = request_id
+            chat.images = images
+            chat.reply = Reply()
+            if state in ("uncertain", "claimed"):
+                self._chat_uncertain.add(request_id)
+            elif state == "pending":
+                self._chat_pending.append(chat)
+        self._chat_paused = bool(self._chat_pending or self._chat_uncertain)
+
+    def _record_uncertain_chat(self, chat: _PhoneText) -> bool:
+        with self.queue_lock:
+            self._chat_native.discard(chat.request_id)
+            self._chat_uncertain.add(chat.request_id)
+            self._chat_known.add(chat.request_id)
+            after = getattr(self, "_chat_after_queued", None)
+            if after is not None:
+                after.pop(chat.request_id, None)
+            self.queued = [item for item in self.queued
+                           if not (isinstance(item, _PhoneText) and item.request_id == chat.request_id)]
+            chat.reply.close()
+            durable = self._write_chat_record(chat, "uncertain")
+            if durable:
+                self._remove_pending_chat(chat.request_id)
+                self.renderer.notice(f"Phone chat delivery unconfirmed; review {self._chat_review_path(chat.request_id)} before retrying.", "warn")
+            else:
+                if self._pending_chat(chat.request_id) is None:
+                    self._chat_pending.appendleft(chat)
+                self.renderer.notice(f"Phone chat delivery unconfirmed; preserve request {chat.request_id} in memory.", "err")
+            return durable
+
+    def _trim_chat_review(self) -> None:
+        protected = ({item.request_id for item in self._chat_pending} | set(self._chat_owned)
+                     | set(self._chat_acknowledged) | self._chat_uncertain | self._chat_native)
+        folder = self.dir / ".state" / "phone-chat"
+        if folder.is_symlink() or not folder.is_dir():
+            return
+        records = []
+        for path in folder.glob("*.json"):
+            if path.is_symlink():
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                records.append((path, data))
+            except (OSError, ValueError, TypeError):
+                continue
+        records.sort(key=lambda item: item[1].get("sequence", item[0].stat().st_mtime_ns))
+        retained = len(records)
+        for path, data in records:
+            if retained <= 32:
+                break
+            request_id = data.get("request_id")
+            if request_id in protected or data.get("state") == "pending":
+                continue
+            if self._delete_chat_record(request_id):
+                retained -= 1
+                self._chat_uncertain.discard(request_id)
+                self._chat_known.discard(request_id)
+            else:
+                self.renderer.notice(f"Phone chat record {request_id} could not be evicted; review it manually.", "warn")
+        if len(protected) > 32:
+            ordered = sorted(self._chat_uncertain, key=self._chat_review_sequences.get)
+            for request_id in ordered[:len(protected) - 32]:
+                chat = self._chat_owned.get(request_id) or self._chat_acknowledged.get(request_id)
+                if chat is None:
+                    chat = next((item for item in self._chat_pending if item.request_id == request_id), None)
+                if chat is None:
+                    self._chat_uncertain.discard(request_id)
+                    self._chat_known.discard(request_id)
+                    self._delete_chat_record(request_id)
+                    continue
+                self._chat_uncertain.discard(request_id)
+                self._chat_owned.pop(request_id, None)
+                self._chat_acknowledged.pop(request_id, None)
+                self._remove_pending_chat(request_id)
+                chat.reply.close()
+                self._delete_chat_record(request_id)
+                self._chat_known.discard(request_id)
+                self.renderer.notice(f"Oldest uncertain phone chat {request_id} was evicted after retention limit.", "warn")
+
+    def _make_chat_room(self) -> bool:
+        """Uncommitted chats are retained; overflow is rejected instead of displacing one."""
+        return False
+
+    def _take_acp_chat(self) -> tuple[str, list[tuple[str, bytes]], str] | None:
+        with self.queue_lock:
+            if (self.stopping or self._chat_paused or self._wake_paused or self._managed or self.wren
+                    or self.setup_due or self.agent.cfg.get("mid_turn_steering") in (False, "off")
+                    or not self._chat_pending or self._chat_stream_head is not None
+                    or self._chat_pending[0].request_id in self._chat_uncertain):
+                return None
+            chat = self._chat_pending[0]
+            if not self._write_chat_record(chat, "claimed"):
+                self._record_uncertain_chat(chat)
+                return None
+            self._chat_pending.popleft()
+            self.queued = [item for item in self.queued
+                           if not (isinstance(item, _PhoneText) and item.request_id == chat.request_id)]
+            self.agent.unqueue(chat)
+            self._chat_owned[chat.request_id] = chat
+            self._chat_inflight = chat
+            self._chat_stream_head = chat.request_id
+            self._chat_known.add(chat.request_id)
+            if self._wake_server is not None and self._wake_server.chat is not None:
+                self._wake_server.chat.durable.add(chat.request_id)
+                self._wake_server.chat.seen.add(chat.request_id)
+            return str(chat), list(chat.images), chat.request_id
+
+    def _release_unsent_chat(self, request_id: str) -> bool:
+        with self.queue_lock:
+            chat = self._chat_owned.get(request_id)
+            if chat is None and self._chat_inflight is not None and self._chat_inflight.request_id == request_id:
+                chat = self._chat_inflight
+            if chat is None:
+                return True
+            if self._pending_chat(request_id) is None:
+                self._chat_pending.appendleft(chat)
+            self._chat_owned.pop(request_id, None)
+            self._chat_attempted.discard(request_id)
+            if self._chat_inflight is chat:
+                self._chat_inflight = None
+            if self._chat_stream_head == request_id:
+                self._chat_stream_head = None
+            self._delete_chat_record(request_id)
+            self._chat_paused = bool(self._chat_pending) and self.stopping
+            return True
+
+    def _pause_chats(self, reason: str = "interrupted") -> bool:
+        with self.queue_lock:
+            owned = dict(self._chat_owned)
+            if self._chat_inflight is not None:
+                owned.setdefault(self._chat_inflight.request_id, self._chat_inflight)
+            owned.update(self._chat_acknowledged)
+            success = True
+            for request_id, chat in reversed(list(owned.items())):
+                if request_id in self._chat_attempted:
+                    if request_id not in self._chat_uncertain:
+                        success = self._record_uncertain_chat(chat) and success
+                    self._remove_pending_chat(request_id)
+                    self._chat_owned[request_id] = chat
+                    self._chat_acknowledged.pop(request_id, None)
+                else:
+                    success = self._release_unsent_chat(request_id) and success
+            for chat in list(self._chat_pending):
+                if chat.request_id in self._chat_attempted and chat.request_id not in self._chat_uncertain:
+                    success = self._record_uncertain_chat(chat) and success
+            self._chat_inflight = None
+            self._chat_stream_head = None
+            for chat in self._chat_pending:
+                chat.reply.close()
+            if self._chat_pending or self._chat_owned:
+                self._chat_paused = True
+                success = self._persist_pending_chats() and success
+                try:
+                    if success:
+                        self.renderer.notice(f"Pending phone chats preserved ({reason}); use an explicit owner turn to resume.", "warn")
+                    else:
+                        self.renderer.notice("Phone chats remain in memory, but could not all be preserved on disk.", "err")
+                except OSError:
+                    pass
+            return success
+
+    def _commit_chat(self, chat: _PhoneText, *, close_reply: bool = True) -> bool:
+        # Agent.submit/journal is the durable commit record. A retry file may remain after a deletion
+        # failure, but reload must not dispatch an ID already present in that journal.
+        with self.queue_lock:
+            self._chat_committed.add(chat.request_id)
+            self._chat_known.add(chat.request_id)
+            self._remove_pending_chat(chat.request_id)
+            self.queued = [item for item in self.queued
+                           if not (isinstance(item, _PhoneText) and item.request_id == chat.request_id)]
+            self._chat_acknowledged.pop(chat.request_id, None)
+            self._chat_settled.pop(chat.request_id, None)
+            self._chat_uncertain.discard(chat.request_id)
+            self._chat_native.discard(chat.request_id)
+            after = getattr(self, "_chat_after_queued", None)
+            if after is not None:
+                after.pop(chat.request_id, None)
+            self._chat_quarantined = deque(item for item in self._chat_quarantined
+                                           if item.request_id != chat.request_id)
+            while self._chat_quarantined and len(self._chat_pending) + len(self._chat_owned) < 32:
+                self._chat_pending.append(self._chat_quarantined.popleft())
+            self._chat_owned.pop(chat.request_id, None)
+            self._chat_attempted.discard(chat.request_id)
+            if self._chat_inflight is chat:
+                self._chat_inflight = None
+            if self._chat_stream_head == chat.request_id:
+                self._chat_stream_head = None
+            if close_reply:
+                chat.reply.close()
+                if self._phone_reply is chat.reply:
+                    self._phone_reply = None
+            self._delete_chat_record(chat.request_id)
+            return True
+
+    def _chat_event(self, kind: str, data: dict[str, Any]) -> None:
+        with self.queue_lock:
+            request_id = data.get("request_id")
+            if kind == "agy_chat_delta":
+                chat = self._chat_owned.get(request_id) or self._chat_acknowledged.get(request_id)
+                if chat is not None and request_id not in self._acp_reply_acked:
+                    self._acp_reply_output.setdefault(request_id, []).append(data.get("delta", ""))
+                return
+            chat = self._chat_acknowledged.get(request_id) if kind in ("agy_chat_stream_end", "agy_chat_complete") else None
+            if chat is None:
+                chat = self._chat_owned.get(request_id)
+            if chat is None and self._chat_inflight is not None and self._chat_inflight.request_id == request_id:
+                chat = self._chat_inflight
+            if chat is None:
+                chat = self._chat_acknowledged.get(request_id)
+            if kind == "agy_chat_attempted" and chat is not None:
+                self._chat_owned[request_id] = chat
+                self._chat_attempted.add(request_id)
+                self._chat_known.add(request_id)
+                if self._wake_server is not None and self._wake_server.chat is not None:
+                    self._wake_server.chat.durable.add(request_id)
+                    self._wake_server.chat.seen.add(request_id)
+                self._write_chat_record(chat, "claimed")
+                self._bind_phone_reply(request_id)
+                return
+            if kind == "agy_stream_handoff":
+                self._chat_stream_head = None
+                self._chat_inflight = None
+                return
+            if kind in ("agy_chat_stream_end", "agy_chat_complete") and chat is not None:
+                if self._chat_stream_head == request_id:
+                    self._chat_stream_head = None
+                if self._chat_inflight is chat:
+                    self._chat_inflight = None
+                self._chat_owned.pop(request_id, None)
+                self._chat_acknowledged[request_id] = chat
+                self._write_chat_record(chat, "claimed")
+                output = data.get("output", "")
+                self._acp_reply_output.pop(request_id, None)
+                self._acp_reply_acked.add(request_id)
+                self._phone_reply_acp = False
+                chat.reply.update(output)
+                chat.reply.close()
+                self._acp_reply_acked.discard(request_id)
+                if self._phone_reply is chat.reply:
+                    self._phone_reply = None
+                return
+            if kind == "agy_chat_unsent" and chat is not None:
+                self._release_unsent_chat(request_id)
+                return
+            if kind == "agy_chat_rejected" and chat is not None:
+                self._acp_reply_output.pop(request_id, None)
+                self._acp_reply_acked.discard(request_id)
+                self._chat_owned.pop(request_id, None)
+                self._chat_attempted.discard(request_id)
+                self._chat_inflight = None
+                self.queued = [item for item in self.queued
+                               if not (isinstance(item, _PhoneText) and item.request_id == request_id)]
+                if self._pending_chat(request_id) is None:
+                    self._chat_pending.appendleft(chat)
+                if self._chat_stream_head == request_id:
+                    self._chat_stream_head = None
+                self._chat_paused = True
+                self._delete_chat_record(request_id)
+                self._phone_reply_acp = False
+                chat.reply.update("")
+                chat.reply.close()
+                if self._phone_reply is chat.reply:
+                    self._phone_reply = None
+                for pending in self._chat_pending:
+                    pending.reply.close()
+                self.renderer.notice("Phone chat rejected by ACP; preserved for explicit owner recovery.", "warn")
+                return
+            if kind == "agy_chats_confirmed":
+                confirmed = set(data.get("request_ids") or [])
+                for request_id in confirmed:
+                    chat = self._chat_owned.get(request_id)
+                    if chat is None and self._chat_inflight is not None and self._chat_inflight.request_id == request_id:
+                        chat = self._chat_inflight
+                    if chat is None:
+                        chat = self._chat_acknowledged.get(request_id)
+                    if chat is not None:
+                        self._commit_chat(chat)
+                return
+            if kind == "agy_chat_unconfirmed" and chat is not None:
+                self._acp_reply_output.pop(request_id, None)
+                self._acp_reply_acked.discard(request_id)
+                durable = self._record_uncertain_chat(chat)
+                self._chat_owned.pop(request_id, None)
+                self._chat_acknowledged.pop(request_id, None)
+                self._chat_attempted.discard(request_id)
+                self._chat_inflight = None
+                if durable:
+                    self._remove_pending_chat(request_id)
+                if self._chat_stream_head == request_id:
+                    self._chat_stream_head = None
+                if self._phone_reply is chat.reply:
+                    self._phone_reply = None
+                self._chat_paused = bool(self._chat_pending) or not durable
+
     def _take_acp_wake(self) -> tuple[str, Path] | None:
         with self.queue_lock:
             if self.stopping or self._wake_paused:
@@ -2689,7 +3305,7 @@ class Interactive:
         message = notices[0].message if len(notices) == 1 else coordinator.awareness(notices)
         self.renderer.notice(f"Wake · {notices[0].source}", "info")
         self.renderer.user(notices[0].display if len(notices) == 1 else message, [])
-        self.start_turn(message, [], receipts=tuple(receipts), project_wake=project)
+        self.start_turn(message, [], receipts=tuple(receipts), project_wake=project, turn_origin="wake")
 
     def handle(self, text: str) -> str | None:
         if self._managed:
@@ -2766,8 +3382,9 @@ class Interactive:
                                          "message is back in the input.", "warn")
                     self.prefill = text
                     return None
-                self.queued.append(text)
-                self.sent_as[text] = model_text
+                queued_text = _LocalText(text)
+                self.queued.append(queued_text)
+                self.sent_as[queued_text] = model_text
                 self.agent.queue_message(model_text)
                 return None
         self.renderer.user(stripped, labels)
@@ -2809,6 +3426,10 @@ class Interactive:
             return
         shared = f"I ran this command myself:\n$ {command}\n{output.rstrip()}\n[exit {rc}]"
         if self.busy:
+            with self.queue_lock:
+                queued_shared = _LocalText(shared)
+                self.queued.append(queued_shared)
+                self.sent_as[queued_shared] = shared
             self.agent.queue_message(shared)
         else:
             try:
@@ -2849,7 +3470,7 @@ class Interactive:
 
     def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None, *,
                    receipts: tuple[Path, ...] = (), contract_turn: Turn | None = None,
-                   project_wake: bool | None = None) -> None:
+                   project_wake: bool | None = None, turn_origin: str = "local") -> None:
         contract = self._wake_server.contract if contract_turn else None
         if contract_turn and contract_turn.context:
             try:
@@ -2861,6 +3482,13 @@ class Interactive:
         (self._managed or self.agent).reset_cancel()
         with self.queue_lock:
             self._wake_paused = False
+            if isinstance(text, _PhoneText):
+                self._chat_native.add(text.request_id)
+                self._phone_reply_acp = False
+                self._acp_reply_output.clear()
+                self._acp_reply_acked.clear()
+            elif turn_origin == "local":
+                self._chat_paused = False
             self.busy, self.stopping, self.quit_requested = True, False, False
             self._revoke_admission()
             self._arm_mission_check(self._managed or self.agent, text, project_wake)
@@ -2871,6 +3499,14 @@ class Interactive:
         def work() -> None:
             unconfirmed = receipts
             finished = False
+            previous_gate = getattr(self.agent, "take_pending_gate", None)
+            display: str | None = None
+            drain_tail: list[object] = []
+            self._active_drain_display = None
+            def should_gate_pending() -> bool:
+                with self.queue_lock:
+                    return any(any(item is tail for item in self.queued) for tail in drain_tail)
+            self.agent.take_pending_gate = should_gate_pending
             try:
                 if self._managed:
                     try:
@@ -2883,13 +3519,34 @@ class Interactive:
                     return
                 message: str | None = text
                 attached = images or []
+                sent_current = False
+                submit_not_started = False
                 while message:
                     self._preview_for(message)
+                    self._submit_not_started = False
                     try:
-                        if not self._wake_turn.run(unconfirmed, lambda: self.send(message, attached)):
-                            break
+                        sent_current = self._wake_turn.run(unconfirmed, lambda: self.send(message, attached))
+                        submit_not_started = self._submit_not_started
                     finally:
                         self._preview_for()
+                    if isinstance(message, _PhoneText) and sent_current:
+                        self._commit_chat(message)
+                    if sent_current and display is not None:
+                        if self.queued and self.queued[0] is display:
+                            self.queued.pop(0)
+                        self.sent_as.pop(display, None)
+                        display = None
+                    if not sent_current:
+                        if isinstance(message, _PhoneText) and self._pending_chat(message.request_id) is None:
+                            if submit_not_started:
+                                with self.queue_lock:
+                                    self._chat_native.discard(message.request_id)
+                                    self._chat_pending.appendleft(message)
+                                    self._chat_paused = True
+                                    self._write_chat_record(message, "pending")
+                            else:
+                                self._record_uncertain_chat(message)
+                        break
                     for path in unconfirmed:
                         try:
                             path.unlink()
@@ -2897,15 +3554,74 @@ class Interactive:
                             self.renderer.notice(f"Wake delivered but receipt remains: {exc}", "warn")
                     unconfirmed = ()
                     attached = []
+                    next_display = None
+                    next_phone = False
                     with self.queue_lock:
-                        leftovers = self.agent.take_inbox()   # sent after the model's last step: the next message
-                        if leftovers:
+                        # UI queued objects are authoritative; runtime copies are only the steering transport.
+                        self.agent.take_inbox()
+                        self._active_drain_display = None
+                        if self.queued and not self._chat_paused:
                             self.agent.mission_check = None
-                            self._set_mission_hold(any(coordinator.limited(t) for t in leftovers))
-                            self.queued.clear()
-                    message = "\n\n".join(leftovers) if leftovers else None
-                    if message:
-                        self.renderer.user(message)
+                            self._set_mission_hold(any(coordinator.limited(str(t)) for t in self.queued))
+                            if self._chat_pending:
+                                head = self._chat_pending[0]
+                                after = getattr(self, "_chat_after_queued", None) or {}
+                                blocked_by = after.get(head.request_id, ())
+                                ahead_waiting = any(any(item is b for item in self.queued) for b in blocked_by)
+                                if (not ahead_waiting
+                                        and head.request_id not in self._chat_uncertain
+                                        and head.request_id not in self._chat_committed
+                                        and head.request_id not in self._chat_native
+                                        and head.request_id not in self._chat_owned
+                                        and head.request_id not in self._chat_acknowledged
+                                        and not any(item is head for item in self.queued)):
+                                    self.queued.insert(0, head)
+                            next_display = self.queued[0]
+                            if isinstance(next_display, _PhoneText):
+                                next_phone = True
+                                message = next_display
+                                attached = next_display.images
+                                self.queued.pop(0)
+                                drain_tail = list(self.queued)
+                                self._remove_pending_chat(message.request_id)
+                                self._chat_native.add(message.request_id)
+                                self._phone_reply_acp = False
+                                self._acp_reply_output.clear()
+                                self._acp_reply_acked.clear()
+                                display = None
+                            else:
+                                display = next_display
+                                self._active_drain_display = display
+                                drain_tail = list(self.queued[1:])
+                                message = self.sent_as.get(display, display)
+                                attached = []
+                        else:
+                            message = None
+                            display = None
+                            drain_tail = []
+                    if next_display is not None:
+                        try:
+                            self.renderer.user(message if next_phone else next_display)
+                        except Exception as exc:  # noqa: BLE001
+                            if next_phone and isinstance(message, _PhoneText):
+                                with self.queue_lock:
+                                    self._chat_native.discard(message.request_id)
+                                    self._chat_pending.appendleft(message)
+                                    self._chat_paused = True
+                                    self._write_chat_record(message, "pending")
+                            try:
+                                self.renderer.notice(f"error: {exc!r}", "err")
+                            except Exception:  # noqa: BLE001
+                                pass
+                            break
+                        if next_phone and isinstance(message, _PhoneText) and (
+                                self.stopping or (self._managed or self.agent)._cancel.is_set() is True):
+                            with self.queue_lock:
+                                self._chat_native.discard(message.request_id)
+                                self._chat_pending.appendleft(message)
+                                self._chat_paused = True
+                                self._write_chat_record(message, "pending")
+                            break
                 else:
                     finished = True
             finally:
@@ -2924,20 +3640,39 @@ class Interactive:
                     self._managed = None
                     self._tools = 0
                     self.return_pending()
+                    if self._chat_paused:
+                        for pending in self._chat_pending:
+                            pending.reply.close()
+                    if not finished or self.stopping:
+                        self._pause_chats("turn ended")
                     for path in unconfirmed:
-                        self.renderer.notice(f"Wake unconfirmed; check {path} before retrying.", "warn")
+                        try:
+                            self.renderer.notice(f"Wake unconfirmed; check {path} before retrying.", "warn")
+                        except OSError:
+                            pass
                     if self.stopping and not contract_turn:
                         self._set_mission_hold(True)
                     if self.stopping and self._wake_pending:
                         self._wake_paused = True
-                        self.renderer.notice("Pending wakes saved until your next turn or session resume.", "warn")
+                        try:
+                            self.renderer.notice("Pending wakes saved until your next turn or session resume.", "warn")
+                        except OSError:
+                            pass
                     if self.stopping or self._wake_paused or self._mission_hold:
                         self._revoke_admission()
                     if (self.stopping or not finished) and self._chat_pending:
-                        self._chat_pending.clear()
-                        self.renderer.notice("Pending phone chat not sent; review before retrying.", "warn")
+                        self._pause_chats()
+                        try:
+                            self.renderer.notice("Pending phone chat not sent; review before retrying.", "warn")
+                        except OSError:
+                            pass
                     self.stopping = False
-                    self.renderer.close_line()
+                    self._active_drain_display = None
+                    self.agent.take_pending_gate = previous_gate
+                    try:
+                        self.renderer.close_line()
+                    except OSError:
+                        pass
                     self.busy = False
                     if self.prompt is not None and (self._wake_ready() or self._chat_ready() or self._contract_ready()):
                         # The next read will redraw. Invalidating the closing prompt races its event loop.
@@ -2949,27 +3684,40 @@ class Interactive:
         self.worker.start()
 
     def return_pending(self) -> None:
-        """A failed or stopped turn must leave no invisible messages for the next request."""
+        """Restore unattempted messages in order, keeping phone chats out of the text input."""
         with self.queue_lock:
             pending = self.agent.take_inbox()
-            queued = [text for text in self.queued if not isinstance(text, _PhoneText)]
-            self.queued.clear()
             restored = []
-            for message in pending:
-                if isinstance(message, _PhoneText):
-                    self.renderer.notice("Phone chat not sent; review before retrying.", "warn")
-                    continue
-                index = next((i for i, text in enumerate(queued) if self.sent_as.get(text, text) == message), None)
-                restored.append(queued.pop(index) if index is not None else message)
+            already_handled = (self._chat_committed | self._chat_uncertain
+                               | set(self._chat_owned) | set(self._chat_acknowledged) | self._chat_native)
+            for item in self.queued:
+                if isinstance(item, _PhoneText):
+                    if item.request_id not in already_handled:
+                        if self._pending_chat(item.request_id) is None:
+                            self._chat_pending.append(item)
+                        self._chat_paused = True
+                else:
+                    restored.append(item)
+            self.queued.clear()
+            for item in pending:
+                if isinstance(item, _PhoneText):
+                    if item.request_id not in already_handled:
+                        if self._pending_chat(item.request_id) is None:
+                            self._chat_pending.append(item)
+                        self._chat_paused = True
+                elif not any(self.sent_as.get(text, text) == item for text in restored):
+                    restored.append(item)
             self.sent_as.clear()
             if restored:
-                self.renderer.info(Text("Not sent: " + " / ".join(t.splitlines()[0][:60] for t in restored)
-                                        + " · back in the input", style="dim"))
                 if self.prompt is not None and self.prompt.app.is_running:
                     self.prompt.give_back("\n\n".join(restored))
                 else:
-                    # A picker has closed read(); its next read resets the buffer from prefill.
                     self.prefill = "\n\n".join([*restored, *([self.prefill] if self.prefill else [])])
+                try:
+                    self.renderer.info(Text("Not sent: " + " / ".join(t.splitlines()[0][:60] for t in restored)
+                                            + " · back in the input", style="dim"))
+                except OSError:
+                    pass
 
     def search_history(self) -> None:
         """Ctrl-R: what was sent, newest first, filtered by typing; the pick goes in the input, else what was there."""
@@ -3019,25 +3767,44 @@ class Interactive:
         """Run one turn (in the working thread). Returns False when the turn was interrupted or failed."""
         if self.wren:
             return self.send_wren(text)
-        self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
-        before = self.agent.meta.get("output_tokens", 0), self.agent.meta.get("model_latency_s", 0)
-        request_id = text.request_id if isinstance(text, _PhoneText) and images else None
-        text = str(text)  # Keep terminal-only metadata and raw bytes out of stored input text.
-        asked, at, sent = text, len(self.agent.items), time.time()
-
-        def record(commit: str | None) -> None:
-            with self.snap_lock:
-                self.save_messages(self.messages()
-                                   + [{"items": at, "commit": commit, "text": asked[:4000], "time": sent}])
-        # the snapshot of the files is taken while the model is first called: commands wait for it, the model does not
-        ready = self.snaps.checkpoint_async(tui.fit((asked.strip().splitlines() or [""])[0], 80), record,
-                                            lock=self.snap_lock)
-        self._last_snap = ready
-        self.agent.tools_gate = ready
+        ready = None
         parts = []
-        for _, data in images or []:
-            export.store_image(self.dir, data)
-            parts.append(image_part(data))
+        try:
+            self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
+            before = self.agent.meta.get("output_tokens", 0), self.agent.meta.get("model_latency_s", 0)
+            request_id = text.request_id if isinstance(text, _PhoneText) else None
+            text = str(text)  # Keep terminal-only metadata and raw bytes out of stored input text.
+            asked, at, sent = text, len(self.agent.items), time.time()
+
+            def record(commit: str | None) -> None:
+                with self.snap_lock:
+                    self.save_messages(self.messages()
+                                       + [{"items": at, "commit": commit, "text": asked[:4000], "time": sent}])
+            # the snapshot of the files is taken while the model is first called: commands wait for it, the model does not
+            ready = self.snaps.checkpoint_async(tui.fit((asked.strip().splitlines() or [""])[0], 80), record,
+                                                lock=self.snap_lock)
+            self._last_snap = ready
+            self.agent.tools_gate = ready
+            for _, data in images or []:
+                export.store_image(self.dir, data)
+                parts.append(image_part(data))
+        except Exception as exc:  # noqa: BLE001
+            self._submit_not_started = True
+            if ready is not None:
+                ready.wait()
+            self.agent.tools_gate = None
+            self.wait_stage(cut=True)
+            self.renderer.settle(finished=False)
+            self.renderer.close_turn(Text(f"error: {exc!r}", style="err"))
+            return False
+        if (self._managed or self.agent)._cancel.is_set() is True:
+            self._submit_not_started = True
+            if ready is not None:
+                ready.wait()
+            self.agent.tools_gate = None
+            self.wait_stage(cut=True)
+            self.renderer.settle(finished=False)
+            return False
         if self.fresh:
             neon_acp = (subscriptions.route(self.agent.cfg) == "neon"
                         and self.agent.cfg.get("agy_transport", "acp") == "acp")
@@ -3070,6 +3837,7 @@ class Interactive:
             self.return_pending()
             return False
         except SessionBusy as exc:
+            self._submit_not_started = True
             ready.wait()
             self.agent.tools_gate = None
             self.wait_stage(cut=True)
@@ -3077,6 +3845,7 @@ class Interactive:
             self.renderer.close_turn(Text(str(exc), style="err"))
             return False
         except Exception as exc:  # noqa: BLE001
+            self._submit_not_started = False
             ready.wait()
             self.agent.tools_gate = None
             self.wait_stage(cut=True)

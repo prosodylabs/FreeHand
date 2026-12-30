@@ -754,6 +754,7 @@ class Agent:
         self._ws_off = False                           # the service refused WebSocket mode: HTTP for the session
         self._inbox: list[tuple[str, list[dict[str, Any]]]] = []  # keep each message paired with its images
         self._inbox_lock = threading.Lock()
+        self.take_pending_gate: Callable[[], bool] | None = None
         self.trace = _trace.Trace(_trace.trace_dir(root))   # what each call sent and got back; out of the model's view
         self._req: int | None = None                    # the request being sent in this attempt (trace number)
         self._summary = ""                              # the reasoning summary part being streamed
@@ -763,6 +764,13 @@ class Agent:
         self.coordinator_context: Callable[[list[dict[str, Any]]], tuple[str, str]] | None = None
         self.mission_check: Callable[[], str] | None = None
         self.take_acp_wake: Callable[[], tuple[str, Path] | None] | None = None
+        self.take_acp_chat: Callable[[], tuple[str, list[tuple[str, bytes]], str] | None] | None = None
+        self.acp_chats: dict[str, tuple[str, list[tuple[str, bytes]], str]] = {}
+        self.acp_chat_attempted: set[str] = set()
+        self.acp_chat_acknowledged: set[str] = set()
+        self.acp_prompt_order: list[tuple[str, Any]] = []
+        self.acp_chat_output: dict[str, str] = {}
+        self.acp_chat_committed: set[str] = set()
         self.acp_receipts: set[Path] = set()  # claimed by this turn until a successful transcript commit
         self.agy_checking = False
         self.agy_home: str | None = None
@@ -880,18 +888,23 @@ class Agent:
         """Messages the running response took in mid-turn: out of the inbox, into the journal where they went in."""
         with self._inbox_lock:
             for text in texts:
-                if (text, []) in self._inbox:
-                    self._inbox.remove((text, []))
+                is_phone = hasattr(text, "request_id")
+                for index, (queued, images) in enumerate(self._inbox):
+                    if queued is text or (not is_phone and not hasattr(queued, "request_id") and queued == text and not images):
+                        del self._inbox[index]
+                        break
         for text in texts:
-            self.journal("user", text=text, queued=True, steered=True)
-            self.observe("delivered", text=text, steered=True)
+            identity = {"requestId": text.request_id} if hasattr(text, "request_id") else {}
+            self.journal("user", text=text, queued=True, steered=True, **identity)
+            self.observe("delivered", text=text, message=text, steered=True)
 
     def unqueue(self, text: str) -> bool:
         """Take back the latest matching message, unless the live transport may already have it."""
         with self._inbox_lock:
+            is_phone = hasattr(text, "request_id")
             for i in range(len(self._inbox) - 1, -1, -1):
                 queued, images = self._inbox[i]
-                if queued == text:
+                if queued is text or (not is_phone and not hasattr(queued, "request_id") and queued == text):
                     if self._steer is not None and not images:
                         return False
                     del self._inbox[i]
@@ -1966,6 +1979,21 @@ class Agent:
             self.journal("user", text=text, context_only=True)
             self.save_transcript()
 
+    def _consume_submitted(self, text: str, images: list[dict[str, Any]], request_id: str | None) -> None:
+        """Remove the queued copy of a message being submitted as the primary turn."""
+        with self._inbox_lock:
+            for index, (queued, queued_images) in enumerate(self._inbox):
+                if queued is text:
+                    matched = True
+                elif request_id is not None and hasattr(queued, "request_id"):
+                    matched = queued.request_id == request_id
+                else:
+                    matched = (not hasattr(queued, "request_id") and queued == text
+                               and not queued_images and not images)
+                if matched:
+                    del self._inbox[index]
+                    return
+
     def submit(self, text: str, images: list[dict[str, Any]] | None = None, clear_cancel: bool = True,
                on_cancel: Callable[[], None] | None = None, *, request_id: str | None = None) -> tuple[str, str]:
         """Interactive: add the person's message (and any images) and run one turn. Returns (status, summary or reply
@@ -1979,6 +2007,7 @@ class Agent:
                 self._check_cancel()
                 self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
                 self.flush_notes()
+                self._consume_submitted(text, images or [], request_id)
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
                 self._turn_inputs = [self.items[-1]]
                 self.journal("user", text=text, images=len(images or []),
@@ -1997,6 +2026,49 @@ class Agent:
                 self.journal("turn_end", status=status, summary=summary)
             self.save_meta()
             return status, summary
+
+    def commit_acp_chat(self, chat: tuple[str, list[tuple[str, bytes]], str]) -> None:
+        """Commit an ACKed chat after its transcript write; used for contiguous text-only prefixes."""
+        text, images, request_id = chat
+        parts = [{"type": "input_text", "text": text}]
+        for _, data in images:
+            mime = image_mime(data)
+            if mime:
+                parts.append({"type": "input_image",
+                              "image_url": f"data:{mime};base64:{base64.b64encode(data).decode('ascii')}",
+                              "detail": "auto"})
+        item = self.provider.user(parts)
+        self.items.append(item)
+        try:
+            self.save_transcript()
+            self.save_meta()
+        except BaseException:
+            if self.items and self.items[-1] is item:
+                self.items.pop()
+            raise
+        self.journal("user", text=text, images=len(images), requestId=request_id, queued=True, steered=True,
+                     receipt="chat")
+        self.acp_chats.pop(request_id, None)
+        self.acp_chat_attempted.discard(request_id)
+        self.acp_chat_acknowledged.discard(request_id)
+        self.acp_chat_committed.add(request_id)
+        self.acp_prompt_order = [entry for entry in self.acp_prompt_order if entry[1] is not chat]
+        self.observe("agy_chats_confirmed", request_ids=[request_id])
+
+    def flush_acp_text_chats(self) -> None:
+        """Commit only the contiguous ACKed text-only prefix, preserving wire order and image recovery."""
+        for lane, chat in list(self.acp_prompt_order):
+            if lane != "chat" or chat[1] or chat[2] not in self.acp_chat_acknowledged:
+                break
+            self.commit_acp_chat(chat)
+
+    def release_acp_chat(self, request_id: str) -> None:
+        self.acp_chats.pop(request_id, None)
+        self.acp_chat_attempted.discard(request_id)
+        self.acp_chat_acknowledged.discard(request_id)
+        self.acp_prompt_order = [entry for entry in self.acp_prompt_order
+                                 if entry[0] != "chat" or entry[1][2] != request_id]
+        self.observe("agy_chat_unsent", request_id=request_id)
 
     def interrupted(self) -> None:
         """The person stopped the turn. Close tool calls left without a result so the transcript stays valid.
@@ -2029,6 +2101,14 @@ class Agent:
             for path in self.acp_receipts:
                 self.observe("agy_wake_unconfirmed", message=f"Wake unconfirmed; check {path} before retrying.")
             self.acp_receipts.clear()
+            for request_id in dict.fromkeys([*self.acp_chats, *self.acp_chat_acknowledged]):
+                self.observe("agy_chat_unconfirmed", request_id=request_id)
+            self.acp_chats.clear()
+            self.acp_chat_attempted.clear()
+            self.acp_chat_acknowledged.clear()
+            self.acp_prompt_order.clear()
+            self.acp_chat_output.clear()
+            self.acp_chat_committed.clear()
             if self._openrouter:
                 self._consume_once_credits()
             self._openrouter = False
@@ -2084,13 +2164,16 @@ class Agent:
             self._check_cancel()
             self.load_transcript_if_edited()
             self.flush_notes()
-            for text, images in self.take_pending():
+            gate = self.take_pending_gate
+            pending = [] if gate is not None and gate() else self.take_pending()
+            for text, images in pending:
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
                 if not hasattr(self, "_turn_inputs"):
                     self._turn_inputs = []
                 self._turn_inputs.append(self.items[-1])
-                self.journal("user", text=text, queued=True, images=len(images))
-                self.observe("delivered", text=text, images=images)
+                identity = {"requestId": text.request_id} if hasattr(text, "request_id") else {}
+                self.journal("user", text=text, queued=True, images=len(images), **identity)
+                self.observe("delivered", text=text, message=text, images=images)
             m["turn"] += 1
             if not overflow_compacted:
                 self.compact_context()

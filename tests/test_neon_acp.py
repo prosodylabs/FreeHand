@@ -1,6 +1,7 @@
 """Local ACP peer tests for Antigravity Neon: no credentials, CLI installation, or network needed."""
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -11,6 +12,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from rich.console import Console
@@ -2119,3 +2121,66 @@ def test_transient_login_status_failure_does_not_poison_profile_key_or_stale_coo
     assert a._profile_keys[str(homes[0])] == key0
     assert subs.cooldowns.read(key0) is None
 
+
+def test_acknowledged_text_chat_commits_in_wire_order(neon):
+    a, _, _ = neon
+    first = ("first", [], "1" * 32)
+    second = ("second", [], "2" * 32)
+    a.acp_prompt_order = [("chat", first), ("chat", second)]
+    a.acp_chats[first[2]] = first
+    a.acp_chat_attempted.add(first[2])
+    a.acp_chat_acknowledged.add(first[2])
+    a.acp_chats[second[2]] = second
+    a.acp_chat_attempted.add(second[2])
+    a.flush_acp_text_chats()
+    assert a.acp_chat_committed == {first[2]}
+    assert a.acp_prompt_order == [("chat", second)]
+    rows = [json.loads(line) for line in (a.h / "log/journal.jsonl").read_text().splitlines()]
+    assert [row["requestId"] for row in rows if row.get("requestId") == first[2]] == [first[2]]
+
+
+def test_real_acp_phone_handoff_preserves_order_and_reply(neon, monkeypatch):
+    import queue
+    from types import SimpleNamespace as NS
+    from test_phonechat import _phone_message, PNG as PHONE_PNG
+
+    a, homes, _ = neon
+    app = ui.Interactive(a.h, homes[0], console=Mock())
+    app.agent = a
+    app.busy = True
+    a.cfg.update(mid_turn_steering=True, stream_idle_timeout_ms=350, openrouter_credits=False)
+    a.take_acp_chat = app._take_acp_chat
+    a.take_acp_wake = app._take_acp_wake
+    chat = _phone_message('phone handoff', '1' * 32, [('phone', base64.b64decode(PHONE_PNG.split(',')[1]))])
+    app._chat_pending.append(chat)
+    a.observer = lambda kind, data: app.observe(kind, data)
+    wire = []
+    def peer(owner, home, model, mode, resume, fork_from, blocks, **kwargs):
+        client = neon_acp.Client.__new__(neon_acp.Client)
+        client.session = 'cid'
+        client.sequence = 0
+        client.identity = NS(home=home)
+        client.proc = NS(pid=None, poll=lambda: 1)
+        client.inbox = queue.Queue()
+        client._stderr_thread = Mock()
+        client.stderr_tail = []
+        def send(**message):
+            wire.append(message)
+            if message.get('id') == 2:
+                client.inbox.put(dict(method='session/update', params=dict(sessionId='cid', update=dict(
+                    sessionUpdate='agent_message_chunk', content=dict(type='text', text='handoff reply')))))
+                client.inbox.put(dict(id=2, result=dict(stopReason='end_turn', usage=dict(inputTokens=200))))
+                client.inbox.put(dict(id=1, result=dict(stopReason='end_turn', usage=dict(inputTokens=100))))
+        client._send = send
+        return client.prompt(owner, blocks)
+    monkeypatch.setattr(subs, '_acp', peer)
+    assert a.submit('start') == ('replied', 'handoff reply')
+    assert len(wire) == 2 and not app._chat_pending and not a.acp_chats and chat.reply.closed
+    assert chat.reply.text == 'handoff reply'
+    journal = [json.loads(line) for line in (a.h / 'log/journal.jsonl').read_text().splitlines()]
+    sent = [row for row in journal if row.get('steered') and row.get('receipt') == 'chat']
+    assert [row['requestId'] for row in sent] == [chat.request_id]
+    assert subs._acp_blocks(a.items[-2]) == [
+        {'type': 'text', 'text': 'phone handoff'},
+        {'type': 'image', 'mimeType': 'image/png', 'data': PHONE_PNG.split(',')[1]},
+    ]
