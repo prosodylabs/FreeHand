@@ -106,3 +106,56 @@ def test_non_main_thread_start_and_close_cleanly(tmp_path: Path) -> None:
     t.start()
     t.join(timeout=5)
     assert not errors
+
+
+def test_non_terminating_sighup_keeps_socket_alive(tmp_path: Path) -> None:
+    script = f"""
+import signal, sys
+from pathlib import Path
+from freehand.wake import WakeServer, probe_wake
+called = []
+def handler(signum, frame):
+    called.append(signum)
+signal.signal(signal.SIGHUP, handler)
+srv = WakeServer(Path({str(tmp_path)!r}), lambda n: None)
+assert srv.start()
+signal.raise_signal(signal.SIGHUP)
+assert called == [signal.SIGHUP]
+assert (Path({str(tmp_path)!r}) / "wake.sock").exists()
+assert probe_wake(Path({str(tmp_path)!r})) is True
+srv.close()
+assert not (Path({str(tmp_path)!r}) / "wake.sock").exists()
+assert signal.getsignal(signal.SIGHUP) is handler
+"""
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=10)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_signal_handlers_restore_after_cross_thread_close_and_multiple_servers(tmp_path: Path) -> None:
+    d1, d2 = tmp_path / "a", tmp_path / "b"
+    d1.mkdir()
+    d2.mkdir()
+    script = f"""
+import signal, threading
+from pathlib import Path
+from freehand.wake import WakeServer
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+signal.signal(signal.SIGHUP, signal.SIG_DFL)
+a = WakeServer(Path({str(d1)!r}), lambda n: None)
+b = WakeServer(Path({str(d2)!r}), lambda n: None)
+assert a.start() and b.start()
+# Closing A from a worker thread must not leave handlers leaked once B closes on main.
+t = threading.Thread(target=a.close)
+t.start()
+t.join(timeout=5)
+assert signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL
+b.close()
+assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+assert signal.getsignal(signal.SIGHUP) is signal.SIG_DFL
+assert not (Path({str(d1)!r}) / "wake.sock").exists()
+assert not (Path({str(d2)!r}) / "wake.sock").exists()
+"""
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=10)
+    assert proc.returncode == 0, proc.stderr
