@@ -44,6 +44,8 @@ class FakeResponsesWS:
         self.steers: list[dict] = []
         self.http: list[dict] = []             # bodies POSTed over HTTP (the fallback)
         self.holding = threading.Event()       # a held response is waiting for a steer
+        self.steer_result = "accepted"
+        self.steer_gate = None
         srv = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -120,8 +122,14 @@ class FakeResponsesWS:
                         steer = None
                     if steer and steer.get("type") == "response.steer":
                         srv.steers.append(steer)
-                        send({"type": "response.steer.accepted", "steer": {"id": "steer1",
-                                                                         "previous_response_id": steer.get("previous_response_id")}})
+                        if srv.steer_result == "accepted":
+                            accepted = {"type": "response.steer.accepted", "steer": {
+                                "id": "steer1", "previous_response_id": steer.get("previous_response_id")}}
+                            send(accepted)
+                        else:
+                            send({"type": "response.steer.failed", "steer": {"id": "steer1"}})
+                        if srv.steer_gate is not None:
+                            assert srv.steer_gate.wait(10)
                     send(events[-1])
                     if steer and spec.get("continue") is not None:
                         k += 1

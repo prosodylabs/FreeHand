@@ -754,6 +754,7 @@ class Agent:
         self._ws_off = False                           # the service refused WebSocket mode: HTTP for the session
         self._inbox: list[tuple[str, list[dict[str, Any]]]] = []  # keep each message paired with its images
         self._inbox_lock = threading.Lock()
+        self._submit_chat_ids: list[str] = []
         self.take_pending_gate: Callable[[], bool] | None = None
         self.trace = _trace.Trace(_trace.trace_dir(root))   # what each call sent and got back; out of the model's view
         self._req: int | None = None                    # the request being sent in this attempt (trace number)
@@ -898,14 +899,19 @@ class Agent:
             self.journal("user", text=text, queued=True, steered=True, **identity)
             self.observe("delivered", text=text, message=text, steered=True)
 
-    def unqueue(self, text: str) -> bool:
+    def unqueue(self, text: str, *, force: bool = False) -> bool:
         """Take back the latest matching message, unless the live transport may already have it."""
         with self._inbox_lock:
             is_phone = hasattr(text, "request_id")
             for i in range(len(self._inbox) - 1, -1, -1):
                 queued, images = self._inbox[i]
-                if queued is text or (not is_phone and not hasattr(queued, "request_id") and queued == text):
-                    if self._steer is not None and not images:
+                matched = queued is text
+                if is_phone and hasattr(queued, "request_id"):
+                    matched = matched or queued.request_id == text.request_id
+                elif not is_phone and not hasattr(queued, "request_id"):
+                    matched = matched or queued == text
+                if matched:
+                    if self._steer is not None and not images and not force:
                         return False
                     del self._inbox[i]
                     return True
@@ -2000,6 +2006,7 @@ class Agent:
         text). A turn the person stops is tidied here (*on_cancel*, by default interrupted()) before Cancelled or
         KeyboardInterrupt goes on to the caller."""
         with self._session_lock():
+            self._submit_chat_ids = []
             try:
                 self.sync()                 # first, so that a stop before the turn began tidies the session as it is
                 if clear_cancel:
@@ -2022,12 +2029,16 @@ class Agent:
                 raise
             self.meta["status"] = "idle" if status in ("replied", "done") else status
             self.meta["finish_summary"] = None if status in ("replied", "done") else summary
-            if request_id and status in ("replied", "done"):
-                # The user row above is written before submission; this row records completed delivery.
-                self.journal("chat_committed", requestId=request_id)
+            if status in ("replied", "done"):
+                # A queued phone message can be drained into this submit rather than passed as its primary text.
+                chat_ids = ([request_id] if request_id else []) + self._submit_chat_ids
+                for chat_id in dict.fromkeys(chat_ids):
+                    self.journal("chat_committed", requestId=chat_id)
+                    self.observe("chat_committed", request_id=chat_id)
             if status == "error":
                 self.journal("turn_end", status=status, summary=summary)
             self.save_meta()
+            self._submit_chat_ids = []
             return status, summary
 
     def commit_acp_chat(self, chat: tuple[str, list[tuple[str, bytes]], str]) -> None:
@@ -2170,6 +2181,8 @@ class Agent:
             gate = self.take_pending_gate
             pending = [] if gate is not None and gate() else self.take_pending()
             for text, images in pending:
+                if hasattr(text, "request_id"):
+                    self._submit_chat_ids.append(text.request_id)
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
                 if not hasattr(self, "_turn_inputs"):
                     self._turn_inputs = []

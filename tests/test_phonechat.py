@@ -1113,3 +1113,239 @@ def test_native_partial_assistant_interrupt_does_not_commit(tmp_path, monkeypatc
         app._close_listeners()
         if other is not None:
             other._close_listeners()
+
+
+def _request_phone_counts(requests):
+    counts = []
+    for request in requests:
+        seen = {"A": 0, "B": 0}
+        for item in request["input"]:
+            if item.get("role") != "user":
+                continue
+            for part in item.get("content", []):
+                text = part.get("text", "")
+                if "context" in text and "environment" in text:
+                    text = text.rsplit("</context>", 1)[-1].strip()
+                if text in seen:
+                    seen[text] += 1
+        counts.append((seen["A"], seen["B"]))
+    return counts
+
+
+@pytest.mark.parametrize("interrupt", [True, False], ids=["interrupt", "success"])
+def test_native_inbox_drain_transfers_ownership(tmp_path, monkeypatch, interrupt):
+    from fakes import FakeResponses, call, say
+
+    first_entered = threading.Event()
+    first_release = threading.Event()
+    second_entered = threading.Event()
+    second_release = threading.Event()
+
+    def first(_body):
+        first_entered.set()
+        assert first_release.wait(10)
+        return [say("progress"), call("bash", 1, command="echo hi")]
+
+    def second(_body):
+        second_entered.set()
+        assert second_release.wait(10)
+        return [say("done")]
+
+    fake = FakeResponses([first, second, [say("B done")]])
+    app = None
+    with tempfile.TemporaryDirectory() as short:
+        try:
+            app = _real_interactive(Path(short), monkeypatch, fake.url)
+            app.agent.cfg["mid_turn_steering"] = "off"
+            monkeypatch.setenv("FREEHAND_PHONE_CHAT", "1")
+            hub_path = Path(os.environ["XDG_STATE_HOME"]) / "agents/mobile/hub.sock"
+            hub_path.parent.mkdir(parents=True)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as hub:
+                hub.bind(str(hub_path))
+                hub.listen(16)
+                app._listen_for_wakes()
+                app.start_turn("start")
+                assert first_entered.wait(3)
+                path = app.dir / "wake.sock"
+                first_chat = {"op": "chat", "session_id": app.dir.name, "requestId": "aa" * 16, "message": "A"}
+                second_chat = {"op": "chat", "session_id": app.dir.name, "requestId": "bb" * 16,
+                               "message": "B", "images": [PNG]}
+                assert rpc(path, first_chat)["status"] == "queued"
+                assert rpc(path, second_chat)["status"] == "queued"
+                for version in (1, 2):
+                    view = rpc(path, {"op": "session.inspect", "version": version,
+                                      "session_id": app.dir.name})
+                    assert view["ok"] and view["pending"] == 2
+                    if version == 2:
+                        assert view["pending_count"] == 2
+                first_release.set()
+                assert second_entered.wait(3)
+                owned_id = "aa" * 16
+                pending_id = "bb" * 16
+                assert owned_id in app._chat_owned
+                assert owned_id not in {chat.request_id for chat in app._chat_pending}
+                assert [chat.request_id for chat in app._chat_pending] == [pending_id]
+                for version in (1, 2):
+                    view = rpc(path, {"op": "session.inspect", "version": version, "session_id": app.dir.name})
+                    assert view["ok"] and view["pending"] == 1
+                    if version == 2:
+                        assert view["pending_count"] == 1
+                assert _request_phone_counts(fake.requests) == [(0, 0), (1, 0)]
+                if interrupt:
+                    app.interrupt()
+                second_release.set()
+                app.worker.join(5)
+                assert not app.worker.is_alive()
+                if interrupt:
+                    assert owned_id in app._chat_uncertain
+                    assert owned_id not in app._chat_committed
+                    record = json.loads(app._chat_review_path(owned_id).read_text())
+                    assert record["reason"] == "native_delivery_unconfirmed"
+                    assert [chat.request_id for chat in app._chat_pending] == [pending_id]
+                    assert _request_phone_counts(fake.requests) == [(0, 0), (1, 0)]
+                else:
+                    assert owned_id in app._chat_committed
+                    assert pending_id in app._chat_committed
+                    assert not app._chat_pending and not app._chat_owned
+                    assert _request_phone_counts(fake.requests) == [(0, 0), (1, 0), (1, 1)]
+        finally:
+            first_release.set()
+            second_release.set()
+            if app is not None and app.worker is not None and app.worker.is_alive():
+                app.interrupt()
+                app.worker.join(5)
+            if app is not None:
+                app._close_listeners()
+            fake.close()
+
+
+@pytest.mark.parametrize("ending", ["interrupt", "max_turns"])
+def test_reload_intermediate_native_rows_stay_uncertain(tmp_path, monkeypatch, ending):
+    app = _real_interactive(tmp_path, monkeypatch, "http://unused.invalid")
+    other = None
+    first = _phone_message("native A", "77" * 16)
+    second = _phone_message("queued B", "88" * 16)
+    assert app._write_chat_record(first, "claimed" if ending == "interrupt" else "uncertain")
+    assert app._write_chat_record(second, "pending")
+    rows = [
+        {"kind": "user", "text": str(first), "requestId": first.request_id, "images": 0},
+        {"kind": "assistant", "text": "partial"},
+        {"kind": "tool_call", "tool": "bash", "args": "{}"},
+    ]
+    if ending == "interrupt":
+        rows.extend([
+            {"kind": "user", "text": str(second), "requestId": second.request_id, "queued": True, "images": 0},
+            {"kind": "interrupt"},
+        ])
+    # stopped_max_turns returns from submit without a turn_end journal row; the durable uncertain file is the
+    # only completion evidence available to recovery, and it must remain uncertain at EOF.
+    (app.dir / "log/journal.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    try:
+        other = _real_interactive(tmp_path, monkeypatch, "http://unused.invalid", app.dir)
+        other.renderer = Mock()
+        other.prompt = Mock()
+        other.prompt.app.is_running = False
+        assert first.request_id in other._chat_uncertain
+        assert first.request_id not in other._chat_committed
+        assert second.request_id not in other._chat_committed
+        assert other._chat_paused and not other._chat_ready()
+    finally:
+        app._close_listeners()
+        if other is not None:
+            other._close_listeners()
+
+
+def test_definitive_steer_rejection_cannot_be_resubmitted_by_tool_call(tmp_path, monkeypatch):
+    from fake_ws import FakeResponsesWS
+    from fakes import call, say
+
+    fake = FakeResponsesWS([{"output": [call("bash", 1, command="echo hi")], "hold": True, "continue": None},
+                            [say("Done")]])
+    fake.steer_result = "failed"
+    app = None
+    try:
+        app = _real_interactive(tmp_path, monkeypatch, fake.url)
+        app.start_turn("start")
+        assert fake.holding.wait(3)
+        owner = _chat_owner(app)
+        chat = _phone_message("rejected A", "a1" * 16)
+        assert app._on_chat(owner, chat) == "queued"
+        wait_until(lambda: chat.request_id in app._chat_attempted)
+        wait_until(lambda: app._chat_paused and chat.request_id not in app._chat_attempted)
+        assert not any(queued is chat for queued, _ in app.agent._inbox)
+        app.worker.join(5)
+        assert not app.worker.is_alive()
+        assert len(fake.creates) == 2
+        assert "rejected A" not in json.dumps(fake.creates[1])
+        assert chat in app._chat_pending or chat.request_id in app._chat_uncertain
+    finally:
+        if app is not None and app.worker is not None and app.worker.is_alive():
+            app.interrupt()
+            app.worker.join(5)
+        if app is not None:
+            app._close_listeners()
+        fake.close()
+
+
+def test_steer_acceptance_callback_does_not_deadlock_queue_or_interrupt(tmp_path, monkeypatch):
+    from fake_ws import FakeResponsesWS
+    from fakes import say
+
+    fake = FakeResponsesWS([{"output": [say("primary")], "hold": True, "continue": None}])
+    fake.steer_gate = threading.Event()
+    app = None
+    try:
+        app = _real_interactive(tmp_path, monkeypatch, fake.url)
+        accepted = threading.Event()
+        release = threading.Event()
+        original_observe = app.observe
+
+        def observe(kind, data):
+            if kind == "steer_accepted":
+                accepted.set()
+                assert release.wait(5)
+            original_observe(kind, data)
+
+        app.agent.observer = observe
+        app.start_turn("start")
+        assert fake.holding.wait(3)
+        owner = _chat_owner(app)
+        first = _phone_message("A", "b1" * 16)
+        second = _phone_message("B", "b2" * 16)
+        assert app._on_chat(owner, first) == "queued"
+        assert accepted.wait(3)
+        queue_entered = threading.Event()
+        original_queue = app.agent.queue_message
+
+        def queue_message(message, images=None):
+            queue_entered.set()
+            return original_queue(message, images)
+
+        app.agent.queue_message = queue_message
+        queued_result = []
+        queued = threading.Thread(target=lambda: queued_result.append(app._on_chat(owner, second)), daemon=True)
+        queued.start()
+        assert queue_entered.wait(2), "B did not enter queue_message"
+        queued.join(2)
+        assert not queued.is_alive(), "B queue_message deadlocked behind steer callback"
+        assert queued_result == ["queued"]
+        interrupted = threading.Thread(target=app.interrupt, daemon=True)
+        interrupted.start()
+        interrupted.join(2)
+        assert not interrupted.is_alive(), "interrupt deadlocked behind steer callback"
+        release.set()
+        fake.steer_gate.set()
+        queued.join(2)
+        app.worker.join(5)
+        assert not app.worker.is_alive()
+        assert not interrupted.is_alive()
+        assert second in app._chat_pending or second.request_id in app._chat_uncertain
+    finally:
+        release.set()
+        fake.steer_gate.set()
+        if app is not None and app.worker is not None and app.worker.is_alive():
+            app.interrupt()
+            app.worker.join(5)
+        if app is not None:
+            app._close_listeners()
+        fake.close()

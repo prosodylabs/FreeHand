@@ -1855,6 +1855,9 @@ class Interactive:
     def observe(self, kind: str, data: dict[str, Any]) -> None:
         if kind.startswith("agy_chat") or kind == "agy_stream_handoff":
             self._chat_event(kind, data)
+        if kind == "chat_committed":
+            self._chat_committed_event(data)
+            return
         if kind in ("steer_sent", "steer_accepted"):
             self._chat_steer_attempted(data)
             return
@@ -1907,10 +1910,16 @@ class Interactive:
                             and not any(not isinstance(item, _PhoneText) and item == delivered for item in self.queued)):
                         self.sent_as.pop(delivered, None)
                 if isinstance(delivered, _PhoneText) and not data.get("steered"):
-                    # Taking a queued native message into the request is not completion. Agent.submit commits it
-                    # only after a successful turn; an interrupt must preserve it for review instead.
+                    # The runtime has taken ownership; do not leave a second pending copy that can be sent again.
                     self._chat_attempted.add(delivered.request_id)
                     self._chat_known.add(delivered.request_id)
+                    self._chat_native.add(delivered.request_id)
+                    self._chat_owned[delivered.request_id] = delivered
+                    self._chat_inflight = delivered
+                    self._remove_pending_chat(delivered.request_id)
+                    self.queued = [item for item in self.queued
+                                   if not (isinstance(item, _PhoneText)
+                                           and item.request_id == delivered.request_id)]
                     self._preview_for(delivered)
                 elif isinstance(delivered, _PhoneText) and self._phone_reply is delivered.reply:
                     # A steered continuation is affirmative delivery evidence; keep the live preview open.
@@ -2939,7 +2948,7 @@ class Interactive:
         self._chat_uncertain.clear()
         self._chat_committed.clear()
         open_native = set()
-        completed_native = set()
+        interrupted_native = set()
         try:
             for row in export.journal(self.dir):
                 request_id = row.get("requestId")
@@ -2947,33 +2956,24 @@ class Interactive:
                 if isinstance(request_id, str):
                     self._chat_known.add(request_id)
                 if kind == "user" and isinstance(request_id, str):
-                    if completed_native:
-                        # An assistant row closes the preceding turn. A later user row cannot retroactively
-                        # make an interrupted partial response a commit.
-                        self._chat_committed.update(completed_native)
-                        completed_native.clear()
-                    if row.get("queued") and row.get("steered"):
+                    if row.get("queued") and row.get("steered") and row.get("receipt") == "chat":
                         self._chat_committed.add(request_id)
+                        open_native.discard(request_id)
                     else:
+                        # A user row records submission, not completion. Keep it open through intermediate output.
                         open_native.add(request_id)
                 elif kind == "chat_committed" and isinstance(request_id, str):
                     self._chat_committed.add(request_id)
                     open_native.discard(request_id)
-                    completed_native.discard(request_id)
-                elif kind == "assistant":
-                    # Older native journals have no chat_committed row. Hold this as candidate evidence only;
-                    # a following interrupt invalidates it even when a partial assistant row was written.
-                    completed_native.update(open_native)
-                    open_native.clear()
+                    interrupted_native.discard(request_id)
                 elif kind == "interrupt" or (kind == "turn_end" and row.get("status") not in ("replied", "done")):
+                    # Once stopped, an earlier submission must not be committed by a later turn boundary.
+                    interrupted_native.update(open_native)
                     open_native.clear()
-                    completed_native.clear()
                 elif kind == "turn_end" and row.get("status") in ("replied", "done"):
-                    self._chat_committed.update(open_native | completed_native)
+                    # Only the current, uninterrupted native submissions get legacy completion evidence.
+                    self._chat_committed.update(open_native - interrupted_native)
                     open_native.clear()
-                    completed_native.clear()
-            if completed_native:
-                self._chat_committed.update(completed_native)
         except OSError:
             pass
         self._chat_pending.clear()
@@ -3005,7 +3005,7 @@ class Interactive:
             if request_id in self._chat_committed or state == "committed":
                 self._chat_committed.add(request_id)
                 continue
-            if request_id in open_native and state in ("pending", "claimed"):
+            if request_id in open_native | interrupted_native and state in ("pending", "claimed", "uncertain"):
                 # A native user journal row predates the HTTP response and is not commit evidence.
                 self._chat_uncertain.add(request_id)
                 continue
@@ -3236,6 +3236,26 @@ class Interactive:
             self._delete_chat_record(chat.request_id)
             return True
 
+    def _chat_committed_event(self, data: dict[str, Any]) -> None:
+        request_id = data.get("request_id")
+        if not isinstance(request_id, str):
+            return
+        with self.queue_lock:
+            chat = (self._pending_chat(request_id) or self._chat_owned.get(request_id)
+                    or self._chat_acknowledged.get(request_id))
+            if chat is None and self._chat_inflight is not None and self._chat_inflight.request_id == request_id:
+                chat = self._chat_inflight
+            if chat is None:
+                chat = next((item for item in self.queued
+                             if isinstance(item, _PhoneText) and item.request_id == request_id), None)
+            if chat is not None:
+                self._commit_chat(chat)
+            else:
+                self._chat_committed.add(request_id)
+                self._chat_known.add(request_id)
+                self._chat_uncertain.discard(request_id)
+                self._chat_native.discard(request_id)
+
     def _chat_steer_chat(self, data: dict[str, Any]) -> _PhoneText | None:
         message = data.get("message")
         request_id = getattr(message, "request_id", None)
@@ -3270,6 +3290,7 @@ class Interactive:
             self._chat_steer_transport.discard(chat.request_id)
             self._chat_native.discard(chat.request_id)
             self._chat_owned.pop(chat.request_id, None)
+            self.agent.unqueue(chat, force=True)
             if self._chat_inflight is chat:
                 self._chat_inflight = None
             if self._chat_stream_head == chat.request_id:

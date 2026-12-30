@@ -458,7 +458,6 @@ class Responses:
                 except Exception:  # noqa: BLE001  -- not steered: it waits in the inbox for the next call
                     return False
                 state["pending"].append(text)
-                agent.observe("steer_sent", message=text)
                 return True
 
             def steer(text: str) -> bool:
@@ -468,7 +467,10 @@ class Responses:
                     if state["current"] is None:      # before the response has an id: sent as soon as it has one
                         state["early"].append(text)
                         return True
-                    return send_steer(text)
+                    sent = send_steer(text)
+                if sent:
+                    agent.observe("steer_sent", message=text)
+                return sent
 
             output: list[dict[str, Any]] = []
             consumed: list[str] = []
@@ -497,19 +499,24 @@ class Responses:
                     kind = str(d.get("type") or "")
                     ended = False
                     if kind == "response.steer.accepted":
+                        accepted = None
                         with lock:
                             if state["pending"]:
                                 accepted = state["pending"].pop(0)
                                 state["accepted"].append(accepted)
-                                agent.observe("steer_accepted", message=accepted)
+                        if accepted is not None:
+                            agent.observe("steer_accepted", message=accepted)
                     elif kind == "response.steer.failed":
+                        rejected = None
                         with lock:
                             if state["pending"]:
                                 rejected = state["pending"].pop(0)
-                                agent.observe("steer_rejected", message=rejected)
+                        if rejected is not None:
+                            agent.observe("steer_rejected", message=rejected)
                     else:
                         if kind == "response.created":
                             continued: list[str] = []
+                            sent_early: list[str] = []
                             with lock:
                                 if state["current"] is not None:      # a continuation: it carries what was steered in
                                     accepted = list(state["accepted"])
@@ -521,7 +528,10 @@ class Responses:
                                 state["current"] = (d.get("response") or {}).get("id")
                                 early, state["early"] = state["early"], []
                                 for text in early:
-                                    send_steer(text)
+                                    if send_steer(text):
+                                        sent_early.append(text)
+                            for text in sent_early:
+                                agent.observe("steer_sent", message=text)
                             if continued:
                                 agent.observe("steer_continued", messages=continued)
                             items, streaming = [], True
