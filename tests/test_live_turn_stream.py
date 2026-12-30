@@ -481,6 +481,23 @@ def test_live_progress_preserves_chunks_filenames_decimals_and_whole_units(tmp_p
     publisher.finish()
 
 
+@pytest.mark.parametrize("text, expected", [
+    ("I finished step 1. 2 files changed.", ["I finished step 1.", "2 files changed."]),
+    ("x" * 241 + "1. 2 tests passed.", ["2 tests passed."]),
+    ("Reviewing 3.14 seconds.", ["Reviewing 3.14 seconds."]),
+])
+def test_live_progress_digit_boundaries_are_chunk_independent(tmp_path, text, expected):
+    split = text.index(". ") + 2 if ". " in text else text.rindex(" ") + 1
+    for chunks in ((text,), (text[:split], text[split:]), tuple(text)):
+        publisher = LiveTurn(tmp_path)
+        publisher.start("request")
+        for chunk in chunks:
+            publisher.progress(chunk)
+        publisher._flush()
+        assert json.loads(publisher.path.read_text())["progress"] == expected
+        publisher.finish()
+
+
 def test_live_progress_holds_chunk_periods_and_discards_overflow_units(tmp_path):
     publisher = LiveTurn(tmp_path)
     publisher.start("request")

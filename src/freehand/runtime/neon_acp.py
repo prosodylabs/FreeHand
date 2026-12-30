@@ -26,9 +26,10 @@ VALID_TOOL_KINDS = frozenset({"read", "edit", "delete", "move", "search", "execu
                               "switch_mode", "other"})
 MUTATING_TOOL_KINDS = frozenset({"edit", "delete", "move", "execute"})
 VALID_STATUSES = frozenset({"in_progress", "pending", "completed", "failed", "cancelled"})
+# Bare "quota" diagnostics are not exhaustion; require an explicit limit or exhaustion phrase.
 _QUOTA_RE = re.compile(
-    r"(?:resource[_\s-]*exhausted|quota(?:\s+exceeded|\s+exhausted|\s+limit)?|rate[_\s-]*limit|usage[_\s-]*limit|"
-    r"too\s+many\s+requests|http\s*429|\b429\b|limit\s+reached)",
+    r"(?:resource[_\s-]*exhausted|quota(?:\s+exceeded|\s+exhausted|\s+limit|\s+reached)|rate[_\s-]*limit|"
+    r"usage[_\s-]*limit|too\s+many\s+requests|http\s*429|\b429\b|limit\s+reached)",
     re.I,
 )
 
@@ -647,10 +648,10 @@ class Client:
         take_chat = agent.take_acp_chat if chats is not None else None
         if agent.cfg.get("mid_turn_steering") in (False, "off"):
             take_wake = take_chat = None
-        self._send(id=primary, method=method, params=params)
         if method == "session/prompt":
-            # A failed write is setup failure, not evidence that the peer received a prompt.
+            # Mark the attempt before I/O: a write or flush error has an ambiguous outcome.
             agent._acp_prompt_dispatched = True
+        self._send(id=primary, method=method, params=params)
         timeout = float(agent.cfg.get("stream_idle_timeout_ms") or 300000) / 1000 if update else 35
         raw_max_wait = agent.cfg.get("acp_active_wait_max_s", 7200)
         max_wait = float(raw_max_wait) if raw_max_wait is not None else 7200.0
@@ -877,19 +878,45 @@ class Client:
                 result = self._call(agent, method, {**base_options, "sessionId": resume})
                 self.session = _text(result.get("sessionId", resume))
                 if not self.session or self.session != resume:
-                    raise SessionUnavailable("Antigravity did not confirm the requested session.")
+                    raise SessionUnavailable("Antigravity did not confirm the requested session.", setup_rejected=True)
                 attached = True
             except ProtocolError as exc:
-                raise SessionUnavailable(str(exc), code=exc.code, detail=exc.detail) from None
+                quota_error = exc.quota_exhausted or _is_quota_error(
+                    exc.code, exc.detail, str(exc), self.stderr_tail)
+                rejected = (
+                    not exc.prompt_dispatched and not exc.mutated and not exc.tools and not exc.partial_text
+                    and not exc.has_children and not exc.has_running_child and not exc.has_wakes
+                    and not exc.has_chats and not exc.chats and not exc.disconnected and not exc.timed_out
+                    and not quota_error
+                    and (exc.setup_rejected or exc.code in (-32001, -32002, -32003)
+                         or (exc.code == -32000 and "incompatible trajectory" in exc.detail.lower()))
+                )
+                raise SessionUnavailable(
+                    str(exc), code=exc.code, detail=exc.detail, setup_rejected=rejected,
+                    quota_exhausted=quota_error, disconnected=exc.disconnected, timed_out=exc.timed_out,
+                ) from None
         elif fork_from and "fork" in session_caps:
             try:
                 result = self._call(agent, "session/fork", {**base_options, "sessionId": fork_from})
                 self.session = _text(result.get("sessionId"))
                 if not self.session:
-                    raise SessionUnavailable("Antigravity did not return a forked session ID.")
+                    raise SessionUnavailable("Antigravity did not return a forked session ID.", setup_rejected=True)
                 attached = True
             except ProtocolError as exc:
-                raise SessionUnavailable(str(exc), code=exc.code, detail=exc.detail) from None
+                quota_error = exc.quota_exhausted or _is_quota_error(
+                    exc.code, exc.detail, str(exc), self.stderr_tail)
+                rejected = (
+                    not exc.prompt_dispatched and not exc.mutated and not exc.tools and not exc.partial_text
+                    and not exc.has_children and not exc.has_running_child and not exc.has_wakes
+                    and not exc.has_chats and not exc.chats and not exc.disconnected and not exc.timed_out
+                    and not quota_error
+                    and (exc.setup_rejected or exc.code in (-32001, -32002, -32003)
+                         or (exc.code == -32000 and "incompatible trajectory" in exc.detail.lower()))
+                )
+                raise SessionUnavailable(
+                    str(exc), code=exc.code, detail=exc.detail, setup_rejected=rejected,
+                    quota_exhausted=quota_error, disconnected=exc.disconnected, timed_out=exc.timed_out,
+                ) from None
         else:
             result = self._call(agent, "session/new", base_options)
             self.session = _text(result.get("sessionId"))

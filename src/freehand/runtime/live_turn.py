@@ -98,7 +98,7 @@ def _sentence_end(value: str, *, final: bool = False) -> int | None:
             continue
         if char == ".":
             before = value[index - 1] if index else ""
-            after = value[index + 1:].lstrip()
+            after = value[index + 1:]
             if before.isdigit() and after[:1].isdigit():
                 continue
             if index > 0 and index + 1 < len(value) and value[index - 1].isalnum() and value[index + 1].isalnum():

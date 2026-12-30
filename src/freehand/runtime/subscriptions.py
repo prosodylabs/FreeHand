@@ -874,8 +874,12 @@ def _pre_dispatch_setup_failure(exc: BaseException, agent: Any = None) -> bool:
     tools = getattr(exc, "tools", None) or evidence.get("tools")
     partial_text = getattr(exc, "partial_text", "") or evidence.get("partial_text", "")
     return (
-        not dispatched
+        getattr(exc, "setup_rejected", False) is True
+        and not dispatched
         and not mutated
+        and not getattr(exc, "disconnected", False)
+        and not getattr(exc, "timed_out", False)
+        and not getattr(exc, "quota_exhausted", False)
         and not tools
         and not partial_text
         and not getattr(exc, "has_children", False)
@@ -1280,8 +1284,18 @@ def neon(agent: Any) -> str | None:
                 if exc.quota_exhausted and home not in rolled_homes:
                     neon_acp.close(agent)
                     rolled_homes.add(home)
-                    _record_midturn_exhaustion(agent, home)
-                    if not exc.mutated and not exc.has_children and not exc.has_wakes and continue_from is None:
+                    confirmed = _record_midturn_exhaustion(agent, home)
+                    # An RPC quota response is authoritative; other phrases need a fresh usage check after dispatch.
+                    completed_tool = any(
+                        tool.get("status") not in ("pending", "in_progress") for tool in exc.tools or ()
+                    )
+                    quota_action_allowed = (
+                        exc.code in (429, -32029)
+                        or not exc.prompt_dispatched
+                        or confirmed
+                    )
+                    if (not exc.mutated and not completed_tool and not exc.has_children
+                            and not exc.has_wakes and continue_from is None and quota_action_allowed):
                         agent.observe("transport_fallback",
                                       message="Antigravity profile hit quota before making workspace changes; "
                                               "checking remaining profiles.")
@@ -1289,7 +1303,8 @@ def neon(agent: Any) -> str | None:
                     # Native SQLite DB continuation never replays completed steps or steered wakes;
                     # when a wake was steered, require an observed DB write before resuming elsewhere.
                     can_continue_db = (
-                        not exc.has_running_child
+                        quota_action_allowed
+                        and not exc.has_running_child
                         and not exc.has_chats
                         and _has_agy_conversation_db(home, cid)
                         and (not exc.has_wakes or db_updated)
