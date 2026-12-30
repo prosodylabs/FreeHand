@@ -369,6 +369,7 @@ class WakeServer:
         self._options = dict(lock=queue_lock, notify=notify, interrupt=interrupt,
                              get_model=get_model, set_model=set_model, on_resume=on_resume)
         self._stop = threading.Event()
+        self._closing = threading.Event()
         self._sock: socket.socket | None = None
         self._sock_stat: os.stat_result | None = None
         self._thread: threading.Thread | None = None
@@ -442,29 +443,34 @@ class WakeServer:
 
     def _serve(self) -> None:
         assert self._sock is not None
-        check = time.monotonic() + RECOVERY_SECONDS
-        while not self._stop.is_set():
-            if self._recover and time.monotonic() >= check:
-                check = time.monotonic() + RECOVERY_SECONDS
+        try:
+            check = time.monotonic() + RECOVERY_SECONDS
+            while not self._stop.is_set():
+                if self._recover and time.monotonic() >= check:
+                    check = time.monotonic() + RECOVERY_SECONDS
+                    try:
+                        self._recover()
+                    except Exception:
+                        pass  # a closing prompt must not kill the listener
                 try:
-                    self._recover()
-                except Exception:
-                    pass  # a closing prompt must not kill the listener
-            try:
-                conn, _ = self._sock.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            try:
-                self._handle(conn)
-            except Exception:
-                pass
-            finally:
-                try:
-                    conn.close()
+                    conn, _ = self._sock.accept()
+                except socket.timeout:
+                    continue
                 except OSError:
+                    break
+                try:
+                    self._handle(conn)
+                except Exception:
                     pass
+                finally:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+        finally:
+            self._closing.set()
+            if self.chat:
+                self.chat.close()
 
     def _handle(self, conn: socket.socket) -> None:
         conn.settimeout(2.0)
@@ -500,7 +506,7 @@ class WakeServer:
                 if self.chat is None:
                     raise ValueError
                 result = self.chat.receive(conn, line)
-                if result.get("op") == "wake.lookup":
+                if result is not None and result.get("op") == "wake.lookup":
                     result["state"] = self._lookup(result["requestId"])
             except (OSError, RuntimeError, ValueError, RecursionError):
                 result = {"ok": False, "error": "chat refused"}
@@ -709,6 +715,9 @@ class WakeServer:
                 _unregister_live_server(self)
                 return
             self._stop.set()
+            self._closing.set()
+            if self.chat:
+                self.chat.close()
             try:
                 try:
                     self._sock.close()
@@ -717,9 +726,10 @@ class WakeServer:
                 if self._thread is not None:
                     self._thread.join(timeout=3.0)
                     self._thread = None
-                if self.chat and self.chat.latest:
-                    self.chat.latest[1].close()
             finally:
+                # A callback blocked past the join may have completed after the first sweep.
+                if self.chat:
+                    self.chat.close()
                 self._unlink_owned()
                 self._sock = None
                 self._sock_stat = None

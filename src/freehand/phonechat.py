@@ -94,29 +94,28 @@ def _images(urls: object) -> list[tuple[str, bytes]]:
 
 
 class Reply:
-    """One short-lived, read-only preview. A slow phone cannot block the terminal or its wake listener."""
+    """A reconnectable read-only preview. A slow phone cannot block the terminal or its wake listener."""
 
     def __init__(self) -> None:
         self.changed = threading.Condition()
         self.text = ""
-        self.closed = self.attached = False
+        self.closed = False
 
     def update(self, text: str) -> None:
         with self.changed:
             if not self.closed:
                 self.text = text[:12000]
-                self.changed.notify()
+                self.changed.notify_all()
 
     def close(self) -> None:
         with self.changed:
             self.closed = True
-            self.changed.notify()
+            self.changed.notify_all()
 
     def attach(self, conn: socket.socket, header: dict) -> None:
         with self.changed:
-            if self.closed or self.attached:
+            if self.closed:
                 raise ValueError
-            self.attached = True
         client = conn.dup()
         try:
             threading.Thread(target=self._write, args=(client, header), daemon=True).start()
@@ -129,31 +128,37 @@ class Reply:
             client.sendall((json.dumps(frame, ensure_ascii=False) + "\n").encode())
 
         previous = ""
-        deadline = time.monotonic() + 120
+        first = True
+        deadline = time.monotonic() + 3600
         try:
             with client:
                 client.settimeout(2)
                 send(dict(header, ok=True))
                 while time.monotonic() < deadline:
                     with self.changed:
-                        self.changed.wait_for(lambda: self.closed or self.text != previous, 4)
+                        self.changed.wait_for(lambda: self.closed or first or self.text != previous, 4)
                         current = self.text
+                        initial = first
+                        first = False
                         if self.closed and current == previous:
                             return
                     # A retry or a tool boundary replaces the provisional text, never the saved journal.
                     if current == previous:
-                        send({})  # Heartbeat for the hub during a long model call.
+                        if not initial:
+                            send({})  # Heartbeat for the hub during a long model call.
                         continue
-                    if not current.startswith(previous):
+                    if not initial and not current.startswith(previous):
                         send({"reset": True})
                         previous = ""
-                    for i in range(len(previous), len(current), 4096):
+                    start_at = 0 if initial else len(previous)
+                    for i in range(start_at, len(current), 4096):
                         send({"delta": current[i:i + 4096]})
                     previous = current
         except (OSError, UnicodeError):
             pass  # The journal is the only recovery path; never restart the turn.
         finally:
-            self.close()
+            # A disconnected tab must not cancel the turn or the other subscribers.
+            pass
 
 
 class PhoneText(str):
@@ -176,8 +181,10 @@ class OwnerChat:
         self.durable: set[str] = set()
         self.inspect = inspect
         self.contract: SessionContract | None = None
-        self.latest: tuple[str, Reply] | None = None
+        self.replies: dict[str, Reply] = {}
         self._on_guarded_note = on_guarded_note
+        self._closing = False
+        self._registration_lock = threading.Lock()
 
     def receive(self, conn: socket.socket, raw: bytes) -> dict | None:
         if len(raw) > MAX_IMAGE_FRAME:
@@ -210,17 +217,20 @@ class OwnerChat:
                 raise ValueError
             return dict(req, ok=True)
         if req.get("op") == "reply":
-            if (not self.latest or req != {"op": "reply", "session_id": self.sid, "requestId": self.latest[0]}
-                    or not hub_peer(conn)):
+            if (set(req) != {"op", "session_id", "requestId"} or req["session_id"] != self.sid
+                    or not isinstance(req["requestId"], str) or not hub_peer(conn)):
                 raise ValueError
-            self.latest[1].attach(conn, req)
+            reply = self.replies.get(req["requestId"])
+            if reply is None:
+                raise ValueError
+            reply.attach(conn, req)
             return None
         # No 'text' field: old receivers must reject a direct turn, not dispatch it as a generic wake.
         if (req.keys() - {"images"} != {"op", "session_id", "requestId", "message"} or req["op"] != "chat"
                 or req["session_id"] != self.sid):
             raise ValueError
         key, text = req["requestId"], req["message"]
-        if not hub_peer(conn):
+        if self._closing or not hub_peer(conn):
             raise ValueError
         if (not isinstance(key, str) or not re.fullmatch("[0-9a-f]{32}", key)
                 or key in self.seen or key in self.durable):
@@ -232,11 +242,38 @@ class OwnerChat:
         message.images = _images(req["images"]) if "images" in req else []
         message.request_id = key
         message.reply = Reply()
-        status = self.on_chat(message)
+        if len(self.replies) >= 32 and not any(reply.closed for reply in self.replies.values()):
+            return {"ok": False, "error": "chat replies at capacity"}
+        if self._closing:
+            message.reply.close()
+            raise ValueError
+        try:
+            # The application callback is intentionally outside the registration lock.
+            status = self.on_chat(message)
+        except BaseException:
+            message.reply.close()
+            raise
         if status in ("full", "storage"):
+            message.reply.close()
             return {"ok": False, "error": "chat queue full" if status == "full" else "chat could not be preserved"}
-        self.seen.add(key)
-        if self.latest:
-            self.latest[1].close()
-        self.latest = key, message.reply
+        with self._registration_lock:
+            if self._closing:
+                message.reply.close()
+                raise ValueError
+            self.seen.add(key)
+            self.replies[key] = message.reply
+        while len(self.replies) > 32:
+            oldest = next((request_id for request_id, reply in self.replies.items() if reply.closed), None)
+            if oldest is None:
+                self.replies.pop(key, None)
+                message.reply.close()
+                return {"ok": False, "error": "chat replies at capacity"}
+            del self.replies[oldest]
         return {"ok": True, "session_id": self.sid, "requestId": key, "status": status}
+
+    def close(self) -> None:
+        with self._registration_lock:
+            self._closing = True
+            replies = list(self.replies.values())
+        for reply in replies:
+            reply.close()

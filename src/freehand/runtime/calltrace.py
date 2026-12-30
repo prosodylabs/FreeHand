@@ -45,7 +45,8 @@ def trace_dir(root: Path) -> Path:
 
 
 def _json(v: Any) -> str:
-    return json.dumps(v, ensure_ascii=False, separators=(",", ":"))   # key order kept: a rebuilt request is exact
+    # The trace is local diagnostic data, not model input. Normalize isolated surrogates before UTF-8 writes.
+    return json.dumps(v, ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="replace").decode("utf-8")
 
 
 def _sha(text: str | bytes) -> str:
@@ -98,6 +99,7 @@ class Trace:
         while keep < min(len(hs), len(self.last)) and hs[keep] == self.last[keep]:
             keep += 1
         sent = {**body, key: mark_cache_points(body.get(key) or [], cache_points)} if cache_points else body
+        # HTTP uses the default json.dumps representation; the compact diagnostic blob is a different encoding.
         raw = json.dumps(sent).encode("utf-8")
         self.n += 1
         self._write({"n": self.n, "kind": "request", "ts": round(time.time(), 3), "turn": turn,

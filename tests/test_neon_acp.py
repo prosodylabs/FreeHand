@@ -66,6 +66,9 @@ for line in sys.stdin:
         f.write(json.dumps(dict(method=method, params=params, home=os.environ.get("HOME"), argv=argv)) + "\\n")
     result = {}
     if method == "initialize":
+        if (home / "quota_stderr").exists():
+            diagnostic = (home / "quota_stderr").read_text().strip() or "quota check OK"
+            print(diagnostic, file=sys.stderr, flush=True)
         result = dict(
             protocolVersion=1,
             agentCapabilities=dict(
@@ -82,6 +85,9 @@ for line in sys.stdin:
         sid = params["sessionId"]
         if sid == "stale-session" or (home / "reject_resume").exists():
             send(id=req["id"], error=dict(code=-32002, message="Session not found"))
+            continue
+        if home.name == "second" and (home / "reject_cross_resume").exists():
+            send(id=req["id"], error=dict(code=-32000, message="Incompatible trajectory signature"))
             continue
         synced_db = home / ".gemini" / "antigravity-cli" / "conversations" / f"{sid}.db"
         assert sid == "conversation-" + home.name or synced_db.is_file()
@@ -104,6 +110,9 @@ for line in sys.stdin:
         assert params["sessionId"] == sid
         blocks = params["prompt"]
         prompt = blocks[0]["text"]
+        if prompt.strip().endswith("flush_after_receipt"):
+            (home / "flush_prompt_received").touch()
+            continue
         if home.name == "second" and prompt.strip().endswith("switch"):
             assert "hello" in prompt and "answer" in prompt and prompt.endswith("switch")
         elif prompt == "hello":
@@ -119,7 +128,8 @@ for line in sys.stdin:
         ])
         update("tool_call", toolCallId="one", kind="read", title="Read a file", status="in_progress",
                rawInput={"hidden": "secret_internal", "Path": "notes.txt"})
-        if prompt.strip().endswith("reject_cross_resume") and home.name == "second" and sid != "conversation-second":
+        if prompt.strip().endswith("trajectory_after_read"):
+            update("tool_call_update", toolCallId="one", status="completed")
             send(id=req["id"], error=dict(code=-32000, message="Incompatible trajectory signature"))
             continue
         if prompt.strip().endswith("hold-for-wake"):
@@ -309,6 +319,12 @@ for line in sys.stdin:
                                                       "subscription to increase your limits. Resets in 2h3m13s."))
             send(id=req["id"], result=dict(stopReason="end_turn"))
             continue
+        if prompt.strip().endswith("banner_after_read") and home.name == "first":
+            update("tool_call_update", toolCallId="one", status="completed")
+            update("agent_message_chunk", content=text("⚠ Individual quota reached. Please upgrade your "
+                                                      "subscription to increase your limits. Resets in 2h3m13s."))
+            send(id=req["id"], result=dict(stopReason="end_turn"))
+            continue
         if prompt.strip().endswith("banner_before_edit_all"):
             update("agent_message_chunk", content=text("⚠ Individual quota reached. Please upgrade your "
                                                       "subscription to increase your limits. Resets in 2h3m13s."))
@@ -333,6 +349,14 @@ for line in sys.stdin:
             update("agent_message_chunk", content=text("⚠ Individual quota reached. Please upgrade your "
                                                       "subscription to increase your limits. Resets in 98h50m47s."))
             send(id=req["id"], result=dict(stopReason="end_turn"))
+            continue
+        if (prompt.strip().endswith("rpc_after_read_stale-null")
+                or prompt.strip().endswith("rpc_after_read_stale-active")) and home.name == "first":
+            update("tool_call_update", toolCallId="one", status="completed")
+            stale_status = "in_progress" if prompt.strip().endswith("stale-active") else None
+            update("tool_call_update", toolCallId="one", status=stale_status,
+                   content=[dict(type="content", content=text("result"))])
+            send(id=req["id"], error=dict(code=429, message="RESOURCE_EXHAUSTED: quota exceeded"))
             continue
         if prompt.strip().endswith("rpc_after_edit_db") and home.name == "first":
             import sqlite3
@@ -1033,7 +1057,8 @@ def test_cross_profile_agy_cycles_state_and_resumes_without_handoff(neon, monkey
     last_p1_prompt = [r for r in p1_records if r["method"] == "session/prompt"][-1]["params"]["prompt"][0]["text"]
     assert last_p1_prompt == "back on p1"
 
-    # If a cross-profile resumed prompt is rejected pre-mutation, FreeHand falls back cleanly to session/new + handoff.
+    # A cross-profile resume rejected during setup may fall back cleanly to session/new + handoff.
+    (homes[1] / "reject_cross_resume").touch()
     remaining[homes[0]] = 0
     remaining[homes[1]] = 50
     for h in homes:
@@ -1047,6 +1072,159 @@ def test_cross_profile_agy_cycles_state_and_resumes_without_handoff(neon, monkey
     assert any(r["method"] == "session/new" for r in p2_records2)
     fallback_prompt = [r for r in p2_records2 if r["method"] == "session/prompt"][-1]["params"]["prompt"][0]["text"]
     assert "Previous conversation (for context):" in fallback_prompt and "back on p1" in fallback_prompt
+
+
+def test_neon_completed_read_trajectory_error_never_starts_fresh_session(neon, monkeypatch):
+    import sqlite3
+
+    a, homes, remaining = neon
+    monkeypatch.setattr(subs, "login_status", lambda h: (True, subs.cooldowns.account_key("neon", h)))
+    assert a.submit("hello") == ("replied", "answer")
+    cid = a.meta["antigravity"]["id"]
+    conv_dir = homes[0] / ".gemini/antigravity-cli/conversations"
+    conv_dir.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(str(conv_dir / f"{cid}.db")) as con:
+        con.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, label TEXT)")
+        con.execute("INSERT INTO steps VALUES (1, 'completed read')")
+
+    remaining[homes[0]] = 0
+    remaining[homes[1]] = 50
+    for home in homes:
+        key = a._profile_keys.get(str(home))
+        if key:
+            subs.cooldowns.clear(key)
+    a.agy_balances.clear()
+    before = [json.loads(line) for line in (homes[1] / "meta.jsonl").read_text().splitlines()] \
+        if (homes[1] / "meta.jsonl").exists() else []
+    journal_before = (a.h / "log/journal.jsonl").read_text().splitlines()
+    status, _ = a.submit("trajectory_after_read")
+    assert status == "error"
+    records = [json.loads(line) for line in (homes[1] / "meta.jsonl").read_text().splitlines()]
+    new_records = records[len(before):]
+    assert len([r for r in new_records if r["method"] == "session/prompt"]) == 1
+    assert not any(r["method"] == "session/new" for r in new_records)
+    journal = [json.loads(line) for line in (a.h / "log/journal.jsonl").read_text().splitlines()]
+    current_rows = journal[len(journal_before):]
+    assert any(row.get("kind") == "agy_tool" and row.get("tool_kind") == "read"
+               and row.get("status") == "completed" for row in current_rows)
+
+
+@pytest.mark.parametrize("diagnostic", ["quota check OK", "RESOURCE_EXHAUSTED: quota exceeded"])
+@pytest.mark.parametrize("warm", [True, False])
+def test_neon_quota_stderr_never_rotates_after_completed_read(neon, warm, diagnostic):
+    a, homes, _ = neon
+    (homes[0] / "quota_stderr").write_text(diagnostic)
+    assert a.submit("hello") == ("replied", "answer")
+    if not warm:
+        a.close_neon()
+    first_before = (homes[0] / "events").read_text().splitlines()
+
+    status, err = a.submit("trajectory_after_read")
+    assert status == "error" and "Incompatible trajectory signature" in err
+    first_after = (homes[0] / "events").read_text().splitlines()
+    new_first = first_after[len(first_before):]
+    assert new_first.count("session/prompt") == 1
+    assert "session/cancel" in new_first
+    assert not (homes[1] / "events").exists()
+
+
+def test_neon_unconfirmed_quota_after_dispatch_never_rotates(neon):
+    a, homes, _ = neon
+    (homes[0] / "quota_stderr").write_text("RESOURCE_EXHAUSTED: quota exceeded")
+
+    status, _ = a.submit("rpc_error")
+    assert status == "error"
+    assert (homes[0] / "events").read_text().splitlines().count("session/prompt") == 1
+    assert not (homes[1] / "events").exists()
+
+
+def test_neon_flush_failure_after_prompt_receipt_never_starts_fresh_session(neon, monkeypatch):
+    import sqlite3
+
+    a, homes, remaining = neon
+    monkeypatch.setattr(subs, "login_status", lambda h: (True, subs.cooldowns.account_key("neon", h)))
+    assert a.submit("hello") == ("replied", "answer")
+    cid = a.meta["antigravity"]["id"]
+    conv_dir = homes[0] / ".gemini/antigravity-cli/conversations"
+    conv_dir.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(str(conv_dir / f"{cid}.db")) as con:
+        con.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, label TEXT)")
+        con.execute("INSERT INTO steps VALUES (1, 'completed read')")
+    remaining[homes[0]] = 0
+    remaining[homes[1]] = 50
+    for home in homes:
+        key = a._profile_keys.get(str(home))
+        if key:
+            subs.cooldowns.clear(key)
+    a.agy_balances.clear()
+
+    real_popen = neon_acp.subprocess.Popen
+    received = homes[1] / "flush_prompt_received"
+
+    class FlushAfterReceipt:
+        def __init__(self, stream):
+            self.stream = stream
+            self.prompt_pending = False
+            self.failed = False
+
+        def write(self, data):
+            try:
+                request = json.loads(data)
+                self.prompt_pending = request.get("method") == "session/prompt"
+            except (TypeError, ValueError):
+                self.prompt_pending = False
+            return self.stream.write(data)
+
+        def flush(self):
+            result = self.stream.flush()
+            if self.prompt_pending and not self.failed:
+                self.failed = True
+                wait_until(received.exists, 5, "peer prompt receipt")
+                raise OSError("injected flush failure after peer receipt")
+            return result
+
+        def __getattr__(self, name):
+            return getattr(self.stream, name)
+
+    def popen(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        proc.stdin = FlushAfterReceipt(proc.stdin)
+        return proc
+
+    monkeypatch.setattr(neon_acp.subprocess, "Popen", popen)
+    before = (homes[1] / "events").read_text().splitlines() if (homes[1] / "events").exists() else []
+    status, err = a.submit("flush_after_receipt")
+    assert status == "error" and "after prompt dispatch" in err
+    records = (homes[1] / "events").read_text().splitlines()
+    new_records = records[len(before):]
+    assert new_records.count("session/prompt") == 1
+    assert "session/new" not in new_records
+
+
+def test_neon_session_unavailable_callback_after_completed_edit_never_replays(neon, monkeypatch):
+    a, homes, _ = neon
+    assert a.submit("hello") == ("replied", "answer")
+    original_observe = a.observe
+
+    def unavailable_after_edit(kind, **data):
+        original_observe(kind, **data)
+        if (kind == "agy_tool" and data.get("tool_kind") == "edit"
+                and data.get("status") == "completed"):
+            raise neon_acp.SessionUnavailable("injected callback failure")
+
+    monkeypatch.setattr(a, "observe", unavailable_after_edit)
+    before = [json.loads(line) for line in (homes[0] / "meta.jsonl").read_text().splitlines()]
+    journal_before = (a.h / "log/journal.jsonl").read_text().splitlines()
+    status, _ = a.submit("callback_after_edit")
+    assert status == "error"
+    records = [json.loads(line) for line in (homes[0] / "meta.jsonl").read_text().splitlines()]
+    new_records = records[len(before):]
+    assert len([r for r in new_records if r["method"] == "session/prompt"]) == 1
+    assert not any(r["method"] == "session/new" for r in new_records)
+    journal = [json.loads(line) for line in (a.h / "log/journal.jsonl").read_text().splitlines()]
+    current_rows = journal[len(journal_before):]
+    assert any(row.get("kind") == "agy_tool" and row.get("tool_kind") == "edit"
+               and row.get("status") == "completed" for row in current_rows)
 
 
 def test_openrouter_detour_resumes_natively_on_cycled_agy_profile(neon, monkeypatch):
@@ -1577,6 +1755,74 @@ def test_quota_banner_before_mutation_rotates_profiles_without_paid_fallback(neo
             subs.cooldowns.clear(key)
     status, err = a.submit("banner_before_edit_all")
     assert status == "error" and "quota reached" in err.lower()
+
+
+def _write_conversation_db(home: Path, cid: str) -> None:
+    conv_dir = home / ".gemini/antigravity-cli/conversations"
+    conv_dir.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(str(conv_dir / f"{cid}.db")) as con:
+        con.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, label TEXT)")
+        con.execute("INSERT INTO steps (label) VALUES ('completed read')")
+
+
+def _prompt_texts(home: Path) -> list[str]:
+    path = home / "meta.jsonl"
+    records = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    return [record["params"]["prompt"][0]["text"] for record in records
+            if record["method"] == "session/prompt"]
+
+
+def _prepare_terminal_read_turn(a, homes, original: str, warm: bool, with_db: bool) -> None:
+    if warm:
+        assert a.submit("hello") == ("replied", "answer")
+        cid = a.meta["antigravity"]["id"]
+    else:
+        cid = "conversation-first"
+    if with_db:
+        _write_conversation_db(homes[0], cid)
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("with_db", [False, True])
+def test_quota_banner_after_completed_read_never_replays_original(neon, monkeypatch, warm, with_db):
+    a, homes, _ = neon
+    monkeypatch.setattr(subs, "login_status", lambda h: (True, subs.cooldowns.account_key("neon", h)))
+    original = "banner_after_read"
+    _prepare_terminal_read_turn(a, homes, original, warm, with_db)
+
+    status, _ = a.submit(original)
+    prompts = _prompt_texts(homes[0]) + _prompt_texts(homes[1])
+    assert prompts.count(original) == 1
+    second_prompts = _prompt_texts(homes[1])
+    if with_db:
+        assert status == "replied"
+        assert second_prompts and "Continue from where" in second_prompts[-1]
+        assert original not in second_prompts[-1]
+    else:
+        assert status == "error" and not second_prompts
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("stale_status", [None, "in_progress"])
+@pytest.mark.parametrize("with_db", [False, True])
+def test_rpc_quota_after_stale_completed_read_never_replays_original(
+        neon, monkeypatch, warm, stale_status, with_db):
+    a, homes, _ = neon
+    monkeypatch.setattr(subs, "login_status", lambda h: (True, subs.cooldowns.account_key("neon", h)))
+    suffix = "null" if stale_status is None else "active"
+    original = f"rpc_after_read_stale-{suffix}"
+    _prepare_terminal_read_turn(a, homes, original, warm, with_db)
+
+    status, _ = a.submit(original)
+    prompts = _prompt_texts(homes[0]) + _prompt_texts(homes[1])
+    assert prompts.count(original) == 1
+    second_prompts = _prompt_texts(homes[1])
+    if with_db:
+        assert status == "replied"
+        assert second_prompts and "Continue from where" in second_prompts[-1]
+        assert original not in second_prompts[-1]
+    else:
+        assert status == "error" and not second_prompts
 
 
 def test_quota_banner_after_mutation_syncs_db_and_continues_on_second_profile(neon, monkeypatch):

@@ -58,6 +58,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import progress as _progress
     from . import shellenv as _shellenv
     from . import calltrace as _trace
+    from . import live_turn as _live_turn
 except ImportError:                    # run as a script (container mode): its own directory holds the siblings
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import auth as _auth  # noqa: E402
@@ -67,6 +68,7 @@ except ImportError:                    # run as a script (container mode): its o
     import progress as _progress  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
     import calltrace as _trace  # noqa: E402
+    import live_turn as _live_turn  # noqa: E402
 # Re-exported: the stream helpers live with the providers.
 StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamInterrupted
 iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
@@ -789,6 +791,24 @@ class Agent:
         self._last_kv_share: int | None = None
         self.request_ends: list[int] = []               # message counts of the last requests (Claude cache points)
         self.observer: Callable[[str, dict[str, Any]], Any] | None = None   # a display: model calls, tools, edits, logs
+        self.live_turn = _live_turn.LiveTurn(root)
+        self._live_text = ""
+        self._live_request_id: str | None = None
+        self._live_turn_active = False
+        self._live_native_seq = 0
+        self._live_native_calls: dict[str, list[str]] = {}
+        # Live output is isolated by logical request while a turn can have several ACP responses.
+        self._live_text_by_request: dict[str, str] = {}
+        self._live_stream_request_id: str | None = None
+        # Stable logical IDs, not references to mutable tool dictionaries.
+        self._acp_journaled_tools: set[str] = set()
+        self._acp_legacy_journaled_tools: set[int] = set()
+        self._acp_prompt_serial = 0
+        self._acp_prompt_dispatched = False
+        self._acp_prompt_rejected = False
+        self._acp_persistence_failed = False
+        self._acp_persistence_error: Exception | None = None
+        self._acp_failed_tool_ids: set[str] = set()
         self.pre_bash_hook: Callable[[str], str | None] | None = None
         self.post_bash_hook: Callable[[str, int, float], Any] | None = None
         self.log_to_stderr = True
@@ -813,11 +833,108 @@ class Agent:
         self.observe("log", message=msg)
 
     def observe(self, kind: str, **data: Any) -> None:
+        try:
+            self._observe_live(kind, data)
+        except Exception:  # noqa: BLE001  (live metadata is advisory)
+            pass
         if self.observer:
             try:
                 self.observer(kind, data)
             except Exception:  # noqa: BLE001  (a display problem must never stop the agent)
                 pass
+
+    def _observe_live(self, kind: str, data: dict[str, Any]) -> None:
+        """Publish only compact, redacted activity; display observers still receive the original event."""
+        if kind == "model_call":
+            if not self._live_turn_active:
+                self._live_text = ""
+                self._live_native_seq = 0
+                self._live_native_calls = {}
+                self._acp_journaled_tools = set()
+                self._acp_legacy_journaled_tools = set()
+                self.live_turn.start(self._live_request_id)
+                self._live_turn_active = True
+            self._reset_live_output()
+        elif kind == "stream":
+            event = data.get("event")
+            payload = data.get("data") or {}
+            if event == "response.output_text.delta":
+                # Agent output ends the current thought part; never join later thoughts to it.
+                self.live_turn.progress_part_end()
+                self._live_text_delta(payload.get("request_id") or data.get("request_id"),
+                                      payload.get("delta") or "")
+            elif event == "response.reasoning_summary_text.delta":
+                self.live_turn.progress(payload.get("delta"))
+            elif event in ("response.reasoning_summary_part.added", "response.reasoning_summary_part.done"):
+                self.live_turn.progress_part_end()
+        elif kind == "agy_stream_handoff":
+            self._switch_live_request(data.get("request_id"))
+        elif kind == "steer_continued":
+            request_id = data.get("request_id")
+            if request_id is None:
+                request_id = next((item.request_id for item in reversed(data.get("messages") or [])
+                                   if hasattr(item, "request_id")), None)
+            self._switch_live_request(request_id)
+        elif kind in ("tool_start", "tool_end"):
+            name = str(data.get("name") or "tool")
+            if kind == "tool_start":
+                self._live_native_seq += 1
+                key = f"native:{name}:{self._live_native_seq}"
+                self._live_native_calls.setdefault(name, []).append(key)
+            else:
+                calls = self._live_native_calls.get(name) or []
+                key = calls.pop(0) if calls else f"native:{name}:unknown"
+            tool_kind = "execute" if name == "bash" else _live_turn._kind(name)
+            self.live_turn.tool(key, {"tool_kind": tool_kind,
+                                       "status": "in_progress" if kind == "tool_start" else "completed"})
+        elif kind in ("retry", "compaction_start", "transport_fallback"):
+            if not data.get("preserve_output"):
+                self._reset_live_output()
+            self.live_turn.progress(data.get("message") or data.get("reason"), complete=True)
+
+    def _reset_live_output(self) -> None:
+        self._live_text = ""
+        self._live_text_by_request = {}
+        self._live_stream_request_id = None
+        self.live_turn.text("")
+
+    def _live_text_delta(self, request_id: Any, delta: Any) -> None:
+        text = str(delta or "")
+        if request_id is not None and request_id != self._live_stream_request_id:
+            # A merely queued response must not appear under the primary request's label.
+            key = str(request_id)
+            combined = self._live_text_by_request.get(key, "") + text
+            self._live_text_by_request[key] = _live_turn._utf16_trim(combined, _live_turn.MAX_TEXT)
+            return
+        if request_id is not None:
+            self._live_text = self._live_text_by_request.get(str(request_id), "")
+        self._live_text = _live_turn._utf16_trim(self._live_text + text, _live_turn.MAX_TEXT)
+        if request_id is not None:
+            self._live_text_by_request[str(request_id)] = self._live_text
+        self.live_turn.text(self._live_text)
+
+    def _switch_live_request(self, request_id: Any) -> None:
+        """Switch only on a confirmed continuation, never when a response is merely queued."""
+        self._live_stream_request_id = request_id if isinstance(request_id, str) else None
+        self._live_text = self._live_text_by_request.get(request_id, "") if request_id else ""
+        if self._live_turn_active:
+            self.live_turn.switch_request(self._live_stream_request_id, self._live_text)
+
+    def finish_live_turn(self) -> None:
+        """Clear the preview after final journal and transcript records have been flushed."""
+        try:
+            if self._live_turn_active:
+                self.live_turn.finish()
+        except Exception:  # noqa: BLE001  (preview cleanup is advisory and must not mask a turn result)
+            pass
+        finally:
+            self._live_turn_active = False
+            self._live_text = ""
+            self._live_text_by_request = {}
+            self._live_stream_request_id = None
+            self._live_request_id = None
+            self._live_native_calls = {}
+            self._live_native_seq = 0
 
     # ---- control from another thread (interactive UI) ------------------------------------------------------------ #
     def notify_route(self) -> None:
@@ -935,18 +1052,24 @@ class Agent:
         if kind == "response.reasoning_summary_text.delta":
             self._summary += str(data.get("delta") or "")
         elif kind == "response.reasoning_summary_part.done" and self._summary:
-            self.trace.note(self._req, "summary", text=self._summary)
+            try:
+                self.trace.note(self._req, "summary", text=self._summary)
+            except Exception:  # noqa: BLE001  (diagnostic trace writes are advisory)
+                pass
             # A failed attempt's thoughts must not reappear after reloading the conversation.
             self._pending_summaries.append(self._summary[:20000])
             self._summary = ""
         if self.stream_listener:
-            self.stream_listener(kind, data)
+            try:
+                self.stream_listener(kind, data)
+            except Exception:  # noqa: BLE001  (a display listener cannot abort transport)
+                pass
         self.observe("stream", event=kind, data=data)
 
     def journal(self, kind: str, **fields: Any) -> None:
         rec = {"ts": round(now(), 3), "turn": self.meta["turn"], "kind": kind, **fields}
         with open(self.log_dir / "journal.jsonl", "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            f.write(json.dumps(rec, ensure_ascii=False).encode("utf-8", errors="replace").decode("utf-8") + "\n")
 
     def load_config(self) -> None:
         p = self.h / "config.json"
@@ -1203,6 +1326,7 @@ class Agent:
 
     def fallback_http(self, detail: str) -> None:
         self._ws_off = True
+        self._reset_live_output()
         message = "Falling back from WebSockets to HTTPS transport."
         self.log(f"{message} {detail}")
         self.observe("transport_fallback", message=message, detail=detail[:2000])
@@ -1431,6 +1555,8 @@ class Agent:
         last: Exception | None = None
         while True:
             self._check_cancel()
+            # Every attempt streams a complete replacement response, never a concatenation of abandoned text.
+            self._reset_live_output()
             retry_after, status, detail = None, None, ""
             try:
                 token, kind = self.credentials(force_refresh)
@@ -1970,9 +2096,12 @@ class Agent:
                          f"api={self.cfg['api_base']}")
             else:
                 self.log(f"resumed at turn {self.meta['turn']} ({len(self.items)} items)")
-            status, summary = self.run_turn(interactive=False)
-            self.finish(status, summary)
-            return 1 if status in ("error", "stopped_usage_limit") else 0
+            try:
+                status, summary = self.run_turn(interactive=False)
+                self.finish(status, summary)
+                return 1 if status in ("error", "stopped_usage_limit") else 0
+            finally:
+                self.finish_live_turn()
 
     def add_user_context(self, text: str) -> None:
         """Interactive, between turns: something the person shares without asking for a turn (e.g. `!command`).
@@ -2002,44 +2131,44 @@ class Agent:
 
     def submit(self, text: str, images: list[dict[str, Any]] | None = None, clear_cancel: bool = True,
                on_cancel: Callable[[], None] | None = None, *, request_id: str | None = None) -> tuple[str, str]:
-        """Interactive: add the person's message (and any images) and run one turn. Returns (status, summary or reply
-        text). A turn the person stops is tidied here (*on_cancel*, by default interrupted()) before Cancelled or
-        KeyboardInterrupt goes on to the caller."""
+        """Interactive: add the person's message (and any images) and run one turn."""
         with self._session_lock():
             self._submit_chat_ids = []
+            self._live_request_id = request_id
             try:
-                self.sync()                 # first, so that a stop before the turn began tidies the session as it is
-                if clear_cancel:
-                    self.reset_cancel()
-                self._check_cancel()
-                self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
-                self.flush_notes()
-                self._consume_submitted(text, images or [], request_id)
-                self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
-                self._turn_inputs = [self.items[-1]]
-                self.journal("user", text=text, images=len(images or []),
-                             **({"requestId": request_id} if request_id else {}))
-                self.meta["status"] = "running"
-                self.save_transcript()
-                status, summary = self.run_turn(interactive=True)
-            except (Cancelled, KeyboardInterrupt):
-                # Saved while the lock is still held: once it is free another process may start a turn, and a save
-                # from here after that would put this process's older transcript over that turn's.
-                (on_cancel or self.interrupted)()
-                raise
-            self.meta["status"] = "idle" if status in ("replied", "done") else status
-            self.meta["finish_summary"] = None if status in ("replied", "done") else summary
-            if status in ("replied", "done"):
-                # A queued phone message can be drained into this submit rather than passed as its primary text.
-                chat_ids = ([request_id] if request_id else []) + self._submit_chat_ids
-                for chat_id in dict.fromkeys(chat_ids):
-                    self.journal("chat_committed", requestId=chat_id)
-                    self.observe("chat_committed", request_id=chat_id)
-            if status == "error":
-                self.journal("turn_end", status=status, summary=summary)
-            self.save_meta()
-            self._submit_chat_ids = []
-            return status, summary
+                try:
+                    self.sync()
+                    if clear_cancel:
+                        self.reset_cancel()
+                    self._check_cancel()
+                    self.load_transcript_if_edited(when="between turns")
+                    self.flush_notes()
+                    self._consume_submitted(text, images or [], request_id)
+                    self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
+                    self._turn_inputs = [self.items[-1]]
+                    self.journal("user", text=text, images=len(images or []),
+                                 **({"requestId": request_id} if request_id else {}))
+                    self.meta["status"] = "running"
+                    self.save_transcript()
+                    status, summary = self.run_turn(interactive=True)
+                except (Cancelled, KeyboardInterrupt):
+                    # Saved while the session lock is held: a later process must not be overwritten by this cleanup.
+                    (on_cancel or self.interrupted)()
+                    raise
+                self.meta["status"] = "idle" if status in ("replied", "done") else status
+                self.meta["finish_summary"] = None if status in ("replied", "done") else summary
+                if status in ("replied", "done"):
+                    chat_ids = ([request_id] if request_id else []) + self._submit_chat_ids
+                    for chat_id in dict.fromkeys(chat_ids):
+                        self.journal("chat_committed", requestId=chat_id)
+                        self.observe("chat_committed", request_id=chat_id)
+                if status == "error":
+                    self.journal("turn_end", status=status, summary=summary)
+                self.save_meta()
+                return status, summary
+            finally:
+                self._submit_chat_ids = []
+                self.finish_live_turn()
 
     def commit_acp_chat(self, chat: tuple[str, list[tuple[str, bytes]], str]) -> None:
         """Commit an ACKed chat after its transcript write; used for contiguous text-only prefixes."""

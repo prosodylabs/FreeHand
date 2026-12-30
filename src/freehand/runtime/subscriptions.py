@@ -860,6 +860,37 @@ def _format_protocol_error(exc: neon_acp.ProtocolError) -> str:
     return f"{text} Check the workspace before retrying. No task was replayed."
 
 
+def _pre_dispatch_setup_failure(exc: BaseException, agent: Any = None) -> bool:
+    """Return whether an ACP failure proves that no prompt or workspace action was dispatched."""
+    evidence = getattr(agent, "_acp_prompt_evidence", {}) if agent is not None else {}
+    if not isinstance(evidence, dict):
+        evidence = {}
+    dispatched = bool(
+        getattr(exc, "prompt_dispatched", False)
+        or getattr(agent, "_acp_prompt_dispatched", False)
+        or evidence.get("prompt_dispatched", False)
+    )
+    mutated = bool(getattr(exc, "mutated", False) or evidence.get("mutated", False))
+    tools = getattr(exc, "tools", None) or evidence.get("tools")
+    partial_text = getattr(exc, "partial_text", "") or evidence.get("partial_text", "")
+    return (
+        getattr(exc, "setup_rejected", False) is True
+        and not dispatched
+        and not mutated
+        and not getattr(exc, "disconnected", False)
+        and not getattr(exc, "timed_out", False)
+        and not getattr(exc, "quota_exhausted", False)
+        and not tools
+        and not partial_text
+        and not getattr(exc, "has_children", False)
+        and not evidence.get("has_children", False)
+        and not getattr(exc, "has_wakes", False)
+        and not evidence.get("has_wakes", False)
+        and not getattr(exc, "has_chats", False)
+        and not evidence.get("has_chats", False)
+    )
+
+
 def _acp(agent: Any, home: str, model: str, mode: str, resume: str | None, fork_from: str | None,
          blocks: list[dict[str, Any]], *, fallback_blocks: list[dict[str, Any]] | None = None) -> dict:
     # ACP has no per-prompt --settings override. Verify the effective setting before opening a worker.
@@ -890,13 +921,15 @@ def _acp(agent: Any, home: str, model: str, mode: str, resume: str | None, fork_
     try:
         return neon_acp.run(agent, env, identity, resume, blocks, model=model, mode=mode, fork_from=fork_from,
                             mcp_servers=mcp_servers, system_append=sys_append)
-    except neon_acp.SessionUnavailable:
-        # Stale/purged external session ID or failed fork before any tool ran: start fresh with visible history.
-        if fallback_blocks is None:
-            raise AntigravityError(
-                "Antigravity could not resume the saved session. Check the workspace before retrying. "
-                "No task was replayed."
-            ) from None
+    except neon_acp.SessionUnavailable as exc:
+        # Only a failure proven before dispatch may start a fresh session. Exception subtype alone is not evidence.
+        if fallback_blocks is None or not _pre_dispatch_setup_failure(exc, agent):
+            if fallback_blocks is None:
+                raise AntigravityError(
+                    "Antigravity could not resume the saved session. Check the workspace before retrying. "
+                    "No task was replayed."
+                ) from exc
+            raise AntigravityError(_format_protocol_error(exc)) from exc
         neon_acp.close(agent)
         return neon_acp.run(agent, env, identity, None, fallback_blocks, model=model, mode=mode,
                             mcp_servers=mcp_servers, system_append=sys_append)
@@ -960,11 +993,28 @@ def _midturn_resume_blocks(reason: str) -> list[dict[str, Any]]:
 
 def _record_agy_tools(agent: Any, tools: list[dict[str, Any]] | None) -> None:
     for tool in tools or []:
-        # Persist lightweight human-facing step metadata (never raw tool output) so reloads/exports retain turn work.
-        agent.journal("agy_tool", title=tool.get("title", "Tool"), tool_kind=tool.get("tool_kind", "other"),
-                      status=tool.get("status", "completed"), paths=tool.get("paths") or [],
-                      **({"command": tool["command"]} if tool.get("command") else {}),
-                      **({"diff": tool["diff"]} if tool.get("diff") else {}))
+        logical_id = tool.get("_acp_id") if isinstance(tool.get("_acp_id"), str) else None
+        if not isinstance(logical_id, str) or not logical_id:
+            # Legacy results have no stable ACP identity; each replay is a distinct journal record.
+            agent.journal("agy_tool", title=tool.get("title", "Tool"),
+                          tool_kind=tool.get("tool_kind", "other"), status=tool.get("status", "completed"),
+                          paths=tool.get("paths") or [],
+                          **({"command": tool["command"]} if tool.get("command") else {}),
+                          **({"diff": tool["diff"]} if tool.get("diff") else {}))
+            continue
+        try:
+            neon_acp._journal_tool(agent, logical_id, tool, logical_id=logical_id)
+        except Exception:
+            agent._acp_persistence_failed = True
+            raise
+        else:
+            # A successful explicit replay clears only the marker for this logical call.
+            failed = getattr(agent, "_acp_failed_tool_ids", None)
+            if isinstance(failed, set):
+                failed.discard(logical_id)
+            if not failed:
+                agent._acp_persistence_failed = False
+                agent._acp_persistence_error = None
 
 
 def _merge_wakes(dest: list[tuple[str, Path]], incoming: list[tuple[str, Path]] | None) -> None:
@@ -1234,8 +1284,20 @@ def neon(agent: Any) -> str | None:
                 if exc.quota_exhausted and home not in rolled_homes:
                     neon_acp.close(agent)
                     rolled_homes.add(home)
-                    _record_midturn_exhaustion(agent, home)
-                    if not exc.mutated and not exc.has_children and not exc.has_wakes and continue_from is None:
+                    confirmed = _record_midturn_exhaustion(agent, home)
+                    # An RPC quota response is authoritative; other phrases need a fresh usage check after dispatch.
+                    has_terminal_tool = bool(
+                        getattr(exc, "has_terminal_tool", False) or any(
+                            tool.get("status") in neon_acp.TERMINAL_STATUSES for tool in exc.tools or ()
+                        )
+                    )
+                    quota_action_allowed = (
+                        exc.code in (429, -32029)
+                        or not exc.prompt_dispatched
+                        or confirmed
+                    )
+                    if (not exc.mutated and not has_terminal_tool and not exc.has_children
+                            and not exc.has_wakes and continue_from is None and quota_action_allowed):
                         agent.observe("transport_fallback",
                                       message="Antigravity profile hit quota before making workspace changes; "
                                               "checking remaining profiles.")
@@ -1243,7 +1305,8 @@ def neon(agent: Any) -> str | None:
                     # Native SQLite DB continuation never replays completed steps or steered wakes;
                     # when a wake was steered, require an observed DB write before resuming elsewhere.
                     can_continue_db = (
-                        not exc.has_running_child
+                        quota_action_allowed
+                        and not exc.has_running_child
                         and not exc.has_chats
                         and _has_agy_conversation_db(home, cid)
                         and (not exc.has_wakes or db_updated)
@@ -1282,7 +1345,12 @@ def neon(agent: Any) -> str | None:
                 )
                 if ((exc.timed_out or exc.disconnected) and not exc.quota_exhausted
                         and turn_persisted and not exc.has_chats):
-                    _record_agy_tools(agent, exc.tools)
+                    try:
+                        _record_agy_tools(agent, exc.tools)
+                    except Exception:
+                        # Recovery persistence is best effort and must not replace the transport failure.
+                        agent._acp_persistence_failed = True
+                        raise AntigravityError(_format_protocol_error(exc)) from None
                     reason_label = "timed out" if exc.timed_out else "disconnected"
                     if transient_recoveries < 1 and not exc.has_running_child:
                         transient_recoveries += 1
@@ -1301,8 +1369,13 @@ def neon(agent: Any) -> str | None:
                                       preserve_output=True)
                         continue
                     _save_agy_conversation(agent, home, cid)
-                if (cross_profile and not exc.mutated and not exc.has_chats and continue_from is None
-                    and fallback_blocks is not None):
+                setup_rejected = (
+                    _pre_dispatch_setup_failure(exc, agent)
+                    and not agent._acp_persistence_failed
+                    and not exc.disconnected and not exc.timed_out
+                )
+                if (cross_profile and setup_rejected and not exc.mutated and not exc.has_chats
+                    and continue_from is None and fallback_blocks is not None):
                     # Cross-profile trajectory rejected before any workspace mutation: start fresh with handoff.
                     neon_acp.close(agent)
                     agent.observe("transport_fallback",
@@ -1364,7 +1437,13 @@ def neon(agent: Any) -> str | None:
             has_running_child = bool(result.get("has_running_child"))
             has_wakes = bool(result.get("has_wakes") or result.get("wakes"))
             has_chats = bool(result.get("has_chats") or result.get("chats"))
-            if transport == "acp" and not mutated and not has_children and not has_wakes and not has_chats and continue_from is None:
+            has_terminal_tool = bool(
+                result.get("has_terminal_tool") or any(
+                    tool.get("status") in neon_acp.TERMINAL_STATUSES for tool in result.get("tools") or ()
+                )
+            )
+            if (transport == "acp" and not mutated and not has_terminal_tool
+                    and not has_children and not has_wakes and not has_chats and continue_from is None):
                 nxt = _peek_profile()
                 if nxt is not None:
                     pending_home = nxt

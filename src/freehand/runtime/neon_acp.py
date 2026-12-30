@@ -26,9 +26,11 @@ VALID_TOOL_KINDS = frozenset({"read", "edit", "delete", "move", "search", "execu
                               "switch_mode", "other"})
 MUTATING_TOOL_KINDS = frozenset({"edit", "delete", "move", "execute"})
 VALID_STATUSES = frozenset({"in_progress", "pending", "completed", "failed", "cancelled"})
+TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
+# Bare "quota" diagnostics are not exhaustion; require an explicit limit or exhaustion phrase.
 _QUOTA_RE = re.compile(
-    r"(?:resource[_\s-]*exhausted|quota(?:\s+exceeded|\s+exhausted|\s+limit)?|rate[_\s-]*limit|usage[_\s-]*limit|"
-    r"too\s+many\s+requests|http\s*429|\b429\b|limit\s+reached)",
+    r"(?:resource[_\s-]*exhausted|quota(?:\s+exceeded|\s+exhausted|\s+limit|\s+reached)|rate[_\s-]*limit|"
+    r"usage[_\s-]*limit|too\s+many\s+requests|http\s*429|\b429\b|limit\s+reached)",
     re.I,
 )
 
@@ -52,7 +54,9 @@ class ProtocolError(Exception):
                  has_children: bool = False, has_running_child: bool = False,
                  has_wakes: bool = False, wakes: list[tuple[str, Path]] | None = None,
                  has_chats: bool = False, timed_out: bool = False, disconnected: bool = False,
-                 partial_text: str = "", chats: list | None = None) -> None:
+                 partial_text: str = "", chats: list | None = None,
+                 prompt_dispatched: bool = False, setup_rejected: bool = False,
+                 has_terminal_tool: bool = False) -> None:
         super().__init__(message)
         self.code = code
         self.detail = detail
@@ -64,11 +68,14 @@ class ProtocolError(Exception):
         self.has_running_child = has_running_child
         self.has_wakes = has_wakes
         self.has_chats = has_chats
+        self.has_terminal_tool = has_terminal_tool
         self.wakes = list(wakes) if wakes else []
         self.timed_out = timed_out
         self.disconnected = disconnected
         self.partial_text = partial_text
         self.chats = list(chats) if chats else []
+        self.prompt_dispatched = prompt_dispatched
+        self.setup_rejected = setup_rejected
 
 
 def _is_quota_error(code: int | None, detail: str, message: str, stderr_tail: collections.deque) -> bool:
@@ -175,6 +182,9 @@ def _tool(update: dict, prior: dict) -> dict:
     status = update.get("status", prior.get("status", "in_progress"))
     if status not in VALID_STATUSES:
         status = "in_progress"
+    # A late content-only update must not make a completed tool look active again.
+    if prior.get("status") in TERMINAL_STATUSES and status not in TERMINAL_STATUSES:
+        status = prior["status"]
     paths = [_text(loc.get("path")) for loc in (update.get("locations") or []) if isinstance(loc, dict)]
     for path_key in ("Path", "path", "TargetFile", "target_file"):
         p = _text(raw.get(path_key))
@@ -535,6 +545,52 @@ class _ChildProgress:
         return 0.0, None
 
 
+def _journal_tool(agent: Any, key: str, tool: dict, *, logical_id: str | None = None) -> None:
+    """Append one compact terminal record per stable conversation/tool-call identity."""
+    identity = logical_id or _text(tool.get("_acp_id")) or key
+    recorded = getattr(agent, "_acp_journaled_tools", None)
+    if not isinstance(recorded, set):
+        recorded = agent._acp_journaled_tools = set()
+    if identity in recorded:
+        return
+    agent.journal("agy_tool", id=identity, title=tool.get("title", "Tool"),
+                  tool_kind=tool.get("tool_kind", "other"), status=tool.get("status", "completed"),
+                  paths=tool.get("paths") or [],
+                  **({"command": tool["command"]} if tool.get("command") else {}),
+                  **({"diff": tool["diff"]} if tool.get("diff") else {}))
+    # A failed append remains retryable by an explicit replay, but never by prompt replay.
+    recorded.add(identity)
+
+
+def _publish_live_tool(agent: Any, key: str, tool: dict, *, immediate: bool = True,
+                       flush: bool = False, logical_id: str | None = None,
+                       journal: bool | None = None) -> None:
+    """Keep preview advisory; persistence failures become non-replayable evidence."""
+    publisher = getattr(agent, "live_turn", None)
+    if publisher is not None:
+        try:
+            publisher.tool(key, tool, immediate=immediate)
+        except Exception:  # noqa: BLE001
+            pass
+    if journal is None:
+        journal = flush or tool.get("status") not in ("pending", "in_progress")
+    if not journal:
+        return
+    identity = logical_id or _text(tool.get("_acp_id")) or key
+    try:
+        _journal_tool(agent, key, tool, logical_id=identity)
+    except Exception as exc:  # noqa: BLE001
+        agent._acp_persistence_failed = True
+        agent._acp_persistence_error = exc
+        failed = getattr(agent, "_acp_failed_tool_ids", None)
+        if not isinstance(failed, set):
+            failed = agent._acp_failed_tool_ids = set()
+        failed.add(identity)
+        recorded = getattr(agent, "_acp_journaled_tools", None)
+        if isinstance(recorded, set):
+            recorded.discard(identity)
+
+
 class Client:
     def __init__(self, env: dict, identity: WorkerKey) -> None:
         self.identity = identity
@@ -545,6 +601,7 @@ class Client:
         self.sequence = 0
         self.inbox: queue.Queue = queue.Queue()
         self.stderr_tail: collections.deque = collections.deque(maxlen=30)
+        self.proc = None
         cmd = ["agy", "acp", "--include-default-customizations=false"]
         if identity.yolo:
             cmd.append("--dangerously-skip-permissions")
@@ -557,6 +614,8 @@ class Client:
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         except FileNotFoundError:
             raise ProtocolError("Antigravity CLI (`agy`) was not found on PATH.") from None
+        except OSError as exc:
+            raise ProtocolError("Antigravity worker could not be started.") from exc
         self.close = weakref.finalize(self, _stop, self.proc)
         threading.Thread(target=_read, args=(self.proc, self.inbox), daemon=True, name="neon-acp").start()
         self._stderr_thread = threading.Thread(target=_read_stderr, args=(self.proc, self.stderr_tail), daemon=True,
@@ -568,6 +627,8 @@ class Client:
         self.proc.stdin.flush()
 
     def shutdown(self) -> None:
+        if self.proc is None:
+            return
         session_caps = self.capabilities.get("sessionCapabilities") or {}
         if self.session and "close" in session_caps and self.proc.poll() is None:
             try:
@@ -593,6 +654,9 @@ class Client:
         take_chat = agent.take_acp_chat if chats is not None else None
         if agent.cfg.get("mid_turn_steering") in (False, "off"):
             take_wake = take_chat = None
+        if method == "session/prompt":
+            # Mark the attempt before I/O: a write or flush error has an ambiguous outcome.
+            agent._acp_prompt_dispatched = True
         self._send(id=primary, method=method, params=params)
         timeout = float(agent.cfg.get("stream_idle_timeout_ms") or 300000) / 1000 if update else 35
         raw_max_wait = agent.cfg.get("acp_active_wait_max_s", 7200)
@@ -747,6 +811,9 @@ class Client:
                     if latest is not None:
                         return latest
                 detail = _sanitize_error(err.get("message"))
+                if (method == "session/prompt" and key == primary
+                        and not agent._acp_prompt_dispatched and "incompatible trajectory" in detail.lower()):
+                    agent._acp_prompt_rejected = True
                 suffix = f": {detail}" if detail else "."
                 raise ProtocolError(f"ACP failed during {method}{suffix}", code=code, detail=detail)
             if not isinstance(msg.get("result"), dict):
@@ -755,7 +822,7 @@ class Client:
             if method == "session/prompt" and result.get("stopReason") == "end_turn":
                 handoff_ready = True
                 if key < self.sequence:
-                    agent.observe("agy_stream_handoff")
+                    agent.observe("agy_stream_handoff", request_id=stream_chat)
             if method == "session/prompt" and chats is not None and key in chats:
                 chat = chats.pop(key)
                 if result.get("stopReason") == "end_turn":
@@ -817,19 +884,45 @@ class Client:
                 result = self._call(agent, method, {**base_options, "sessionId": resume})
                 self.session = _text(result.get("sessionId", resume))
                 if not self.session or self.session != resume:
-                    raise SessionUnavailable("Antigravity did not confirm the requested session.")
+                    raise SessionUnavailable("Antigravity did not confirm the requested session.", setup_rejected=True)
                 attached = True
             except ProtocolError as exc:
-                raise SessionUnavailable(str(exc), code=exc.code, detail=exc.detail) from None
+                quota_error = exc.quota_exhausted or _is_quota_error(
+                    exc.code, exc.detail, str(exc), self.stderr_tail)
+                rejected = (
+                    not exc.prompt_dispatched and not exc.mutated and not exc.tools and not exc.partial_text
+                    and not exc.has_children and not exc.has_running_child and not exc.has_wakes
+                    and not exc.has_chats and not exc.chats and not exc.disconnected and not exc.timed_out
+                    and not quota_error
+                    and (exc.setup_rejected or exc.code in (-32001, -32002, -32003)
+                         or (exc.code == -32000 and "incompatible trajectory" in exc.detail.lower()))
+                )
+                raise SessionUnavailable(
+                    str(exc), code=exc.code, detail=exc.detail, setup_rejected=rejected,
+                    quota_exhausted=quota_error, disconnected=exc.disconnected, timed_out=exc.timed_out,
+                ) from None
         elif fork_from and "fork" in session_caps:
             try:
                 result = self._call(agent, "session/fork", {**base_options, "sessionId": fork_from})
                 self.session = _text(result.get("sessionId"))
                 if not self.session:
-                    raise SessionUnavailable("Antigravity did not return a forked session ID.")
+                    raise SessionUnavailable("Antigravity did not return a forked session ID.", setup_rejected=True)
                 attached = True
             except ProtocolError as exc:
-                raise SessionUnavailable(str(exc), code=exc.code, detail=exc.detail) from None
+                quota_error = exc.quota_exhausted or _is_quota_error(
+                    exc.code, exc.detail, str(exc), self.stderr_tail)
+                rejected = (
+                    not exc.prompt_dispatched and not exc.mutated and not exc.tools and not exc.partial_text
+                    and not exc.has_children and not exc.has_running_child and not exc.has_wakes
+                    and not exc.has_chats and not exc.chats and not exc.disconnected and not exc.timed_out
+                    and not quota_error
+                    and (exc.setup_rejected or exc.code in (-32001, -32002, -32003)
+                         or (exc.code == -32000 and "incompatible trajectory" in exc.detail.lower()))
+                )
+                raise SessionUnavailable(
+                    str(exc), code=exc.code, detail=exc.detail, setup_rejected=rejected,
+                    quota_exhausted=quota_error, disconnected=exc.disconnected, timed_out=exc.timed_out,
+                ) from None
         else:
             result = self._call(agent, "session/new", base_options)
             self.session = _text(result.get("sessionId"))
@@ -854,6 +947,7 @@ class Client:
         parts: list[str] = []
         tools: dict[str, dict] = {}
         tool_order: list[str] = []
+        terminal_tool_ids: set[str] = set()
         usage: dict[str, int] = {}
         blocked_title: str | None = None
         boundary = False
@@ -864,7 +958,11 @@ class Client:
             nonlocal in_thought
             if in_thought:
                 in_thought = False
-                agent._on_stream("response.reasoning_summary_part.done", {})
+                try:
+                    agent._on_stream("response.reasoning_summary_part.done", {})
+                except Exception as exc:  # noqa: BLE001  (diagnostic publication must not replay a dispatched prompt)
+                    agent._acp_persistence_failed = True
+                    agent._acp_persistence_error = exc
 
         def update(item: dict) -> None:
             nonlocal blocked_title, boundary, in_thought, mutated
@@ -907,8 +1005,15 @@ class Client:
                         agent.meta["bash_calls"] += 1
                     if tool["tool_kind"] in MUTATING_TOOL_KINDS or tool.get("command") or tool.get("diff"):
                         mutated = True
+                    tool["_acp_id"] = f"{self.session}:p{agent._acp_prompt_serial}:{key}"
                     tools[key] = tool
                     boundary = True
+                    terminal = tool["status"] in TERMINAL_STATUSES
+                    if terminal:
+                        terminal_tool_ids.add(key)
+                    was_active = prior.get("status") in ("pending", "in_progress")
+                    _publish_live_tool(agent, key, tool, immediate=not prior or terminal or was_active,
+                                       logical_id=tool["_acp_id"])
                     agent.observe("agy_tool", id=key, first=not prior, **tool)
             elif kind == "plan":
                 raw_entries = item.get("entries") if isinstance(item.get("entries"), list) else []
@@ -938,89 +1043,161 @@ class Client:
                             agent.cfg["context_window"] = got["context_size"]
                         agent.notify_route()
 
+        agent._acp_prompt_serial += 1
+        agent._acp_prompt_dispatched = False
+        agent._acp_prompt_rejected = False
+        agent._acp_persistence_failed = False
+        agent._acp_persistence_error = None
+        agent._acp_prompt_evidence = {}
         children = _ChildProgress(self.identity.home, self.session, proc_pid=self.proc.pid)
         params = {"sessionId": self.session, "prompt": blocks}
         wakes: dict[int, tuple[str, Path]] = {}
         chats: dict[int, tuple[str, list[tuple[str, bytes]], str]] = {}
         acknowledged_chats: dict[str, tuple[str, list[tuple[str, bytes]], str]] = {}
+        def evidence() -> dict[str, Any]:
+            running_child = children.has_running_child()
+            has_children = bool(children.steps) or running_child
+            has_wakes = bool(agent.acp_receipts)
+            has_chats = bool(agent.acp_chat_attempted or agent.acp_chats or acknowledged_chats)
+            result = {
+                "mutated": mutated or has_children or has_wakes or has_chats or agent._acp_persistence_failed,
+                "conversation_id": self.session,
+                "tools": [tools[k] for k in tool_order if k in tools],
+                "has_children": has_children,
+                "has_running_child": running_child,
+                "has_wakes": has_wakes,
+                "wakes": list(wakes.values()),
+                "has_chats": has_chats,
+                "has_terminal_tool": bool(terminal_tool_ids),
+                "chats": list(acknowledged_chats.values()),
+                "partial_text": "".join(parts).strip(),
+                "prompt_dispatched": agent._acp_prompt_dispatched,
+            }
+            agent._acp_prompt_evidence = dict(result)
+            return result
+
+        def cancel() -> None:
+            try:
+                self._send(method="session/cancel", params={"sessionId": self.session})
+            except Exception:
+                pass
+
         try:
             result = self._call(agent, "session/prompt", params, update, children, wakes, chats, acknowledged_chats)
             missing = agent.acp_chat_attempted - agent.acp_chat_acknowledged
             if missing:
                 raise ProtocolError("ACP ended with an unacknowledged phone chat; review before retrying.",
-                                    mutated=True, conversation_id=self.session,
-                                    chats=list(acknowledged_chats.values()))
+                                    **dict(evidence(), mutated=True))
         except ProtocolError as exc:
             close_thought()
-            # Neither child actions nor a concurrent prompt may be replayed on another profile.
-            running_child = children.has_running_child()
-            exc.has_running_child = exc.has_running_child or running_child
-            exc.has_children = exc.has_children or bool(children.steps) or running_child
-            exc.has_wakes = exc.has_wakes or bool(agent.acp_receipts)
-            exc.has_chats = bool(agent.acp_chat_attempted or agent.acp_chats or acknowledged_chats)
-            exc.chats = list(acknowledged_chats.values())
-            exc.mutated = exc.mutated or exc.has_chats
-            if not exc.wakes and wakes:
-                exc.wakes = list(wakes.values())
-            exc.mutated = exc.mutated or mutated or exc.has_children or exc.has_wakes
-            exc.conversation_id = exc.conversation_id or self.session
-            if not exc.partial_text and parts:
-                exc.partial_text = "".join(parts).strip()
-            if not exc.tools:
-                exc.tools = [tools[k] for k in tool_order if k in tools]
-            exc.quota_exhausted = exc.quota_exhausted or _is_quota_error(
-                exc.code, exc.detail, str(exc), self.stderr_tail
+            details = evidence()
+            for key, value in details.items():
+                if key == "mutated":
+                    exc.mutated = exc.mutated or value
+                elif key == "conversation_id":
+                    exc.conversation_id = exc.conversation_id or value
+                elif key == "partial_text":
+                    exc.partial_text = exc.partial_text or value
+                elif key == "tools":
+                    if not exc.tools:
+                        exc.tools = value
+                elif key == "wakes":
+                    if not exc.wakes:
+                        exc.wakes = value
+                elif key == "chats":
+                    exc.chats = value
+                elif key != "prompt_dispatched":
+                    setattr(exc, key, getattr(exc, key) or value)
+            # Preserve evidence carried by the exception as well as the agent's current run state.
+            exc.prompt_dispatched = bool(agent._acp_prompt_dispatched or exc.prompt_dispatched)
+            # A peer rejection after dispatch or a tool result is not a setup rejection and must never authorize replay.
+            exc.setup_rejected = bool(
+                (exc.setup_rejected or agent._acp_prompt_rejected)
+                and not exc.prompt_dispatched and not exc.mutated and not details["tools"]
             )
-            try:
-                self._send(method="session/cancel", params={"sessionId": self.session})
-            except (OSError, ValueError):
-                pass
+            exc.quota_exhausted = exc.quota_exhausted or _is_quota_error(
+                exc.code, exc.detail, str(exc), self.stderr_tail)
+            if agent._acp_prompt_dispatched:
+                for key in tool_order:
+                    if key in tools:
+                        try:
+                            _publish_live_tool(agent, key, tools[key], immediate=False, flush=False,
+                                               logical_id=tools[key].get("_acp_id"), journal=True)
+                        except Exception:
+                            agent._acp_persistence_failed = True
+                            exc.mutated = True
+                            exc.conversation_id = exc.conversation_id or self.session
+                if agent._acp_persistence_failed:
+                    exc.mutated = True
+                    exc.conversation_id = exc.conversation_id or self.session
+                    exc.setup_rejected = False
+                    exc.tools = exc.tools or details["tools"]
+                    exc.partial_text = exc.partial_text or details["partial_text"]
+                cancel()
             raise
-        except BaseException:
+        except BaseException as exc:
             close_thought()
-            try:
-                self._send(method="session/cancel", params={"sessionId": self.session})
-            except (OSError, ValueError):
-                pass
+            if agent._acp_prompt_dispatched:
+                protocol = ProtocolError("Invalid or interrupted ACP exchange after prompt dispatch.", **evidence())
+                protocol.prompt_dispatched = bool(
+                    protocol.prompt_dispatched or getattr(exc, "prompt_dispatched", False))
+                protocol.setup_rejected = False
+                protocol.disconnected = isinstance(exc, OSError)
+                for key in tool_order:
+                    if key in tools:
+                        try:
+                            _publish_live_tool(agent, key, tools[key], immediate=False, flush=False,
+                                               logical_id=tools[key].get("_acp_id"), journal=True)
+                        except Exception:
+                            agent._acp_persistence_failed = True
+                            protocol.mutated = True
+                if agent._acp_persistence_failed:
+                    protocol.mutated = True
+                    protocol.setup_rejected = False
+                cancel()
+                raise protocol from exc
+            cancel()
             raise
         close_thought()
-        running_child = children.has_running_child()
-        has_children = bool(children.steps) or running_child
-        has_wakes = bool(agent.acp_receipts)
-        mutated = mutated or has_children or has_wakes
-        wake_list = list(wakes.values())
-        has_chats = bool(agent.acp_chat_attempted or agent.acp_chats or acknowledged_chats)
+        # Flush before stopped-result handling so persistence errors cannot hide partial output or tools.
+        for key in tool_order:
+            if key in tools:
+                try:
+                    _publish_live_tool(agent, key, tools[key], immediate=False, flush=True,
+                                       logical_id=tools[key].get("_acp_id"))
+                except Exception:
+                    agent._acp_persistence_failed = True
+        details = evidence()
         if blocked_title is not None:
-            raise ProtocolError(f"Tool approval required for {blocked_title}. Freehand did not grant it.",
-                                mutated=mutated or has_chats, conversation_id=self.session,
-                                tools=[tools[k] for k in tool_order if k in tools],
-                                has_children=has_children, has_running_child=running_child,
-                                has_wakes=has_wakes, wakes=wake_list, has_chats=has_chats,
-                                chats=list(acknowledged_chats.values()))
+            if agent._acp_persistence_failed:
+                cancel()
+            raise ProtocolError(f"Tool approval required for {blocked_title}. Freehand did not grant it.", **details)
         if result.get("stopReason") != "end_turn":
             reason = _text(result.get("stopReason"))
             extra = f" ({reason})" if reason else ""
-            raise ProtocolError(f"Antigravity stopped before completing the turn{extra}.",
-                                mutated=mutated or has_chats,
-                                quota_exhausted=_is_quota_error(None, reason, reason, self.stderr_tail),
-                                conversation_id=self.session,
-                                tools=[tools[k] for k in tool_order if k in tools],
-                                has_children=has_children, has_running_child=running_child,
-                                has_wakes=has_wakes, wakes=wake_list, has_chats=has_chats,
-                                chats=list(acknowledged_chats.values()))
+            message = f"Antigravity stopped before completing the turn{extra}."
+            if agent._acp_persistence_failed:
+                message += " ACP tool journal also failed after prompt dispatch."
+                cancel()
+            raise ProtocolError(message, quota_exhausted=_is_quota_error(None, reason, reason, self.stderr_tail),
+                                **details)
         usage.update(_usage(result))
+        if agent._acp_persistence_failed:
+            cancel()
+            raise ProtocolError("ACP tool journal failed after prompt dispatch.", **evidence())
         return {
             "response": "".join(parts),
-            "wakes": wake_list,
-            "chats": list(acknowledged_chats.values()),
-            "has_chats": bool(agent.acp_chat_attempted or agent.acp_chats),
+            "wakes": details["wakes"],
+            "chats": details["chats"],
+            "has_chats": details["has_chats"],
             "conversation_id": self.session,
             "usage": usage,
-            "tools": [tools[k] for k in tool_order if k in tools],
-            "mutated": mutated,
-            "has_children": has_children,
-            "has_running_child": running_child,
-            "has_wakes": has_wakes,
+            "tools": details["tools"],
+            "mutated": details["mutated"],
+            "has_children": details["has_children"],
+            "has_running_child": details["has_running_child"],
+            "has_wakes": details["has_wakes"],
+            "has_terminal_tool": details["has_terminal_tool"],
         }
 
 
@@ -1035,6 +1212,11 @@ def run(agent: Any, env: dict, identity: WorkerKey, resume: str | None, blocks: 
         mcp_servers: list[dict[str, Any]] | None = None, system_append: str = "") -> dict:
     complete = False
     watchdog: threading.Timer | None = None
+    client = None
+    # Each ACP run owns its dispatch evidence; a setup failure must not inherit the previous turn's prompt.
+    agent._acp_prompt_dispatched = False
+    agent._acp_prompt_rejected = False
+    agent._acp_prompt_evidence = {}
     try:
         if not agent._neon_client:
             agent._neon_client = Client(env, identity)
@@ -1058,6 +1240,18 @@ def run(agent: Any, env: dict, identity: WorkerKey, resume: str | None, blocks: 
     except ProtocolError:
         raise
     except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
+        dispatched = client is not None and getattr(agent, "_acp_prompt_dispatched", False)
+        if dispatched and client.session:
+            details = dict(getattr(agent, "_acp_prompt_evidence", {}) or {})
+            details.update({
+                "mutated": True, "conversation_id": client.session, "prompt_dispatched": True,
+                "setup_rejected": False,
+            })
+            details.setdefault("has_wakes", bool(agent.acp_receipts))
+            details.setdefault("wakes", [item for lane, item in agent.acp_prompt_order if lane == "wake"])
+            details.setdefault("has_chats", bool(agent.acp_chat_attempted or agent.acp_chats))
+            details.setdefault("chats", [item for lane, item in agent.acp_prompt_order if lane == "chat"])
+            raise ProtocolError("Invalid or interrupted ACP exchange after prompt dispatch.", **details) from exc
         raise ProtocolError("Invalid or interrupted ACP exchange.") from exc
     finally:
         agent._set_abort(None)
