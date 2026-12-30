@@ -498,6 +498,26 @@ def test_live_progress_digit_boundaries_are_chunk_independent(tmp_path, text, ex
         publisher.finish()
 
 
+@pytest.mark.parametrize("separator", ["  ", "\n\n"])
+@pytest.mark.parametrize("units,expected", [(239, True), (240, True), (241, False)])
+def test_live_progress_separator_whitespace_is_not_part_of_next_sentence_budget(
+        tmp_path, separator, units, expected):
+    first = "I finished step 1."
+    second = "2 " + "x" * (units - 3) + "."
+    assert len(second.encode("utf-16-le")) // 2 == units
+    text = first + separator + second
+    split = len(first) + 1
+    for chunks in ((text,), (text[:split], text[split:]), tuple(text)):
+        publisher = LiveTurn(tmp_path)
+        publisher.start("request")
+        for chunk in chunks:
+            publisher.progress(chunk)
+        publisher._flush()
+        progress = json.loads(publisher.path.read_text())["progress"]
+        assert progress == ([first, second] if expected else [first])
+        publisher.finish()
+
+
 def test_live_progress_holds_chunk_periods_and_discards_overflow_units(tmp_path):
     publisher = LiveTurn(tmp_path)
     publisher.start("request")

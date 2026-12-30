@@ -26,6 +26,7 @@ VALID_TOOL_KINDS = frozenset({"read", "edit", "delete", "move", "search", "execu
                               "switch_mode", "other"})
 MUTATING_TOOL_KINDS = frozenset({"edit", "delete", "move", "execute"})
 VALID_STATUSES = frozenset({"in_progress", "pending", "completed", "failed", "cancelled"})
+TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
 # Bare "quota" diagnostics are not exhaustion; require an explicit limit or exhaustion phrase.
 _QUOTA_RE = re.compile(
     r"(?:resource[_\s-]*exhausted|quota(?:\s+exceeded|\s+exhausted|\s+limit|\s+reached)|rate[_\s-]*limit|"
@@ -54,7 +55,8 @@ class ProtocolError(Exception):
                  has_wakes: bool = False, wakes: list[tuple[str, Path]] | None = None,
                  has_chats: bool = False, timed_out: bool = False, disconnected: bool = False,
                  partial_text: str = "", chats: list | None = None,
-                 prompt_dispatched: bool = False, setup_rejected: bool = False) -> None:
+                 prompt_dispatched: bool = False, setup_rejected: bool = False,
+                 has_terminal_tool: bool = False) -> None:
         super().__init__(message)
         self.code = code
         self.detail = detail
@@ -66,6 +68,7 @@ class ProtocolError(Exception):
         self.has_running_child = has_running_child
         self.has_wakes = has_wakes
         self.has_chats = has_chats
+        self.has_terminal_tool = has_terminal_tool
         self.wakes = list(wakes) if wakes else []
         self.timed_out = timed_out
         self.disconnected = disconnected
@@ -179,6 +182,9 @@ def _tool(update: dict, prior: dict) -> dict:
     status = update.get("status", prior.get("status", "in_progress"))
     if status not in VALID_STATUSES:
         status = "in_progress"
+    # A late content-only update must not make a completed tool look active again.
+    if prior.get("status") in TERMINAL_STATUSES and status not in TERMINAL_STATUSES:
+        status = prior["status"]
     paths = [_text(loc.get("path")) for loc in (update.get("locations") or []) if isinstance(loc, dict)]
     for path_key in ("Path", "path", "TargetFile", "target_file"):
         p = _text(raw.get(path_key))
@@ -941,6 +947,7 @@ class Client:
         parts: list[str] = []
         tools: dict[str, dict] = {}
         tool_order: list[str] = []
+        terminal_tool_ids: set[str] = set()
         usage: dict[str, int] = {}
         blocked_title: str | None = None
         boundary = False
@@ -1001,7 +1008,9 @@ class Client:
                     tool["_acp_id"] = f"{self.session}:p{agent._acp_prompt_serial}:{key}"
                     tools[key] = tool
                     boundary = True
-                    terminal = tool["status"] not in ("pending", "in_progress")
+                    terminal = tool["status"] in TERMINAL_STATUSES
+                    if terminal:
+                        terminal_tool_ids.add(key)
                     was_active = prior.get("status") in ("pending", "in_progress")
                     _publish_live_tool(agent, key, tool, immediate=not prior or terminal or was_active,
                                        logical_id=tool["_acp_id"])
@@ -1059,6 +1068,7 @@ class Client:
                 "has_wakes": has_wakes,
                 "wakes": list(wakes.values()),
                 "has_chats": has_chats,
+                "has_terminal_tool": bool(terminal_tool_ids),
                 "chats": list(acknowledged_chats.values()),
                 "partial_text": "".join(parts).strip(),
                 "prompt_dispatched": agent._acp_prompt_dispatched,
@@ -1187,6 +1197,7 @@ class Client:
             "has_children": details["has_children"],
             "has_running_child": details["has_running_child"],
             "has_wakes": details["has_wakes"],
+            "has_terminal_tool": details["has_terminal_tool"],
         }
 
 

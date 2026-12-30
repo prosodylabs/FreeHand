@@ -357,6 +357,8 @@ class LiveTurn:
                     changed = True
                 self._progress_parts = self._progress_parts[end:]
                 continue
+            # Leading separators belong to the prior sentence, not this unit's length budget.
+            self._progress_parts = self._progress_parts.lstrip()
             if _utf16_len(self._progress_parts) > MAX_PROGRESS_CHARS:
                 # No boundary yet: discard the whole overlong unit through its next boundary.
                 self._progress_dropping = True

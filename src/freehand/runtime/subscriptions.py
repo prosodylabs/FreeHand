@@ -1286,15 +1286,17 @@ def neon(agent: Any) -> str | None:
                     rolled_homes.add(home)
                     confirmed = _record_midturn_exhaustion(agent, home)
                     # An RPC quota response is authoritative; other phrases need a fresh usage check after dispatch.
-                    completed_tool = any(
-                        tool.get("status") not in ("pending", "in_progress") for tool in exc.tools or ()
+                    has_terminal_tool = bool(
+                        getattr(exc, "has_terminal_tool", False) or any(
+                            tool.get("status") in neon_acp.TERMINAL_STATUSES for tool in exc.tools or ()
+                        )
                     )
                     quota_action_allowed = (
                         exc.code in (429, -32029)
                         or not exc.prompt_dispatched
                         or confirmed
                     )
-                    if (not exc.mutated and not completed_tool and not exc.has_children
+                    if (not exc.mutated and not has_terminal_tool and not exc.has_children
                             and not exc.has_wakes and continue_from is None and quota_action_allowed):
                         agent.observe("transport_fallback",
                                       message="Antigravity profile hit quota before making workspace changes; "
@@ -1435,7 +1437,13 @@ def neon(agent: Any) -> str | None:
             has_running_child = bool(result.get("has_running_child"))
             has_wakes = bool(result.get("has_wakes") or result.get("wakes"))
             has_chats = bool(result.get("has_chats") or result.get("chats"))
-            if transport == "acp" and not mutated and not has_children and not has_wakes and not has_chats and continue_from is None:
+            has_terminal_tool = bool(
+                result.get("has_terminal_tool") or any(
+                    tool.get("status") in neon_acp.TERMINAL_STATUSES for tool in result.get("tools") or ()
+                )
+            )
+            if (transport == "acp" and not mutated and not has_terminal_tool
+                    and not has_children and not has_wakes and not has_chats and continue_from is None):
                 nxt = _peek_profile()
                 if nxt is not None:
                     pending_home = nxt

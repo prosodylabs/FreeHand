@@ -319,6 +319,12 @@ for line in sys.stdin:
                                                       "subscription to increase your limits. Resets in 2h3m13s."))
             send(id=req["id"], result=dict(stopReason="end_turn"))
             continue
+        if prompt.strip().endswith("banner_after_read") and home.name == "first":
+            update("tool_call_update", toolCallId="one", status="completed")
+            update("agent_message_chunk", content=text("⚠ Individual quota reached. Please upgrade your "
+                                                      "subscription to increase your limits. Resets in 2h3m13s."))
+            send(id=req["id"], result=dict(stopReason="end_turn"))
+            continue
         if prompt.strip().endswith("banner_before_edit_all"):
             update("agent_message_chunk", content=text("⚠ Individual quota reached. Please upgrade your "
                                                       "subscription to increase your limits. Resets in 2h3m13s."))
@@ -343,6 +349,14 @@ for line in sys.stdin:
             update("agent_message_chunk", content=text("⚠ Individual quota reached. Please upgrade your "
                                                       "subscription to increase your limits. Resets in 98h50m47s."))
             send(id=req["id"], result=dict(stopReason="end_turn"))
+            continue
+        if (prompt.strip().endswith("rpc_after_read_stale-null")
+                or prompt.strip().endswith("rpc_after_read_stale-active")) and home.name == "first":
+            update("tool_call_update", toolCallId="one", status="completed")
+            stale_status = "in_progress" if prompt.strip().endswith("stale-active") else None
+            update("tool_call_update", toolCallId="one", status=stale_status,
+                   content=[dict(type="content", content=text("result"))])
+            send(id=req["id"], error=dict(code=429, message="RESOURCE_EXHAUSTED: quota exceeded"))
             continue
         if prompt.strip().endswith("rpc_after_edit_db") and home.name == "first":
             import sqlite3
@@ -1741,6 +1755,74 @@ def test_quota_banner_before_mutation_rotates_profiles_without_paid_fallback(neo
             subs.cooldowns.clear(key)
     status, err = a.submit("banner_before_edit_all")
     assert status == "error" and "quota reached" in err.lower()
+
+
+def _write_conversation_db(home: Path, cid: str) -> None:
+    conv_dir = home / ".gemini/antigravity-cli/conversations"
+    conv_dir.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(str(conv_dir / f"{cid}.db")) as con:
+        con.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, label TEXT)")
+        con.execute("INSERT INTO steps (label) VALUES ('completed read')")
+
+
+def _prompt_texts(home: Path) -> list[str]:
+    path = home / "meta.jsonl"
+    records = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    return [record["params"]["prompt"][0]["text"] for record in records
+            if record["method"] == "session/prompt"]
+
+
+def _prepare_terminal_read_turn(a, homes, original: str, warm: bool, with_db: bool) -> None:
+    if warm:
+        assert a.submit("hello") == ("replied", "answer")
+        cid = a.meta["antigravity"]["id"]
+    else:
+        cid = "conversation-first"
+    if with_db:
+        _write_conversation_db(homes[0], cid)
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("with_db", [False, True])
+def test_quota_banner_after_completed_read_never_replays_original(neon, monkeypatch, warm, with_db):
+    a, homes, _ = neon
+    monkeypatch.setattr(subs, "login_status", lambda h: (True, subs.cooldowns.account_key("neon", h)))
+    original = "banner_after_read"
+    _prepare_terminal_read_turn(a, homes, original, warm, with_db)
+
+    status, _ = a.submit(original)
+    prompts = _prompt_texts(homes[0]) + _prompt_texts(homes[1])
+    assert prompts.count(original) == 1
+    second_prompts = _prompt_texts(homes[1])
+    if with_db:
+        assert status == "replied"
+        assert second_prompts and "Continue from where" in second_prompts[-1]
+        assert original not in second_prompts[-1]
+    else:
+        assert status == "error" and not second_prompts
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("stale_status", [None, "in_progress"])
+@pytest.mark.parametrize("with_db", [False, True])
+def test_rpc_quota_after_stale_completed_read_never_replays_original(
+        neon, monkeypatch, warm, stale_status, with_db):
+    a, homes, _ = neon
+    monkeypatch.setattr(subs, "login_status", lambda h: (True, subs.cooldowns.account_key("neon", h)))
+    suffix = "null" if stale_status is None else "active"
+    original = f"rpc_after_read_stale-{suffix}"
+    _prepare_terminal_read_turn(a, homes, original, warm, with_db)
+
+    status, _ = a.submit(original)
+    prompts = _prompt_texts(homes[0]) + _prompt_texts(homes[1])
+    assert prompts.count(original) == 1
+    second_prompts = _prompt_texts(homes[1])
+    if with_db:
+        assert status == "replied"
+        assert second_prompts and "Continue from where" in second_prompts[-1]
+        assert original not in second_prompts[-1]
+    else:
+        assert status == "error" and not second_prompts
 
 
 def test_quota_banner_after_mutation_syncs_db_and_continues_on_second_profile(neon, monkeypatch):
