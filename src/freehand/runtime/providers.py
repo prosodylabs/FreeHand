@@ -533,7 +533,9 @@ class Responses:
                             for text in sent_early:
                                 agent.observe("steer_sent", message=text)
                             if continued:
-                                agent.observe("steer_continued", messages=continued)
+                                request_id = next((item.request_id for item in reversed(continued)
+                                                   if hasattr(item, "request_id")), None)
+                                agent.observe("steer_continued", messages=continued, request_id=request_id)
                             items, streaming = [], True
                         agent._on_stream(kind, d)
                         if kind == "response.output_item.done" and isinstance(d.get("item"), dict):

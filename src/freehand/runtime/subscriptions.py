@@ -959,15 +959,36 @@ def _midturn_resume_blocks(reason: str) -> list[dict[str, Any]]:
 
 
 def _record_agy_tools(agent: Any, tools: list[dict[str, Any]] | None) -> None:
-    recorded = getattr(agent, "_acp_journaled_tools", [])
     for tool in tools or []:
-        if any(tool is item for item in recorded):
+        logical_id = tool.get("_acp_id") if isinstance(tool.get("_acp_id"), str) else None
+        if not isinstance(logical_id, str) or not logical_id:
+            # Preserve the legacy path for results without ACP identity.
+            recorded = getattr(agent, "_acp_legacy_journaled_tools", None)
+            if not isinstance(recorded, set):
+                recorded = agent._acp_legacy_journaled_tools = set()
+            marker = id(tool)
+            if marker in recorded:
+                continue
+            agent.journal("agy_tool", title=tool.get("title", "Tool"),
+                          tool_kind=tool.get("tool_kind", "other"), status=tool.get("status", "completed"),
+                          paths=tool.get("paths") or [],
+                          **({"command": tool["command"]} if tool.get("command") else {}),
+                          **({"diff": tool["diff"]} if tool.get("diff") else {}))
+            recorded.add(marker)
             continue
-        # Persist lightweight human-facing step metadata (never raw tool output) so reloads/exports retain turn work.
-        agent.journal("agy_tool", title=tool.get("title", "Tool"), tool_kind=tool.get("tool_kind", "other"),
-                      status=tool.get("status", "completed"), paths=tool.get("paths") or [],
-                      **({"command": tool["command"]} if tool.get("command") else {}),
-                      **({"diff": tool["diff"]} if tool.get("diff") else {}))
+        try:
+            neon_acp._journal_tool(agent, logical_id, tool, logical_id=logical_id)
+        except Exception:
+            agent._acp_persistence_failed = True
+            raise
+        else:
+            # A successful explicit replay clears only the marker for this logical call.
+            failed = getattr(agent, "_acp_failed_tool_ids", None)
+            if isinstance(failed, set):
+                failed.discard(logical_id)
+            if not failed:
+                agent._acp_persistence_failed = False
+                agent._acp_persistence_error = None
 
 
 def _merge_wakes(dest: list[tuple[str, Path]], incoming: list[tuple[str, Path]] | None) -> None:

@@ -64,6 +64,7 @@ def test_queued_followup_keeps_active_reply_open_and_attachable(terminal, hub):
         assert next_frame(stream) == {"delta": "still streaming"}
         assert app._wake_server.chat.replies[first["requestId"]] is active.reply
     finally:
+        stream.close()
         conn.close()
         app._close_listeners()
 
@@ -81,6 +82,7 @@ def test_reconnect_and_two_concurrent_subscribers_have_independent_cursors(termi
     try:
         assert next_frame(first[1]) == {"delta": "Hello"}
         assert next_frame(second[1]) == {"delta": "Hello"}
+        first[1].close()
         first[0].close()  # disconnecting one tab does not close the reply or the other tab
         reply.update("Hello world")
         assert next_frame(second[1]) == {"delta": " world"}
@@ -88,9 +90,12 @@ def test_reconnect_and_two_concurrent_subscribers_have_independent_cursors(termi
         try:
             assert next_frame(third[1]) == {"delta": "Hello world"}
         finally:
+            third[1].close()
             third[0].close()
     finally:
+        first[1].close()
         first[0].close()
+        second[1].close()
         second[0].close()
         app._close_listeners()
 
@@ -111,6 +116,8 @@ def test_reply_does_not_close_after_120_seconds(monkeypatch):
         assert next_frame(frames) == {"delta": "after simulated 120s"}
         assert not reply.closed
     finally:
+        if "frames" in locals():
+            frames.close()
         left.close()
         right.close()
         reply.close()
@@ -121,7 +128,7 @@ def test_live_state_is_private_atomic_bounded_redacted_and_cleared(tmp_path):
     publisher = LiveTurn(tmp_path, clock=lambda: clock[0])
     publisher.start("e" * 32)
     for index in range(10):
-        publisher.progress(f"progress {index} " + "x" * 300)
+        publisher.progress(f"Progress step {index}.", complete=True)
     publisher.text("A" * 30000 + " token=supersecret")
     publisher.tool("one", {"title": "Read private", "tool_kind": "read", "status": "in_progress",
                            "command": "echo supersecret", "output": "raw output", "paths": ["/private"]})
@@ -131,6 +138,10 @@ def test_live_state_is_private_atomic_bounded_redacted_and_cleared(tmp_path):
     assert active["active"] is True and active["request_id"] == "e" * 32
     assert len(active["progress"]) == 6 and all(len(item) <= 240 for item in active["progress"])
     assert len(active["text"]) <= 24000 and "supersecret" not in active["text"]
+    publisher.text("A" * 23970 + " token=supersecret")
+    publisher._flush()
+    active = json.loads(publisher.path.read_text())
+    assert "supersecret" not in active["text"] and "[redacted]" in active["text"]
     assert set(active) == {"schema", "session_id", "seq", "active", "started_at", "updated_at", "request_id",
                            "progress", "text", "tool_summary", "active_tool"}
     assert set(active["active_tool"]) == {"title", "kind", "elapsed_s"}
@@ -193,7 +204,7 @@ def test_agy_tool_updates_populate_safe_live_metadata(tmp_path):
                                     "command": "echo supersecret", "output": "raw private output",
                                     "paths": ["/private/notes"]})
     data = json.loads(agent.live_turn.path.read_text())
-    assert data["active_tool"]["title"] == "Read notes"
+    assert data["active_tool"]["title"] == "Reading file"
     assert data["active_tool"]["kind"] == "read"
     assert set(data["active_tool"]) == {"title", "kind", "elapsed_s"}
     encoded = json.dumps(data)
@@ -252,6 +263,173 @@ def test_acp_prompt_publishes_tool_metadata_and_journals_once(tmp_path, monkeypa
     assert data["tool_summary"] == "Read 1 file"
     journal = [json.loads(line) for line in (tmp_path / "log" / "journal.jsonl").read_text().splitlines()]
     tools = [entry for entry in journal if entry["kind"] == "agy_tool"]
-    assert len(tools) == 1 and tools[0]["id"] == "call-1" and tools[0]["status"] == "completed"
+    assert len(tools) == 1 and tools[0]["id"].endswith(":call-1") and tools[0]["status"] == "completed"
     assert "raw private output" not in json.dumps(tools)
     agent.finish_live_turn()
+
+
+def test_live_sequence_refreshes_across_open_publishers(tmp_path):
+    publishers = [LiveTurn(tmp_path) for _ in range(3)]
+    pairs = []
+    for publisher, request in zip(publishers * 2, ("A", "B", "A", "C")):
+        publisher.start(request)
+        started = json.loads(publisher.path.read_text())["seq"]
+        publisher.finish()
+        ended = json.loads(publisher.path.read_text())["seq"]
+        pairs.append((started, ended))
+    assert pairs == [(1, 2), (3, 4), (5, 6), (7, 8)]
+    assert all(start < end for start, end in pairs)
+
+
+def test_live_failed_final_replace_is_bounded_and_closes_temp(tmp_path, monkeypatch):
+    publisher = LiveTurn(tmp_path)
+    publisher.start("one")
+    publisher.finish()
+    monkeypatch.setattr("freehand.runtime.live_turn.os.replace", Mock(side_effect=OSError("replace failed")))
+    publisher.start("two")
+    publisher.finish()
+    assert publisher.last_error is not None
+    assert not list((tmp_path / ".state").glob(".live.*.tmp"))
+
+
+def test_live_non_finite_and_surrogate_values_are_safe(tmp_path):
+    publisher = LiveTurn(tmp_path, clock=lambda: float("nan"))
+    publisher.start("request")
+    publisher.text("bad\ud800text")
+    publisher.progress("bad\ud800progress.", complete=True)
+    publisher.tool("one", {"tool_kind": "patch", "status": "completed"}, started=float("inf"))
+    data = json.loads(publisher.path.read_text())
+    assert data["started_at"] == 0 and data["updated_at"] == 0
+    assert "\ud800" not in publisher.path.read_text()
+    publisher.finish()
+
+
+def test_live_output_churn_does_not_fsync_for_identical_projection(tmp_path, monkeypatch):
+    publisher = LiveTurn(tmp_path, clock=lambda: 1000.0)
+    publisher.start("request")
+    fsyncs = []
+    real_fsync = __import__("os").fsync
+    def count(fd):
+        fsyncs.append(fd)
+        return real_fsync(fd)
+    monkeypatch.setattr("freehand.runtime.live_turn.os.fsync", count)
+    for index in range(100):
+        publisher._tools["one"] = {"title": "Reading file", "tool_kind": "read", "status": "in_progress"}
+        publisher._write_locked()
+    assert len(fsyncs) <= 2
+    publisher.finish()
+
+
+def test_live_progress_assembles_sentences_without_raw_fragments(tmp_path):
+    publisher = LiveTurn(tmp_path)
+    publisher.start("request")
+    for chunk in ("The tests", " passed. ", "All checks", " succeeded."):
+        publisher.progress(chunk)
+    publisher._flush()
+    data = json.loads(publisher.path.read_text())
+    assert data["progress"] == ["The tests passed.", "All checks succeeded."]
+    publisher.finish()
+
+
+def _acp_client(tmp_path, messages):
+    from freehand.runtime import neon_acp
+
+    client = neon_acp.Client.__new__(neon_acp.Client)
+    client.identity = neon_acp.WorkerKey(str(tmp_path), None, str(tmp_path), None, False, True, "")
+    client.session = "cid"
+    client.sequence = 0
+    client.inbox = queue.Queue()
+    client.stderr_tail = collections.deque(maxlen=30)
+    client.proc = Mock(pid=999999)
+    client._stderr_thread = Mock()
+    client._send = Mock()
+    for message in messages:
+        client.inbox.put(message)
+    client.inbox.put(None)
+    return client
+
+
+def _acp_update(update_kind, **fields):
+    return {"method": "session/update", "params": {"sessionId": "cid", "update": {
+        "sessionUpdate": update_kind, **fields}}}
+
+
+def _stub_child(monkeypatch, neon_acp):
+    monkeypatch.setattr(neon_acp, "_ChildProgress", lambda *args, **kwargs: Mock(
+        has_running_child=lambda: False, steps={}, active_wait=lambda *args, **kwargs: (0, None)))
+
+
+def test_acp_journal_failure_is_non_replayable_and_retryable(tmp_path, monkeypatch):
+    from freehand.runtime import agent as runtime_agent, neon_acp
+
+    agent = runtime_agent.Agent(tmp_path)
+    agent.cfg.update(stream_idle_timeout_ms=1000, acp_active_wait_max_s=0)
+    agent.observe("model_call", turn=1)
+    messages = [
+        _acp_update("tool_call", toolCallId="call-1", kind="read", title="Read notes", status="in_progress"),
+        _acp_update("tool_call_update", toolCallId="call-1", status="completed"),
+        {"id": 1, "result": {"stopReason": "end_turn"}},
+    ]
+    client = _acp_client(tmp_path, messages)
+    _stub_child(monkeypatch, neon_acp)
+    original = agent.journal
+    calls = []
+    def flaky(kind, **fields):
+        if kind == "agy_tool" and not calls:
+            calls.append(fields)
+            raise OSError("journal full")
+        return original(kind, **fields)
+    monkeypatch.setattr(agent, "journal", flaky)
+    with pytest.raises(neon_acp.ProtocolError) as caught:
+        client.prompt(agent, [{"type": "text", "text": "test"}])
+    assert caught.value.mutated and caught.value.conversation_id == "cid"
+    assert calls
+    assert any(call.kwargs.get("method") == "session/cancel" for call in client._send.call_args_list)
+    monkeypatch.undo()
+    # Replay the same logical call, as subscription replay does, rather than starting a new prompt identity.
+    tool = dict(caught.value.tools[0])
+    from freehand.runtime import subscriptions
+    subscriptions._record_agy_tools(agent, [tool])
+    subscriptions._record_agy_tools(agent, [dict(tool, title="Revised title", output="new output")])
+    rows = [json.loads(line) for line in (tmp_path / "log/journal.jsonl").read_text().splitlines()]
+    assert len([row for row in rows if row["kind"] == "agy_tool"]) == 1
+
+
+def test_acp_lone_surrogate_progress_cannot_replay_prompt(tmp_path, monkeypatch):
+    from freehand.runtime import agent as runtime_agent, neon_acp
+
+    agent = runtime_agent.Agent(tmp_path)
+    agent.cfg.update(stream_idle_timeout_ms=1000, acp_active_wait_max_s=0)
+    agent.observe("model_call", turn=1)
+    messages = [
+        _acp_update("agent_thought_chunk", content={"type": "text", "text": "bad\ud800progress"}),
+        _acp_update("tool_call", toolCallId="call-1", kind="read", title="Read notes", status="completed"),
+        {"id": 1, "result": {"stopReason": "end_turn"}},
+    ]
+    client = _acp_client(tmp_path, messages)
+    _stub_child(monkeypatch, neon_acp)
+    result = client.prompt(agent, [{"type": "text", "text": "test"}])
+    assert result["response"] == ""
+    assert client._send.call_count == 1
+
+
+def test_acp_disconnect_and_failed_flush_preserves_protocol_error_and_cancel(tmp_path, monkeypatch):
+    from freehand.runtime import agent as runtime_agent, neon_acp
+
+    agent = runtime_agent.Agent(tmp_path)
+    agent.cfg.update(stream_idle_timeout_ms=1000, acp_active_wait_max_s=0)
+    agent.observe("model_call", turn=1)
+    client = _acp_client(tmp_path, [None])
+    _stub_child(monkeypatch, neon_acp)
+    monkeypatch.setattr(agent, "journal", Mock(side_effect=OSError("flush failed")))
+    sent = []
+    def send(**message):
+        sent.append(message)
+        if message.get("method") == "session/cancel":
+            raise OSError("cancel flush failed")
+    monkeypatch.setattr(client, "_send", send)
+    with pytest.raises(neon_acp.ProtocolError) as caught:
+        client.prompt(agent, [{"type": "text", "text": "test"}])
+    assert caught.value.disconnected
+    assert caught.value.conversation_id == "cid"
+    assert any(message.get("method") == "session/cancel" for message in sent)

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -1348,3 +1349,31 @@ def test_steer_acceptance_callback_does_not_deadlock_queue_or_interrupt(tmp_path
         if app is not None:
             app._close_listeners()
         fake.close()
+
+
+def test_owner_chat_closing_rejects_late_registration(terminal, hub, monkeypatch):
+    app = terminal
+    app._listen_for_wakes()
+    server = app._wake_server
+    entered = threading.Event()
+    release = threading.Event()
+    original = server.chat.on_chat
+    def blocked(message):
+        entered.set()
+        assert release.wait(5)
+        return original(message)
+    monkeypatch.setattr(server.chat, "on_chat", blocked)
+    request = dict(MESSAGE, requestId="f" * 32)
+    result = []
+    thread = threading.Thread(target=lambda: result.append(rpc(app.dir / "wake.sock", request)), daemon=True)
+    thread.start()
+    assert entered.wait(2)
+    closing = threading.Thread(target=server.close, daemon=True)
+    closing.start()
+    time.sleep(0.2)
+    release.set()
+    thread.join(5)
+    closing.join(5)
+    assert not thread.is_alive() and not closing.is_alive()
+    assert result and not result[0]["ok"]
+    assert not server.chat.replies

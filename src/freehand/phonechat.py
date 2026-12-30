@@ -183,6 +183,8 @@ class OwnerChat:
         self.contract: SessionContract | None = None
         self.replies: dict[str, Reply] = {}
         self._on_guarded_note = on_guarded_note
+        self._closing = False
+        self._registration_lock = threading.Lock()
 
     def receive(self, conn: socket.socket, raw: bytes) -> dict | None:
         if len(raw) > MAX_IMAGE_FRAME:
@@ -228,7 +230,7 @@ class OwnerChat:
                 or req["session_id"] != self.sid):
             raise ValueError
         key, text = req["requestId"], req["message"]
-        if not hub_peer(conn):
+        if self._closing or not hub_peer(conn):
             raise ValueError
         if (not isinstance(key, str) or not re.fullmatch("[0-9a-f]{32}", key)
                 or key in self.seen or key in self.durable):
@@ -242,7 +244,11 @@ class OwnerChat:
         message.reply = Reply()
         if len(self.replies) >= 32 and not any(reply.closed for reply in self.replies.values()):
             return {"ok": False, "error": "chat replies at capacity"}
+        if self._closing:
+            message.reply.close()
+            raise ValueError
         try:
+            # The application callback is intentionally outside the registration lock.
             status = self.on_chat(message)
         except BaseException:
             message.reply.close()
@@ -250,8 +256,12 @@ class OwnerChat:
         if status in ("full", "storage"):
             message.reply.close()
             return {"ok": False, "error": "chat queue full" if status == "full" else "chat could not be preserved"}
-        self.seen.add(key)
-        self.replies[key] = message.reply
+        with self._registration_lock:
+            if self._closing:
+                message.reply.close()
+                raise ValueError
+            self.seen.add(key)
+            self.replies[key] = message.reply
         while len(self.replies) > 32:
             oldest = next((request_id for request_id, reply in self.replies.items() if reply.closed), None)
             if oldest is None:
@@ -260,3 +270,10 @@ class OwnerChat:
                 return {"ok": False, "error": "chat replies at capacity"}
             del self.replies[oldest]
         return {"ok": True, "session_id": self.sid, "requestId": key, "status": status}
+
+    def close(self) -> None:
+        with self._registration_lock:
+            self._closing = True
+            replies = list(self.replies.values())
+        for reply in replies:
+            reply.close()

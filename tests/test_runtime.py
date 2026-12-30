@@ -616,3 +616,99 @@ def test_an_edit_counts_as_viewing_images_only_when_it_adds_images_and_nothing_e
     assert mod.viewed_images(before, [before[0], *labelled[1:2], *before[2:]]) is None
     assert mod.viewed_images(before, [{"role": "user", "content": "rewritten"}, *before[1:], appended[-1]]) is None
     assert mod.viewed_images(before, [*before[1:], appended[-1]]) is None   # an item dropped as well
+
+
+def test_submit_finalization_failure_clears_live_state_and_next_request(tmp_path, monkeypatch):
+    from freehand.runtime import agent as runtime
+
+    for failure in ("cancel", "receipt", "turn_end", "save_meta"):
+        root = tmp_path / failure
+        a = runtime.Agent(root)
+        a.start()
+        a.provider = type("Provider", (), {
+            "user": lambda self, parts: {"role": "user", "content": parts},
+            "open_calls": lambda self, items: [],
+            "tool_result": lambda self, call_id, output: {"role": "tool", "content": output},
+        })()
+        a._live_turn_active = True
+        a._live_text = "old"
+        a._live_request_id = "old-request"
+        a._live_native_calls = {"bash": ["old"]}
+        a._submit_chat_ids = ["queued"]
+        monkeypatch.setattr(a, "run_turn", lambda interactive: ("error", "failed"))
+        if failure == "cancel":
+            a.run_turn = lambda interactive: (_ for _ in ()).throw(runtime.Cancelled())
+            on_cancel = lambda: (_ for _ in ()).throw(OSError("cancel callback failed"))
+        else:
+            on_cancel = None
+        if failure == "receipt":
+            original_journal = a.journal
+            def journal(kind, **fields):
+                if kind == "chat_committed":
+                    raise OSError("receipt failed")
+                return original_journal(kind, **fields)
+            monkeypatch.setattr(a, "journal", journal)
+            a.run_turn = lambda interactive: ("replied", "ok")
+        if failure == "turn_end":
+            original_journal = a.journal
+            def journal(kind, **fields):
+                if kind == "turn_end":
+                    raise OSError("turn_end failed")
+                return original_journal(kind, **fields)
+            monkeypatch.setattr(a, "journal", journal)
+        if failure == "save_meta":
+            monkeypatch.setattr(a, "save_meta", lambda: (_ for _ in ()).throw(OSError("save failed")))
+        with pytest.raises(OSError):
+            a.submit("first", request_id="first", on_cancel=on_cancel)
+        assert not a._live_turn_active and not a._live_text and not a._live_request_id
+        assert not a._live_native_calls and not a._submit_chat_ids
+        monkeypatch.undo()
+        previous = json.loads(a.live_turn.path.read_text())
+        a.run_turn = lambda interactive: (a.observe("model_call", turn=a.meta["turn"] + 1) or ("replied", "next"))
+        assert a.submit("second", request_id="second") == ("replied", "next")
+        current = json.loads(a.live_turn.path.read_text())
+        assert current["seq"] > previous["seq"] and current["request_id"] is None
+        assert not a._live_turn_active and not a._live_request_id
+
+
+def test_retry_resets_live_output_instead_of_concatenating(tmp_path):
+    from freehand.runtime import agent as runtime
+
+    a = runtime.Agent(tmp_path)
+    a.observe("model_call", turn=1)
+    a._on_stream("response.output_text.delta", {"delta": "first"})
+    a.live_turn._flush()
+    assert json.loads(a.live_turn.path.read_text())["text"] == "first"
+    a._reset_live_output()
+    a._on_stream("response.output_text.delta", {"delta": "second"})
+    a.live_turn._flush()
+    assert json.loads(a.live_turn.path.read_text())["text"] == "second"
+    a.observe("transport_fallback", message="fallback")
+    a.live_turn._flush()
+    assert json.loads(a.live_turn.path.read_text())["text"] == ""
+    a._on_stream("response.output_text.delta", {"delta": "continued"})
+    a.observe("transport_fallback", message="continue", preserve_output=True)
+    a.live_turn._flush()
+    assert json.loads(a.live_turn.path.read_text())["text"] == "continued"
+    a.finish_live_turn()
+
+
+def test_tagged_response_waits_for_confirmed_continuation(tmp_path):
+    from freehand.runtime import agent as runtime
+
+    a = runtime.Agent(tmp_path)
+    a.observe("model_call", turn=1)
+    a._on_stream("response.output_text.delta", {"delta": "primary"})
+    a._on_stream("response.output_text.delta", {"delta": "followup", "request_id": "B"})
+    a.live_turn._flush()
+    data = json.loads(a.live_turn.path.read_text())
+    assert data["text"] == "primary" and data["request_id"] is None
+    a.observe("steer_continued", messages=[], request_id="B")
+    a.live_turn._flush()
+    data = json.loads(a.live_turn.path.read_text())
+    assert data["text"] == "followup" and data["request_id"] == "B"
+    # A primary with no phone ID still clears on a confirmed continuation.
+    a.observe("steer_continued", messages=[], request_id=None)
+    a.live_turn._flush()
+    assert json.loads(a.live_turn.path.read_text())["text"] == ""
+    a.finish_live_turn()
