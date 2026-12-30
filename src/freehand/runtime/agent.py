@@ -58,6 +58,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import progress as _progress
     from . import shellenv as _shellenv
     from . import calltrace as _trace
+    from . import live_turn as _live_turn
 except ImportError:                    # run as a script (container mode): its own directory holds the siblings
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import auth as _auth  # noqa: E402
@@ -67,6 +68,7 @@ except ImportError:                    # run as a script (container mode): its o
     import progress as _progress  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
     import calltrace as _trace  # noqa: E402
+    import live_turn as _live_turn  # noqa: E402
 # Re-exported: the stream helpers live with the providers.
 StreamFailure, StreamInterrupted = _providers.StreamFailure, _providers.StreamInterrupted
 iter_sse, read_stream = _providers.iter_sse, _providers.read_stream
@@ -789,6 +791,13 @@ class Agent:
         self._last_kv_share: int | None = None
         self.request_ends: list[int] = []               # message counts of the last requests (Claude cache points)
         self.observer: Callable[[str, dict[str, Any]], Any] | None = None   # a display: model calls, tools, edits, logs
+        self.live_turn = _live_turn.LiveTurn(root)
+        self._live_text = ""
+        self._live_request_id: str | None = None
+        self._live_turn_active = False
+        self._live_native_seq = 0
+        self._live_native_calls: dict[str, list[str]] = {}
+        self._acp_journaled_tools: list[dict[str, Any]] = []
         self.pre_bash_hook: Callable[[str], str | None] | None = None
         self.post_bash_hook: Callable[[str, int, float], Any] | None = None
         self.log_to_stderr = True
@@ -813,11 +822,58 @@ class Agent:
         self.observe("log", message=msg)
 
     def observe(self, kind: str, **data: Any) -> None:
+        try:
+            self._observe_live(kind, data)
+        except Exception:  # noqa: BLE001  (live metadata is advisory)
+            pass
         if self.observer:
             try:
                 self.observer(kind, data)
             except Exception:  # noqa: BLE001  (a display problem must never stop the agent)
                 pass
+
+    def _observe_live(self, kind: str, data: dict[str, Any]) -> None:
+        """Publish only compact, redacted activity; display observers still receive the original event."""
+        if kind == "model_call":
+            if not self._live_turn_active:
+                self._live_text = ""
+                self._live_native_seq = 0
+                self._live_native_calls = {}
+                self._acp_journaled_tools = []
+                self.live_turn.start(self._live_request_id)
+                self._live_turn_active = True
+            self._live_text = ""
+            self.live_turn.text("")
+        elif kind == "stream":
+            event = data.get("event")
+            payload = data.get("data") or {}
+            if event == "response.output_text.delta":
+                self._live_text = (self._live_text + str(payload.get("delta") or ""))[:_live_turn.MAX_TEXT]
+                self.live_turn.text(self._live_text)
+            elif event == "response.reasoning_summary_text.delta":
+                self.live_turn.progress(payload.get("delta"))
+        elif kind in ("tool_start", "tool_end"):
+            name = str(data.get("name") or "tool")
+            if kind == "tool_start":
+                self._live_native_seq += 1
+                key = f"native:{name}:{self._live_native_seq}"
+                self._live_native_calls.setdefault(name, []).append(key)
+            else:
+                calls = self._live_native_calls.get(name) or []
+                key = calls.pop(0) if calls else f"native:{name}:unknown"
+            self.live_turn.tool(key, {"title": name, "tool_kind": "execute",
+                                       "status": "in_progress" if kind == "tool_start" else "completed"})
+        elif kind in ("retry", "compaction_start", "transport_fallback"):
+            self.live_turn.progress(data.get("message") or data.get("reason"))
+
+    def finish_live_turn(self) -> None:
+        """Clear the preview after final journal and transcript records have been flushed."""
+        if self._live_turn_active:
+            self.live_turn.finish()
+            self._live_turn_active = False
+            self._live_text = ""
+            self._live_request_id = None
+            self._live_native_calls = {}
 
     # ---- control from another thread (interactive UI) ------------------------------------------------------------ #
     def notify_route(self) -> None:
@@ -1970,9 +2026,12 @@ class Agent:
                          f"api={self.cfg['api_base']}")
             else:
                 self.log(f"resumed at turn {self.meta['turn']} ({len(self.items)} items)")
-            status, summary = self.run_turn(interactive=False)
-            self.finish(status, summary)
-            return 1 if status in ("error", "stopped_usage_limit") else 0
+            try:
+                status, summary = self.run_turn(interactive=False)
+                self.finish(status, summary)
+                return 1 if status in ("error", "stopped_usage_limit") else 0
+            finally:
+                self.finish_live_turn()
 
     def add_user_context(self, text: str) -> None:
         """Interactive, between turns: something the person shares without asking for a turn (e.g. `!command`).
@@ -2015,6 +2074,7 @@ class Agent:
                 self.load_transcript_if_edited(when="between turns")    # e.g. edited by the person with /context
                 self.flush_notes()
                 self._consume_submitted(text, images or [], request_id)
+                self._live_request_id = request_id
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *(images or [])]))
                 self._turn_inputs = [self.items[-1]]
                 self.journal("user", text=text, images=len(images or []),
@@ -2026,6 +2086,10 @@ class Agent:
                 # Saved while the lock is still held: once it is free another process may start a turn, and a save
                 # from here after that would put this process's older transcript over that turn's.
                 (on_cancel or self.interrupted)()
+                self.finish_live_turn()
+                raise
+            except BaseException:
+                self.finish_live_turn()
                 raise
             self.meta["status"] = "idle" if status in ("replied", "done") else status
             self.meta["finish_summary"] = None if status in ("replied", "done") else summary
@@ -2039,6 +2103,7 @@ class Agent:
                 self.journal("turn_end", status=status, summary=summary)
             self.save_meta()
             self._submit_chat_ids = []
+            self.finish_live_turn()
             return status, summary
 
     def commit_acp_chat(self, chat: tuple[str, list[tuple[str, bytes]], str]) -> None:

@@ -499,7 +499,6 @@ def test_live_reply_is_for_one_owner_turn_only(terminal, hub, images):
         with conn.makefile('rb') as stream:
             assert json.loads(stream.readline()) == {**request, 'ok': True}
             assert rpc(path, PING)['alive']  # A subscriber never occupies the wake listener.
-            assert not rpc(path, request)['ok']
             app._phone_reply = app._chat_pending[0].reply
             app.observe('stream', {'event': 'response.reasoning_summary_text.delta', 'data': {'delta': 'hidden'}})
             app.observe('stream', {'event': 'response.output_text.delta', 'data': {'delta': 'Hello'}})

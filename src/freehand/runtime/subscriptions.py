@@ -959,7 +959,10 @@ def _midturn_resume_blocks(reason: str) -> list[dict[str, Any]]:
 
 
 def _record_agy_tools(agent: Any, tools: list[dict[str, Any]] | None) -> None:
+    recorded = getattr(agent, "_acp_journaled_tools", [])
     for tool in tools or []:
+        if any(tool is item for item in recorded):
+            continue
         # Persist lightweight human-facing step metadata (never raw tool output) so reloads/exports retain turn work.
         agent.journal("agy_tool", title=tool.get("title", "Tool"), tool_kind=tool.get("tool_kind", "other"),
                       status=tool.get("status", "completed"), paths=tool.get("paths") or [],

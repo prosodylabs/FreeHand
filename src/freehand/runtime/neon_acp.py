@@ -535,6 +535,30 @@ class _ChildProgress:
         return 0.0, None
 
 
+def _journal_tool(agent: Any, key: str, tool: dict) -> None:
+    """Write established metadata once per ACP tool object, without changing replay semantics."""
+    recorded = getattr(agent, "_acp_journaled_tools", None)
+    if recorded is None:
+        recorded = agent._acp_journaled_tools = []
+    if any(tool is item for item in recorded):
+        return
+    recorded.append(tool)
+    agent.journal("agy_tool", id=key, title=tool.get("title", "Tool"), tool_kind=tool.get("tool_kind", "other"),
+                  status=tool.get("status", "completed"), paths=tool.get("paths") or [],
+                  **({"command": tool["command"]} if tool.get("command") else {}),
+                  **({"diff": tool["diff"]} if tool.get("diff") else {}))
+
+
+def _publish_live_tool(agent: Any, key: str, tool: dict, *, immediate: bool = True,
+                       flush: bool = False) -> None:
+    """Publish only established metadata and persist terminal steps before the turn ends."""
+    publisher = getattr(agent, "live_turn", None)
+    if publisher is not None:
+        publisher.tool(key, tool, immediate=immediate)
+    if flush or tool.get("status") not in ("pending", "in_progress"):
+        _journal_tool(agent, key, tool)
+
+
 class Client:
     def __init__(self, env: dict, identity: WorkerKey) -> None:
         self.identity = identity
@@ -909,6 +933,9 @@ class Client:
                         mutated = True
                     tools[key] = tool
                     boundary = True
+                    terminal = tool["status"] not in ("pending", "in_progress")
+                    was_active = prior.get("status") in ("pending", "in_progress")
+                    _publish_live_tool(agent, key, tool, immediate=not prior or terminal or was_active)
                     agent.observe("agy_tool", id=key, first=not prior, **tool)
             elif kind == "plan":
                 raw_entries = item.get("entries") if isinstance(item.get("entries"), list) else []
@@ -966,6 +993,9 @@ class Client:
             exc.conversation_id = exc.conversation_id or self.session
             if not exc.partial_text and parts:
                 exc.partial_text = "".join(parts).strip()
+            for key in tool_order:
+                if key in tools:
+                    _publish_live_tool(agent, key, tools[key], immediate=False, flush=True)
             if not exc.tools:
                 exc.tools = [tools[k] for k in tool_order if k in tools]
             exc.quota_exhausted = exc.quota_exhausted or _is_quota_error(
@@ -978,6 +1008,9 @@ class Client:
             raise
         except BaseException:
             close_thought()
+            for key in tool_order:
+                if key in tools:
+                    _publish_live_tool(agent, key, tools[key], immediate=False, flush=True)
             try:
                 self._send(method="session/cancel", params={"sessionId": self.session})
             except (OSError, ValueError):
@@ -1009,6 +1042,9 @@ class Client:
                                 has_wakes=has_wakes, wakes=wake_list, has_chats=has_chats,
                                 chats=list(acknowledged_chats.values()))
         usage.update(_usage(result))
+        for key in tool_order:
+            if key in tools:
+                _publish_live_tool(agent, key, tools[key], immediate=False, flush=True)
         return {
             "response": "".join(parts),
             "wakes": wake_list,

@@ -500,7 +500,7 @@ class WakeServer:
                 if self.chat is None:
                     raise ValueError
                 result = self.chat.receive(conn, line)
-                if result.get("op") == "wake.lookup":
+                if result is not None and result.get("op") == "wake.lookup":
                     result["state"] = self._lookup(result["requestId"])
             except (OSError, RuntimeError, ValueError, RecursionError):
                 result = {"ok": False, "error": "chat refused"}
@@ -717,8 +717,9 @@ class WakeServer:
                 if self._thread is not None:
                     self._thread.join(timeout=3.0)
                     self._thread = None
-                if self.chat and self.chat.latest:
-                    self.chat.latest[1].close()
+                if self.chat:
+                    for reply in self.chat.replies.values():
+                        reply.close()
             finally:
                 self._unlink_owned()
                 self._sock = None
