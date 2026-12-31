@@ -1,6 +1,9 @@
 """Atomic, redacted live-turn snapshots. Standard-library-only for Python 3.9 runtime containers."""
 from __future__ import annotations
 
+import copy
+import fcntl
+import hashlib
 import json
 import math
 import os
@@ -804,10 +807,10 @@ def _activity_json(data: dict[str, Any]) -> bytes:
 
 def _atomic_activity_write(path: Path, payload: bytes) -> None:
     directory = path.parent
-    if directory.is_symlink() or path.is_symlink():
+    if directory.is_symlink() or directory.parent.is_symlink() or path.is_symlink():
         raise OSError("unsafe activity state path")
     directory.mkdir(parents=True, exist_ok=True)
-    if directory.is_symlink() or not directory.is_dir() or path.is_symlink():
+    if directory.is_symlink() or directory.parent.is_symlink() or not directory.is_dir() or path.is_symlink():
         raise OSError("unsafe activity state path")
     fd, temporary = tempfile.mkstemp(prefix=".activity.", suffix=".tmp", dir=str(directory))
     try:
@@ -850,6 +853,8 @@ class TurnActivity:
             raise ValueError("activity session ID contains control characters")
         self.path = self.session_dir / ".state" / "activity.json"
         self.history_path = self.session_dir / ".state" / "activity-history.json"
+        self.binding_path = self.session_dir / ".state" / "activity-binding.json"
+        self.lock_path = self.session_dir / ".state" / "activity.lock"
         self.wall_clock = wall_clock
         self.mono_clock = mono_clock
         self._lock = threading.RLock()
@@ -858,8 +863,9 @@ class TurnActivity:
         self._order: list[str] = []
         self._starts: dict[str, float] = {}
         self._seen: set[str] = set()
+        self._evicted: set[str] = set()
+        self._evicted_open: set[str] = set()
         self._open: set[str] = set()
-        self._dropped_open = 0
         self._total = 0
         self._failed = 0
         self._cancelled = 0
@@ -867,30 +873,53 @@ class TurnActivity:
         self._started_mono = 0.0
         self._last_turn_elapsed_ms = 0
         self._last_operation_elapsed: dict[str, int] = {}
-        self._snapshot_mono: float | None = None
         self._updated_wall = 0.0
         self._revision = 0
         self._state = "running"
         self._started = False
         self._finished = False
+        self._available = False
+        self._final_snapshot: dict[str, Any] | None = None
+        self._final_summary: dict[str, Any] | None = None
+        self._history_published = False
         self._history: list[dict[str, Any]] = []
-        self._load_history()
         self.last_error: Exception | None = None
+        self._history = self._read_history()
 
-    def _load_history(self) -> None:
+    def _safe_read_path(self, path: Path) -> bool:
+        current = path.parent
+        while current != current.parent:
+            if current.is_symlink():
+                return False
+            current = current.parent
+        return not path.is_symlink()
+
+    def _read_history(self, *, strict: bool = False) -> list[dict[str, Any]]:
         try:
             info = self.history_path.lstat()
-            if (not stat.S_ISREG(info.st_mode) or self.history_path.is_symlink()
+            if (not stat.S_ISREG(info.st_mode) or not self._safe_read_path(self.history_path)
                     or info.st_size > ACTIVITY_HISTORY_BYTES):
-                return
+                if strict:
+                    raise ValueError("invalid activity history")
+                return []
             value = json.loads(self.history_path.read_text(encoding="utf-8"))
             summaries = value.get("summaries") if isinstance(value, dict) else None
             if (not isinstance(value, dict) or value.get("schema") != ACTIVITY_HISTORY_SCHEMA
                     or not isinstance(summaries, list)):
-                return
-            self._history = [item for item in summaries[-ACTIVITY_HISTORY:] if self._valid_summary(item)]
-        except (OSError, ValueError, TypeError, UnicodeError):
-            self._history = []
+                if strict:
+                    raise ValueError("invalid activity history")
+                return []
+            retained = summaries[-ACTIVITY_HISTORY:]
+            valid = [item for item in retained if self._valid_summary(item)]
+            if strict and len(valid) != len(retained):
+                raise ValueError("invalid activity history summary")
+            return valid
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+            if strict:
+                raise
+            return []
 
     @staticmethod
     def _valid_summary(value: Any) -> bool:
@@ -923,15 +952,22 @@ class TurnActivity:
             return False
         if counts["truncated"] != (counts["total"] > counts["shown"]):
             return False
-        return value["detail"] == {"available": True, "revision": value["revision"]}
+        detail = value["detail"]
+        return (isinstance(detail, dict) and set(detail) == {"available", "revision"}
+                and type(detail["available"]) is bool and type(detail["revision"]) is int
+                and detail["revision"] == value["revision"])
 
     def start(self) -> dict[str, Any]:
         with self._lock:
             if self._started and not self._finished:
                 return self.snapshot()
+            previous_turn = self._turn_id if self._started else (
+                self._history[-1].get("turn_id") if self._history else None)
+            previous_summary = copy.deepcopy(self._final_summary) if self._final_summary else None
+            previous_snapshot = copy.deepcopy(self._final_snapshot) if self._final_snapshot else None
             self._turn_id = uuid.uuid4().hex
-            self._records, self._order, self._starts, self._seen, self._open = {}, [], {}, set(), set()
-            self._dropped_open = 0
+            self._records, self._order, self._starts = {}, [], {}
+            self._seen, self._evicted, self._evicted_open, self._open = set(), set(), set(), set()
             self._total = self._failed = self._cancelled = 0
             self._started_wall = _finite(self.wall_clock())
             self._started_mono = _finite(self.mono_clock())
@@ -942,8 +978,34 @@ class TurnActivity:
             self._state = "running"
             self._started = True
             self._finished = False
-            self._write_locked()
+            self._available = True
+            self._final_snapshot = None
+            self._final_summary = None
+            self._history_published = False
+            try:
+                self._write_locked()
+            except Exception as exc:  # noqa: BLE001  (activity is advisory)
+                self.last_error = exc
+                self._disable_locked()
+                return self.snapshot()
+            if previous_turn and previous_turn != self._turn_id:
+                try:
+                    self._retire_detail_locked(previous_turn, previous_summary, previous_snapshot)
+                except Exception as exc:  # noqa: BLE001  (history eviction is advisory)
+                    self.last_error = exc
             return self.snapshot()
+
+    def _disable_locked(self) -> None:
+        self._finished = True
+        self._available = False
+        self._records = {}
+        self._order = []
+        self._starts = {}
+        self._seen = set()
+        self._evicted = set()
+        self._evicted_open = set()
+        self._open = set()
+        self._history_published = False
 
     def _ensure_started(self) -> None:
         if not self._started:
@@ -951,7 +1013,7 @@ class TurnActivity:
 
     def _elapsed_ms(self, occurrence: str | None = None, now: float | None = None) -> int:
         if now is None:
-            now = self._snapshot_mono if self._snapshot_mono is not None else _finite(self.mono_clock())
+            now = _finite(self.mono_clock())
         start = self._starts.get(occurrence, self._started_mono) if occurrence else self._started_mono
         elapsed = max(0, int((now - start) * 1000)) if now >= start else 0
         elapsed = min(elapsed, 2**63 - 1)
@@ -968,28 +1030,22 @@ class TurnActivity:
 
     def _summary_text(self, state: str | None = None, now: float | None = None) -> str:
         state = state or self._state
-        if state in ("failed", "cancelled", "interrupted"):
+        if state in ("failed", "interrupted") or (state == "cancelled" and not self._failed):
             return state.capitalize()
         noun = "operation" if self._total == 1 else "operations"
         base = f"{self._total} {noun} · {self._elapsed_ms(now=now) // 1000}s"
-        candidates = [base]
+        suffixes = []
         if self._failed:
-            candidates.append(f"{base} · {self._failed} failed")
+            suffixes.append(f"{self._failed} failed")
         if self._cancelled:
-            candidates.append(f"{base} · {self._cancelled} cancelled")
-        for candidate in reversed(candidates):
-            if (len(candidate.encode("utf-8", errors="replace")) <= MAX_SUMMARY_BYTES
-                    and _SUMMARY_TEXT.fullmatch(candidate)):
-                return candidate
-        return "Working"
-
-    def _snapshot_locked(self) -> dict[str, Any]:
-        previous_snapshot_mono = self._snapshot_mono
-        self._snapshot_mono = _finite(self.mono_clock())
-        try:
-            return self._snapshot_locked_at(self._snapshot_mono)
-        finally:
-            self._snapshot_mono = previous_snapshot_mono
+            suffixes.append(f"{self._cancelled} cancelled")
+        candidate = base + "".join(" · " + suffix for suffix in suffixes)
+        while suffixes and (len(candidate.encode("utf-8", errors="replace")) > MAX_SUMMARY_BYTES
+                            or not _SUMMARY_TEXT.fullmatch(candidate)):
+            suffixes.pop()
+            candidate = base + "".join(" · " + suffix for suffix in suffixes)
+        return candidate if len(candidate.encode("utf-8", errors="replace")) <= MAX_SUMMARY_BYTES \
+            and _SUMMARY_TEXT.fullmatch(candidate) else "Working"
 
     def _snapshot_locked_at(self, now: float) -> dict[str, Any]:
         ops = []
@@ -1003,7 +1059,8 @@ class TurnActivity:
         data = {"schema": ACTIVITY_SCHEMA, "session_id": self.session_id, "turn_id": self._turn_id,
                 "revision": self._revision, "started_at": self._started_wall, "updated_at": self._updated_wall,
                 "state": self._state, "summary": self._summary_text(now=now), "ops": ops,
-                "counts": self._counts(len(ops)), "detail": {"available": True, "revision": self._revision}}
+                "counts": self._counts(len(ops)),
+                "detail": {"available": self._available, "revision": self._revision}}
         while len(_activity_json(data)) > ACTIVITY_MAX_JSON_BYTES and data["ops"]:
             data["ops"].pop(0)
             data["counts"]["shown"] = len(data["ops"])
@@ -1011,14 +1068,22 @@ class TurnActivity:
         if len(_activity_json(data)) > ACTIVITY_MAX_JSON_BYTES:
             data.update(session_id="unknown", ops=[], summary="Working")
             data["counts"] = self._counts(0)
+            data["detail"] = {"available": False, "revision": self._revision}
         return data
+
+    def _snapshot_locked(self) -> dict[str, Any]:
+        if self._final_snapshot is not None:
+            return copy.deepcopy(self._final_snapshot)
+        return self._snapshot_locked_at(_finite(self.mono_clock()))
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             return self._snapshot_locked()
 
     def _write_locked(self) -> None:
-        payload = _activity_json(self._snapshot_locked())
+        if not self._available or self._finished:
+            return
+        payload = _activity_json(self._snapshot_locked_at(_finite(self.mono_clock())))
         if len(payload) > ACTIVITY_MAX_JSON_BYTES:
             raise ValueError("activity snapshot exceeded its byte budget")
         _atomic_activity_write(self.path, payload)
@@ -1044,11 +1109,13 @@ class TurnActivity:
         """Start one actual operation; only an opaque runtime ID is accepted as public identity."""
         with self._lock:
             self._ensure_started()
+            if self._finished or not self._available:
+                return occurrence if isinstance(occurrence, str) else uuid.uuid4().hex
             if not isinstance(occurrence, str) or not _OPAQUE_ID.fullmatch(occurrence):
                 occurrence = uuid.uuid4().hex
+            if occurrence in self._evicted:
+                return occurrence
             if occurrence in self._seen:
-                # Re-publishing an occurrence is an update, not a new operation. Route it through
-                # the same terminal guard so late frames cannot resurrect a completed record.
                 self.update(occurrence, status=status, result_code=result_code)
                 return occurrence
             if not isinstance(status, str):
@@ -1069,27 +1136,44 @@ class TurnActivity:
                 "result_code_allowed": isinstance(kind, str) and kind in ("execute", "bash"),
             }
             self._order.append(occurrence)
-            self._starts[occurrence] = _finite(started, self._started_mono)
+            self._starts[occurrence] = _finite(self.mono_clock()) if started is None else _finite(started)
             self._seen.add(occurrence)
             self._open.add(occurrence)
-            if len(self._order) > ACTIVITY_MAX_OPS:
+            while len(self._order) > ACTIVITY_MAX_OPS:
                 dropped = self._order.pop(0)
                 self._records.pop(dropped, None)
                 self._starts.pop(dropped, None)
                 self._last_operation_elapsed.pop(dropped, None)
-                if dropped in self._open:
-                    self._open.discard(dropped)
-                    self._dropped_open += 1
-            if status in TERMINAL_ACTIVITY_STATUSES or status == "unknown":
+                was_open = dropped in self._open
+                self._open.discard(dropped)
+                self._seen.discard(dropped)
+                self._evicted.add(dropped)
+                if was_open:
+                    self._evicted_open.add(dropped)
+                if len(self._evicted) > 256:
+                    self._evicted = set(list(self._evicted)[-256:])
+                if len(self._evicted_open) > 256:
+                    self._evicted_open = set(list(self._evicted_open)[-256:])
+            if status in TERMINAL_ACTIVITY_STATUSES:
                 self._complete(occurrence, status, result_code)
             self._revision += 1
             self._updated_wall = max(_finite(self.wall_clock()), self._updated_wall)
-            self._write_locked()
+            try:
+                self._write_locked()
+            except Exception as exc:  # noqa: BLE001
+                self.last_error = exc
+                self._disable_locked()
             return occurrence
 
     def update(self, occurrence: str, *, status: str, result_code: Any = None) -> None:
         with self._lock:
-            if not isinstance(occurrence, str) or occurrence not in self._records or occurrence not in self._open:
+            if not isinstance(occurrence, str):
+                return
+            if occurrence in self._evicted_open:
+                if isinstance(status, str) and status in TERMINAL_ACTIVITY_STATUSES:
+                    self._evicted_open.discard(occurrence)
+                return
+            if occurrence not in self._records or occurrence not in self._open:
                 return
             if not isinstance(status, str):
                 status = "unknown"
@@ -1103,14 +1187,20 @@ class TurnActivity:
                 self._complete(occurrence, status, result_code)
             self._revision += 1
             self._updated_wall = max(_finite(self.wall_clock()), self._updated_wall)
-            self._write_locked()
+            try:
+                self._write_locked()
+            except Exception as exc:  # noqa: BLE001
+                self.last_error = exc
+                self._disable_locked()
 
     def finish(self, state: str = "final") -> dict[str, Any]:
         with self._lock:
             if not self._started:
                 self.start()
             if self._finished:
-                return self.summary(self._state)
+                if self._final_summary is not None:
+                    return copy.deepcopy(self._final_summary)
+                return self._unavailable_summary()
             if state not in ("final", "failed", "cancelled", "interrupted"):
                 state = "failed"
             self._state = state
@@ -1118,32 +1208,127 @@ class TurnActivity:
                 terminal = ("interrupted" if state == "interrupted" else "cancelled" if state == "cancelled"
                             else "unknown")
                 self._complete(occurrence, terminal)
-            if self._dropped_open:
-                if state == "cancelled":
-                    self._cancelled += self._dropped_open
-                self._dropped_open = 0
             self._revision += 1
             self._updated_wall = max(_finite(self.wall_clock()), self._updated_wall)
-            self._write_locked()
-            summary = self.summary(state)
-            self._history.append(summary)
-            self._history = self._history[-ACTIVITY_HISTORY:]
-            self._write_history_locked()
+            now = _finite(self.mono_clock())
+            snapshot = self._snapshot_locked_at(now)
+            snapshot["state"] = state
+            snapshot["summary"] = self._summary_text(state, now=now)
+            summary = {"schema": ACTIVITY_SUMMARY_SCHEMA, "turn_id": self._turn_id, "revision": self._revision,
+                       "state": state, "summary": snapshot["summary"], "counts": snapshot["counts"],
+                       "detail": dict(snapshot["detail"])}
+            self._final_snapshot = snapshot
+            self._final_summary = summary
             self._finished = True
-            return summary
+            self._available = False
+            try:
+                _atomic_activity_write(self.path, _activity_json(snapshot))
+            except Exception as exc:  # noqa: BLE001  (publication is advisory, never reopens the turn)
+                self.last_error = exc
+                detail = {"available": False, "revision": self._revision}
+                snapshot["detail"] = detail
+                summary["detail"] = dict(detail)
+            else:
+                try:
+                    self._append_history_locked(summary)
+                    self._history_published = True
+                except Exception as exc:  # noqa: BLE001
+                    self.last_error = exc
+                    self._history_published = False
+            return copy.deepcopy(self._final_summary)
+
+    def _unavailable_summary(self) -> dict[str, Any]:
+        return {"schema": ACTIVITY_SUMMARY_SCHEMA, "turn_id": self._turn_id, "revision": self._revision,
+                "state": self._state, "summary": "Working", "counts": self._counts(0),
+                "detail": {"available": False, "revision": self._revision}}
 
     def summary(self, state: str | None = None) -> dict[str, Any]:
         with self._lock:
+            if self._final_summary is not None:
+                return copy.deepcopy(self._final_summary)
+            if self._finished:
+                return self._unavailable_summary()
             snapshot = self._snapshot_locked()
             state = state or self._state
             return {"schema": ACTIVITY_SUMMARY_SCHEMA, "turn_id": self._turn_id, "revision": self._revision,
-                    "state": state, "summary": snapshot["summary"] if state == self._state else self._summary_text(state),
-                    "counts": snapshot["counts"],
-                    "detail": {"available": True, "revision": self._revision}}
+                    "state": state, "summary": snapshot["summary"] if state == self._state
+                    else self._summary_text(state), "counts": snapshot["counts"], "detail": snapshot["detail"]}
 
-    def _write_history_locked(self) -> None:
+    def _write_history_entries_locked(self, history: list[dict[str, Any]]) -> None:
+        self._history = history[-ACTIVITY_HISTORY:]
         payload = _activity_json({"schema": ACTIVITY_HISTORY_SCHEMA, "summaries": self._history})
         while len(payload) > ACTIVITY_HISTORY_BYTES and self._history:
             self._history.pop(0)
             payload = _activity_json({"schema": ACTIVITY_HISTORY_SCHEMA, "summaries": self._history})
         _atomic_activity_write(self.history_path, payload)
+
+    def _retire_detail_locked(self, turn_id: str, summary: dict[str, Any] | None,
+                              snapshot: dict[str, Any] | None) -> None:
+        """A newer full snapshot evicts old detail rather than advertising false availability."""
+        if summary is not None and summary.get("turn_id") == turn_id:
+            summary["detail"] = {"available": False, "revision": summary.get("revision")}
+        if snapshot is not None and snapshot.get("turn_id") == turn_id:
+            snapshot["detail"] = {"available": False, "revision": snapshot.get("revision")}
+        self._with_file_lock(lambda: self._retire_history_locked(turn_id))
+
+    def _retire_history_locked(self, turn_id: str) -> None:
+        history = self._read_history(strict=True)
+        changed = False
+        for index, item in enumerate(history):
+            if item.get("turn_id") == turn_id and item.get("detail", {}).get("available") is True:
+                item = dict(item)
+                item["detail"] = {"available": False, "revision": item["revision"]}
+                history[index] = item
+                changed = True
+        if changed:
+            self._write_history_entries_locked(history)
+
+    def _with_file_lock(self, operation: Callable[[], None]) -> None:
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.lock_path, "a+") as lock:
+            if fcntl is not None:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                operation()
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+    def bind_assistant_row(self, row: dict[str, Any], offset: int, raw_line: bytes) -> None:
+        """Bind a frozen final summary to one exact append-only assistant journal row."""
+        summary = self._final_summary
+        if (self._state != "final" or not isinstance(summary, dict)
+                or not self._history_published or summary.get("detail", {}).get("available") is not True):
+            return
+        digest = hashlib.sha256(raw_line).hexdigest()
+        record = {"turn_id": self._turn_id, "revision": summary["revision"],
+                  "journal": {"kind": "assistant", "turn": row.get("turn"), "ts": row.get("ts"),
+                              "offset": offset, "sha256": digest}}
+
+        def write() -> None:
+            bindings = []
+            try:
+                current = json.loads(self.binding_path.read_text(encoding="utf-8"))
+                if isinstance(current, dict) and isinstance(current.get("bindings"), list):
+                    bindings = [item for item in current["bindings"] if isinstance(item, dict)
+                                and isinstance(item.get("turn_id"), str) and item.get("turn_id") != self._turn_id]
+            except (OSError, ValueError, TypeError, UnicodeError):
+                pass
+            bindings.append(record)
+            bindings = bindings[-32:]
+            payload = _activity_json({"schema": "agents-turn-activity-binding-v1", "bindings": bindings})
+            while len(payload) > ACTIVITY_HISTORY_BYTES and bindings:
+                bindings.pop(0)
+                payload = _activity_json({"schema": "agents-turn-activity-binding-v1", "bindings": bindings})
+            _atomic_activity_write(self.binding_path, payload)
+
+        self._with_file_lock(write)
+
+    def _append_history_locked(self, summary: dict[str, Any]) -> None:
+        def append() -> None:
+            history = self._read_history(strict=True)
+            history = [item for item in history if item.get("turn_id") != summary["turn_id"]]
+            history.append(summary)
+            self._write_history_entries_locked(history)
+
+        self._with_file_lock(append)

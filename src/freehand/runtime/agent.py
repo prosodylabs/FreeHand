@@ -793,6 +793,10 @@ class Agent:
         self.observer: Callable[[str, dict[str, Any]], Any] | None = None   # a display: model calls, tools, edits, logs
         self.live_turn = _live_turn.LiveTurn(root)
         self.turn_activity = _live_turn.TurnActivity(root)
+        self._activity_candidate: dict[str, Any] | None = None
+        self._activity_final_candidate: dict[str, Any] | None = None
+        self._activity_final_candidate_offset = 0
+        self._activity_final_candidate_raw = b""
         self._live_text = ""
         self._live_request_id: str | None = None
         self._live_turn_active = False
@@ -852,7 +856,11 @@ class Agent:
                 self._live_text = ""
                 self._live_native_seq = 0
                 self._live_native_calls = {}
-                self.turn_activity.start()
+                try:
+                    self.turn_activity.start()
+                except Exception as exc:  # noqa: BLE001  (activity is advisory)
+                    self.turn_activity.last_error = exc
+                    self.turn_activity._disable_locked()
                 self._acp_journaled_tools = set()
                 self._acp_legacy_journaled_tools = set()
                 self.live_turn.start(self._live_request_id)
@@ -886,15 +894,20 @@ class Agent:
                 self._live_native_calls.setdefault(name, []).append(key)
                 command = data.get("args", {}).get("command") if name == "bash" and isinstance(data.get("args"), dict) else None
                 self._activity_operation(key, name, command)
+                preview_status = "in_progress"
             else:
                 calls = self._live_native_calls.get(name) or []
-                key = calls.pop(0) if calls else f"native:{name}:unknown"
+                if not calls:
+                    return
+                key = calls.pop(0)
+                activity_status = data.get("status", "completed")
+                if activity_status == "interrupted":
+                    activity_status = "cancelled"
+                elif activity_status not in ("completed", "failed", "cancelled"):
+                    activity_status = "unknown"
+                self._activity_update(key, activity_status, data.get("result_code"))
+                preview_status = "failed" if activity_status == "unknown" else activity_status
             tool_kind = "execute" if name == "bash" else _live_turn._kind(name)
-            preview_status = "in_progress" if kind == "tool_start" else data.get("status", "completed")
-            if preview_status == "interrupted":
-                preview_status = "cancelled"
-            elif preview_status not in ("completed", "failed", "cancelled"):
-                preview_status = "failed"
             self.live_turn.tool(key, {"tool_kind": tool_kind, "status": preview_status})
         elif kind in ("retry", "compaction_start", "transport_fallback"):
             if not data.get("preserve_output"):
@@ -939,6 +952,12 @@ class Agent:
         finally:
             try:
                 self.turn_activity.finish(self._turn_outcome)
+                if self._turn_outcome == "final" and self._activity_final_candidate is not None:
+                    self.turn_activity.bind_assistant_row(
+                        self._activity_final_candidate, self._activity_final_candidate_offset,
+                        self._activity_final_candidate_raw)
+                self._activity_candidate = None
+                self._activity_final_candidate = None
             except Exception:  # noqa: BLE001  (private activity cannot mask a turn result)
                 pass
             self._live_turn_active = False
@@ -948,6 +967,10 @@ class Agent:
             self._live_request_id = None
             self._live_native_calls = {}
             self._live_native_seq = 0
+            if self._neon_client is not None:
+                self._neon_client.reset_turn_matching()
+            self._activity_candidate = None
+            self._activity_final_candidate = None
 
     # ---- control from another thread (interactive UI) ------------------------------------------------------------ #
     def notify_route(self) -> None:
@@ -1081,8 +1104,21 @@ class Agent:
 
     def journal(self, kind: str, **fields: Any) -> None:
         rec = {"ts": round(now(), 3), "turn": self.meta["turn"], "kind": kind, **fields}
-        with open(self.log_dir / "journal.jsonl", "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False).encode("utf-8", errors="replace").decode("utf-8") + "\n")
+        line = (json.dumps(rec, ensure_ascii=False).encode("utf-8", errors="replace").decode("utf-8") + "\n").encode(
+            "utf-8", errors="replace")
+        with open(self.log_dir / "journal.jsonl", "a+b") as f:
+            offset = f.tell()
+            f.write(line)
+            f.flush()
+        if kind == "assistant":
+            self._activity_candidate = rec
+            self._activity_candidate_offset = offset
+            self._activity_candidate_raw = line
+
+    def _mark_activity_final_reply(self) -> None:
+        self._activity_final_candidate = self._activity_candidate
+        self._activity_final_candidate_offset = self._activity_candidate_offset
+        self._activity_final_candidate_raw = self._activity_candidate_raw
 
     def load_config(self) -> None:
         p = self.h / "config.json"
@@ -1879,11 +1915,11 @@ class Agent:
             pass
 
     def tool_bash(self, args: dict[str, Any], k: int) -> str:
+        self._last_bash_rc = None
         gate = self.tools_gate
         while gate is not None and not gate.wait(0.2):   # no command before the snapshot it could be undone to
             self._check_cancel()
         cmd = str(args.get("command") or "")
-        self._last_bash_rc = None
         raw_timeout = args.get("timeout_s") if args.get("timeout_s") is not None else (
             self.cfg.get("bash_timeout_s") or 120)
         try:
@@ -2284,7 +2320,16 @@ class Agent:
         condition is reached."""
         # Start the private activity record at the user-turn boundary, even when a stop condition
         # prevents the first model call. The model_call observer is idempotent for the same turn.
-        self.turn_activity.start()
+        if self._neon_client is not None:
+            reset = getattr(self._neon_client, "reset_turn_matching", None)
+            if callable(reset):
+                reset()
+        try:
+            self.turn_activity.start()
+        except Exception as exc:  # noqa: BLE001  (activity is advisory and must not block execution)
+            self.turn_activity.last_error = exc
+            self.turn_activity._disable_locked()
+        self._activity_final_candidate = None
         self.agy_home = None
         self.agy_plan = []
         self.paid_turn_usd = None
@@ -2332,6 +2377,7 @@ class Agent:
             except _subs.AntigravityError as exc:
                 return "error", str(exc)
             if reply is not None:
+                self._mark_activity_final_reply()
                 if self.cfg.get("agy_transport") == "print":
                     self._on_stream("response.output_text.delta", {"delta": reply})
                 self._on_stream("response.completed", {})
@@ -2551,8 +2597,8 @@ class Agent:
                         activity_status = "failed"
                         self.journal("tool_error", tool=name, error=result[:3000])
                 self.items.append(self.provider.tool_result(call.get("call_id"), result))
-                self._activity_update(occurrence, activity_status, activity_code)
-                self.observe("tool_end", name=name, args=args, result=result, status=activity_status)
+                self.observe("tool_end", name=name, args=args, result=result, status=activity_status,
+                             result_code=activity_code)
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
             self.flush_notes()                                 # so transcript.json is exactly what the next call sends
             if self.cfg.get("status_line", True):
@@ -2565,6 +2611,8 @@ class Agent:
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
             # A reply cut off by the output limit is not the model's decision to stop: it gets another call.
             if not calls and resp.get("status") != "incomplete":
+                if reply:
+                    self._mark_activity_final_reply()
                 return ("replied" if interactive else "done"), reply
 
 

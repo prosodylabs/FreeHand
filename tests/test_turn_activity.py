@@ -631,3 +631,291 @@ def test_activity_byte_budget_trims_oldest_operations(monkeypatch, tmp_path):
     assert data["counts"]["shown"] == len(data["ops"])
     assert data["counts"]["truncated"] is True
     assert len(data["ops"]) <= live_turn.ACTIVITY_SHOWN_OPS
+
+
+def test_native_tool_start_stays_active_and_fifo_ends_complete_once(tmp_path):
+    owner = runtime_agent.Agent(tmp_path)
+    owner.observe("model_call", turn=1)
+    owner.observe("tool_start", name="bash", args={"command": "one"})
+    assert _read(owner.live_turn.path)["active_tool"] is not None
+    owner.observe("tool_start", name="bash", args={"command": "two"})
+    owner.observe("tool_end", name="bash", status="completed", result_code=0)
+    owner.observe("tool_end", name="bash", status="failed", result_code=7)
+    activity = _read(owner.turn_activity.path)
+    assert [op["status"] for op in activity["ops"]] == ["completed", "failed"]
+    assert [op["result_code"] for op in activity["ops"]] == [0, 7]
+    assert _read(owner.live_turn.path)["active_tool"] is None
+    owner.finish_live_turn()
+
+
+def test_activity_operation_start_time_and_frozen_final_snapshot(tmp_path):
+    clock = [100.0, 110.0, 110.25, 45.0]
+    activity = _activity(tmp_path, mono_clock=lambda: clock[0])
+    activity.start()
+    occurrence = _new_id()
+    clock[0] = 110.0
+    activity.operation(occurrence, "read")
+    clock[0] = 110.25
+    activity.update(occurrence, status="completed")
+    first = activity.finish()
+    assert activity.snapshot()["ops"][0]["duration_ms"] == 250
+    assert first["summary"] == "1 operation · 10s"
+    assert activity.finish() == first
+    assert activity.snapshot()["summary"] == first["summary"]
+    assert _read(activity.path)["summary"] == first["summary"]
+    assert _read(activity.history_path)["summaries"][-1]["summary"] == first["summary"]
+
+
+def test_activity_failed_and_cancelled_counts_are_combined(tmp_path):
+    activity = _activity(tmp_path)
+    activity.start()
+    failed = _new_id()
+    activity.operation(failed, "read", status="failed")
+    cancelled = _new_id()
+    activity.operation(cancelled, "read")
+    activity.update(cancelled, status="cancelled")
+    summary = activity.finish()
+    assert summary["counts"]["failed"] == 1
+    assert summary["counts"]["cancelled"] == 1
+    assert "1 failed" in summary["summary"] and "1 cancelled" in summary["summary"]
+
+
+def test_activity_evicted_open_operations_are_not_cancelled(tmp_path):
+    activity = _activity(tmp_path)
+    activity.start()
+    first = _new_id()
+    activity.operation(first, "read", status="failed")
+    for index in range(65):
+        activity.operation(_new_id(), "read")
+    summary = activity.finish("cancelled")
+    assert summary["counts"]["failed"] == 1
+    assert summary["counts"]["cancelled"] == live_turn.ACTIVITY_MAX_OPS
+    assert len(activity._seen) <= live_turn.ACTIVITY_MAX_OPS
+
+
+def test_activity_history_reloads_under_lock_for_sequential_writers(tmp_path):
+    first = _activity(tmp_path)
+    second = _activity(tmp_path)
+    first.start()
+    second.start()
+    first_summary = first.finish()
+    second_summary = second.finish()
+    history = _read(first.history_path)["summaries"]
+    assert {first_summary["turn_id"], second_summary["turn_id"]} <= {item["turn_id"] for item in history}
+
+
+def test_activity_rejects_symlinked_history_parent_and_exact_detail_types(tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    actual_state = tmp_path / "actual-state"
+    actual_state.mkdir()
+    (root / ".state").symlink_to(actual_state, target_is_directory=True)
+    history = actual_state / "activity-history.json"
+    owner = _activity(root)
+    owner.start()
+    summary = owner.finish()
+    history.write_text(json.dumps({"schema": live_turn.ACTIVITY_HISTORY_SCHEMA, "summaries": [
+        dict(summary, detail={"available": 1, "revision": summary["revision"]})]}))
+    assert _activity(root)._history == []
+    summary["detail"]["revision"] = float(summary["revision"])
+    history.write_text(json.dumps({"schema": live_turn.ACTIVITY_HISTORY_SCHEMA, "summaries": [summary]}))
+    assert _activity(root)._history == []
+
+
+def test_activity_final_row_binding_uses_exact_journal_offset_and_revision(tmp_path):
+    owner = runtime_agent.Agent(tmp_path)
+    owner.observe("model_call", turn=1)
+    owner.journal("assistant", text="intermediate")
+    owner.journal("assistant", text="final")
+    owner._turn_outcome = "final"
+    owner._mark_activity_final_reply()
+    owner.finish_live_turn()
+    bindings = _read(owner.turn_activity.binding_path)["bindings"]
+    assert len(bindings) == 1
+    binding = bindings[0]
+    raw = (tmp_path / "log" / "journal.jsonl").read_bytes()[binding["journal"]["offset"]:].splitlines(keepends=True)[0]
+    assert binding["journal"]["turn"] == 0
+    assert binding["journal"]["sha256"] == __import__("hashlib").sha256(raw).hexdigest()
+    assert binding["revision"] == owner.turn_activity._final_summary["revision"]
+
+
+def test_acp_unmatched_terminal_update_retains_no_replay_evidence(tmp_path, monkeypatch):
+    owner = runtime_agent.Agent(tmp_path)
+    owner.observe("model_call", turn=1)
+    client = _acp_client(tmp_path, [
+        _acp_update("tool_call_update", toolCallId="one", kind="edit", status="completed"),
+        {"id": 1, "error": {"code": 429, "message": "quota exhausted"}},
+    ])
+    _stub_child(monkeypatch)
+    with __import__("pytest").raises(neon_acp.ProtocolError) as caught:
+        client.prompt(owner, [{"type": "text", "text": "original"}])
+    assert caught.value.mutated is True
+    assert caught.value.has_terminal_tool is True
+    assert caught.value.tools == []
+    assert _read(owner.turn_activity.path)["counts"]["total"] == 0
+    owner.finish_live_turn()
+
+
+def test_acp_ambiguous_reused_id_does_not_flip_latest_dispatch(tmp_path, monkeypatch):
+    owner = runtime_agent.Agent(tmp_path)
+    owner.observe("model_call", turn=1)
+    client = _acp_client(tmp_path, [
+        _acp_update("tool_call", toolCallId="one", kind="read", status="in_progress"),
+        _acp_update("agent_message_chunk", content={"type": "text", "text": "p1"}),
+        {"id": 1, "result": {"stopReason": "end_turn"}},
+    ])
+    _stub_child(monkeypatch)
+    client.prompt(owner, [{"type": "text", "text": "primary"}])
+    first = _read(owner.turn_activity.path)["ops"][0]["call_id"]
+    owner.cfg.update(stream_idle_timeout_ms=1000, acp_active_wait_max_s=0)
+    receipt = tmp_path / "wake.receipt"
+    sent = [("wake", receipt)]
+    owner.take_acp_wake = lambda: sent.pop(0) if sent else None
+    client.inbox = queue.Queue()
+
+    def send(**message):
+        if message.get("method") != "session/prompt":
+            return
+        if message["id"] == 2:
+            client.inbox.put(_acp_update("tool_call", toolCallId="one", kind="read", status="in_progress"))
+            client.inbox.put(_acp_update("tool_call_update", toolCallId="one", status="completed"))
+            client.inbox.put({"id": 2, "result": {"stopReason": "end_turn"}})
+            client.inbox.put(_acp_update("tool_call_update", toolCallId="one", status="failed"))
+            client.inbox.put({"id": 1, "result": {"stopReason": "end_turn"}})
+
+    client._send = send
+    client.inbox = queue.Queue()
+    client.prompt(owner, [{"type": "text", "text": "primary"}])
+    data = _read(owner.turn_activity.path)
+    assert data["ops"][0]["call_id"] == first
+    assert data["ops"][0]["status"] == "running"
+    assert data["ops"][1]["status"] == "completed"
+    owner.finish_live_turn()
+
+
+def test_acp_warm_turn_update_cannot_revive_previous_raw_id(tmp_path, monkeypatch):
+    owner = runtime_agent.Agent(tmp_path)
+    owner.observe("model_call", turn=1)
+    client = _acp_client(tmp_path, [
+        _acp_update("tool_call", toolCallId="one", kind="read", status="in_progress"),
+        _acp_update("agent_message_chunk", content={"type": "text", "text": "answer"}),
+        {"id": 1, "result": {"stopReason": "end_turn"}},
+    ])
+    _stub_child(monkeypatch)
+    client.prompt(owner, [{"type": "text", "text": "turn-a"}])
+    owner.finish_live_turn()
+    owner.observe("model_call", turn=2)
+    client.inbox = queue.Queue()
+    for message in [
+        _acp_update("tool_call_update", toolCallId="one", status="completed"),
+        _acp_update("agent_message_chunk", content={"type": "text", "text": "answer-b"}),
+        {"id": 2, "result": {"stopReason": "end_turn"}},
+    ]:
+        client.inbox.put(message)
+    client.inbox.put(None)
+    client.prompt(owner, [{"type": "text", "text": "turn-b"}])
+    data = _read(owner.turn_activity.path)
+    assert data["counts"]["total"] == 0
+    assert owner.meta["tool_calls"] == 1
+    owner.finish_live_turn()
+
+
+def test_acp_truncated_command_classifies_generic_bash(tmp_path, monkeypatch):
+    owner = runtime_agent.Agent(tmp_path)
+    owner.observe("model_call", turn=1)
+    command = "git status" + " " * 1990 + "&& pwd"
+    client = _acp_client(tmp_path, [
+        _acp_update("tool_call", toolCallId="raw-X", kind="execute", status="in_progress",
+                    rawInput={"CommandLine": command}),
+        {"id": 1, "result": {"stopReason": "end_turn"}},
+    ])
+    _stub_child(monkeypatch)
+    events = []
+    owner.observer = lambda kind, data: events.append((kind, data))
+    client.prompt(owner, [{"type": "text", "text": "run"}])
+    activity = _read(owner.turn_activity.path)
+    assert activity["ops"][0]["verb"] == "bash"
+    assert activity["ops"][0]["subcommand"] is None
+    assert events[-1][1]["id"] != "raw-X"
+    owner.finish_live_turn()
+
+
+def test_activity_evicted_open_update_does_not_invent_cancellation(tmp_path):
+    activity = _activity(tmp_path)
+    activity.start()
+    first = _new_id()
+    activity.operation(first, "read", status="failed")
+    evicted = []
+    for index in range(65):
+        occurrence = _new_id()
+        evicted.append(occurrence)
+        activity.operation(occurrence, "read")
+    evicted_open = evicted[0]
+    assert evicted_open in activity._evicted_open
+    activity.update(evicted_open, status="completed")
+    assert evicted_open not in activity._evicted_open
+    summary = activity.finish("cancelled")
+    assert summary["counts"]["failed"] == 1
+    assert summary["counts"]["cancelled"] == live_turn.ACTIVITY_MAX_OPS
+    assert len(activity._evicted_open) == 0
+
+
+def test_activity_history_refusal_closes_generation_and_prevents_binding(tmp_path, monkeypatch):
+    activity = _activity(tmp_path)
+    activity.start()
+    real_write = live_turn._atomic_activity_write
+    def refuse_history(path, payload):
+        if path == activity.history_path:
+            raise OSError("refused")
+        return real_write(path, payload)
+    monkeypatch.setattr(live_turn, "_atomic_activity_write", refuse_history)
+    first = activity.finish()
+    assert activity._finished is True
+    assert activity._history_published is False
+    activity.bind_assistant_row({"turn": 1, "ts": 1.0}, 0, b"{}\n")
+    assert not activity.binding_path.exists()
+    activity.start()
+    assert activity._turn_id != first["turn_id"]
+    assert activity._finished is False
+
+
+def test_activity_start_retires_previous_detail(tmp_path):
+    activity = _activity(tmp_path)
+    activity.start()
+    activity.finish()
+    activity.start()
+    history = _read(activity.history_path)["summaries"]
+    assert history[-1]["detail"]["available"] is False
+
+
+def test_cancelled_bash_does_not_inherit_previous_exit_code(tmp_path, monkeypatch):
+    owner = runtime_agent.Agent(tmp_path)
+    owner.observe("model_call", turn=1)
+    owner._last_bash_rc = 7
+    occurrence = _new_id()
+    owner._activity_operation(occurrence, "bash", "sleep 10")
+    gate = __import__("threading").Event()
+    owner.tools_gate = gate
+    monkeypatch.setattr(owner, "_check_cancel", lambda: (_ for _ in ()).throw(runtime_agent.Cancelled()))
+    with __import__("pytest").raises(runtime_agent.Cancelled):
+        owner.tool_bash({"command": "sleep 10"}, 1)
+    owner._activity_update(occurrence, "cancelled", getattr(owner, "_last_bash_rc", None))
+    activity = _read(owner.turn_activity.path)
+    assert activity["ops"][0]["status"] == "cancelled"
+    assert activity["ops"][0]["result_code"] is None
+
+
+def test_activity_binding_matches_final_not_intermediate_assistant_row(tmp_path):
+    owner = runtime_agent.Agent(tmp_path)
+    owner.observe("model_call", turn=1)
+    owner.journal("assistant", text="intermediate")
+    owner.journal("assistant", text="final")
+    owner._turn_outcome = "final"
+    owner._mark_activity_final_reply()
+    owner.finish_live_turn()
+    bindings = _read(owner.turn_activity.binding_path)["bindings"]
+    assert len(bindings) == 1
+    binding = bindings[0]
+    lines = (tmp_path / "log" / "journal.jsonl").read_bytes().splitlines(keepends=True)
+    assert binding["journal"]["offset"] == len(lines[0])
+    assert binding["journal"]["sha256"] == __import__("hashlib").sha256(lines[1]).hexdigest()
