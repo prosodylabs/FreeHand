@@ -1009,6 +1009,11 @@ class Client:
         self._bounded(self._occurrences)
         self._bounded(self._dispatch_tools)
         self._register_open(key, logical_id)
+        prior_terminal = (any(raw_key == key for raw_key in self._terminal_occurrences.values())
+                          or key in self._retired_raw.values())
+        if len(self._raw_open(key)) > 1 or prior_terminal:
+            # Reuse after a dispatch handoff is not proof that a later untagged update belongs here.
+            self._mark_ambiguous(key)
         if len(candidates) > 1:
             self._mark_ambiguous(key)
 

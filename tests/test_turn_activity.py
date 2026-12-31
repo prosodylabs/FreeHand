@@ -1459,7 +1459,12 @@ def test_agent_journal_refuses_symlinked_log_parent_and_leaf(tmp_path):
 
 
 def _open_fds() -> set[int]:
-    return {int(item) for item in os.listdir("/proc/self/fd") if item.isdigit()}
+    for directory in ("/proc/self/fd", "/dev/fd"):
+        try:
+            return {int(item) for item in os.listdir(directory) if item.isdigit()}
+        except OSError:
+            continue
+    __import__("pytest").skip("no portable descriptor directory available")
 
 
 def test_journal_kernel_append_and_post_write_offset_under_overlap(tmp_path, monkeypatch):
@@ -1592,7 +1597,25 @@ def test_history_write_failure_does_not_publish_orphan_binding(tmp_path, monkeyp
     monkeypatch.setattr(live_turn, "_atomic_activity_write", refuse_history)
     owner.finish_live_turn()
     assert activity._history_published is False
+    assert _read(activity.path)["detail"]["available"] is False
     assert not activity.binding_path.exists()
+
+
+def test_activity_history_failure_preserves_newer_on_disk_turn(tmp_path, monkeypatch):
+    owner = _finished_owner(tmp_path)
+    activity = owner.turn_activity
+    newer = dict(_read(activity.path), turn_id=_new_id(), revision=activity._revision + 1)
+    activity.path.write_text(json.dumps(newer))
+    real_write = live_turn._atomic_activity_write
+
+    def refuse_history(path, payload):
+        if path == activity.history_path:
+            raise FileNotFoundError(path)
+        return real_write(path, payload)
+
+    monkeypatch.setattr(live_turn, "_atomic_activity_write", refuse_history)
+    owner.finish_live_turn()
+    assert _read(activity.path) == newer
 
 
 def test_symlinked_lock_prevents_orphan_binding(tmp_path):
@@ -1605,9 +1628,79 @@ def test_symlinked_lock_prevents_orphan_binding(tmp_path):
     owner.finish_live_turn()
     assert activity._history_published is False
     assert activity._final_summary["detail"]["available"] is False
+    assert _read(activity.path)["detail"]["available"] is False
     assert target.read_text() == "keep"
     assert activity.lock_path.is_symlink()
     assert not activity.binding_path.exists()
+
+
+def test_acp_reused_open_id_after_fillers_fails_closed_after_handoff(tmp_path, monkeypatch):
+    owner = runtime_agent.Agent(tmp_path)
+    owner.observe("model_call", turn=1)
+    owner.cfg.update(stream_idle_timeout_ms=1000, acp_active_wait_max_s=0)
+    receipt = tmp_path / "open-reuse.receipt"
+    sent = [("continuation", receipt)]
+    owner.take_acp_wake = lambda: sent.pop(0) if sent else None
+    client = _acp_client(tmp_path, [])
+    _stub_child(monkeypatch)
+
+    def send(**message):
+        if message.get("method") != "session/prompt":
+            return
+        if message["id"] == 1:
+            client.inbox.put(_acp_update("tool_call", toolCallId="one", kind="read", status="in_progress"))
+            for index in range(256):
+                client.inbox.put(_acp_update(
+                    "tool_call", toolCallId=f"filler-{index}", kind="read", status="completed"))
+        elif message["id"] == 2:
+            client.inbox.put({"id": 1, "result": {"stopReason": "end_turn"}})
+            client.inbox.put(_acp_update("tool_call", toolCallId="one", kind="read", status="in_progress"))
+            client.inbox.put(_acp_update("tool_call_update", toolCallId="one", status="failed"))
+            client.inbox.put({"id": 2, "result": {"stopReason": "end_turn"}})
+
+    client._send = send
+    client.inbox = queue.Queue()
+    client.prompt(owner, [{"type": "text", "text": "primary"}])
+    activity = owner.turn_activity.snapshot()
+    assert activity["counts"]["total"] == 258
+    assert activity["counts"]["failed"] == 0
+    assert "one" in client._ambiguous_raw or "one" in client._ambiguous_overflow
+    owner.finish_live_turn()
+
+
+def test_acp_reused_id_with_prior_terminal_provenance_fails_closed(tmp_path, monkeypatch):
+    owner = runtime_agent.Agent(tmp_path)
+    owner.observe("model_call", turn=1)
+    owner.cfg.update(stream_idle_timeout_ms=1000, acp_active_wait_max_s=0)
+    receipt = tmp_path / "terminal-reuse.receipt"
+    sent = [("continuation", receipt)]
+    owner.take_acp_wake = lambda: sent.pop(0) if sent else None
+    client = _acp_client(tmp_path, [])
+    _stub_child(monkeypatch)
+
+    def send(**message):
+        if message.get("method") != "session/prompt":
+            return
+        if message["id"] == 1:
+            client.inbox.put(_acp_update("tool_call", toolCallId="one", kind="read", status="completed"))
+            for index in range(255):
+                client.inbox.put(_acp_update(
+                    "tool_call", toolCallId=f"filler-{index}", kind="read", status="completed"))
+            client.inbox.put(_acp_update("tool_call", toolCallId="other", kind="read", status="in_progress"))
+        elif message["id"] == 2:
+            client.inbox.put({"id": 1, "result": {"stopReason": "end_turn"}})
+            client.inbox.put(_acp_update("tool_call", toolCallId="one", kind="read", status="in_progress"))
+            client.inbox.put(_acp_update("tool_call_update", toolCallId="one", status="failed"))
+            client.inbox.put({"id": 2, "result": {"stopReason": "end_turn"}})
+
+    client._send = send
+    client.inbox = queue.Queue()
+    client.prompt(owner, [{"type": "text", "text": "primary"}])
+    activity = owner.turn_activity.snapshot()
+    assert activity["counts"]["total"] == 258
+    assert activity["counts"]["failed"] == 0
+    assert "one" in client._ambiguous_raw or "one" in client._ambiguous_overflow
+    owner.finish_live_turn()
 
 
 def test_acp_evicted_terminal_update_changes_no_output(tmp_path, monkeypatch):

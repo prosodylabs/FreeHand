@@ -1335,7 +1335,7 @@ class TurnActivity:
             self._finished = True
             self._available = False
             try:
-                _atomic_activity_write(self.path, _activity_json(snapshot))
+                self._write_final_activity(snapshot)
             except Exception as exc:  # noqa: BLE001  (publication is advisory, never reopens the turn)
                 self.last_error = exc
                 detail = {"available": False, "revision": self._revision}
@@ -1349,6 +1349,7 @@ class TurnActivity:
                         summary["detail"] = dict(detail)
                         self._final_summary["detail"] = dict(detail)
                         self._final_snapshot["detail"] = dict(detail)
+                        self._retire_unpublished_detail()
                 except Exception as exc:  # noqa: BLE001
                     self.last_error = exc
                     self._history_published = False
@@ -1356,7 +1357,32 @@ class TurnActivity:
                     summary["detail"] = dict(detail)
                     self._final_summary["detail"] = dict(detail)
                     self._final_snapshot["detail"] = dict(detail)
+                    self._retire_unpublished_detail()
             return copy.deepcopy(self._final_summary)
+
+    def _write_final_activity(self, snapshot: dict[str, Any]) -> None:
+        try:
+            persisted = self._read_private_json(self.path, ACTIVITY_MAX_JSON_BYTES)
+        except FileNotFoundError:
+            persisted = None
+        if persisted is not None:
+            if not isinstance(persisted, dict) or persisted.get("turn_id") != self._turn_id:
+                return
+            if type(persisted.get("revision")) is int and persisted["revision"] > self._revision:
+                return
+        _atomic_activity_write(self.path, _activity_json(snapshot))
+
+    def _retire_unpublished_detail(self) -> None:
+        try:
+            persisted = self._read_private_json(self.path, ACTIVITY_MAX_JSON_BYTES)
+            if (not isinstance(persisted, dict) or persisted.get("turn_id") != self._turn_id
+                    or persisted.get("revision") != self._revision):
+                return
+            snapshot = dict(persisted)
+            snapshot["detail"] = {"available": False, "revision": self._revision}
+            _atomic_activity_write(self.path, _activity_json(snapshot))
+        except Exception as exc:  # noqa: BLE001  (availability is advisory)
+            self.last_error = exc
 
     def _unavailable_summary(self) -> dict[str, Any]:
         return {"schema": ACTIVITY_SUMMARY_SCHEMA, "turn_id": self._turn_id, "revision": self._revision,
