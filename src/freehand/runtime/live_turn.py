@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import collections
 import copy
+import errno
 import fcntl
 import hashlib
 import json
@@ -37,6 +38,8 @@ _CREDENTIALS = re.compile(
 )
 _PUBLISHER_LOCKS: dict[Path, threading.RLock] = {}
 _PUBLISHER_LOCKS_GUARD = threading.Lock()
+_ACTIVITY_LOCK_OWNERS: set[tuple[int, Path]] = set()
+_ACTIVITY_LOCK_OWNERS_GUARD = threading.Lock()
 _TOOL_LABELS = {
     "read": "Reading file", "edit": "Editing file", "delete": "Deleting file", "move": "Moving file",
     "search": "Searching", "execute": "Running command", "think": "Thinking", "fetch": "Fetching",
@@ -1483,6 +1486,8 @@ class TurnActivity:
                     else self._summary_text(state), "counts": snapshot["counts"], "detail": snapshot["detail"]}
 
     def _write_history_entries_locked(self, history: list[dict[str, Any]]) -> None:
+        if not self._activity_lock_valid():
+            raise OSError(errno.ELOOP, "activity lock name changed")
         self._history = history[-ACTIVITY_HISTORY:]
         payload = _activity_json({"schema": ACTIVITY_HISTORY_SCHEMA, "summaries": self._history})
         while len(payload) > ACTIVITY_HISTORY_BYTES and self._history:
@@ -1530,18 +1535,37 @@ class TurnActivity:
     def _with_snapshot_lock(self, operation: Callable[[], Any]) -> bool:
         return self._with_file_lock(operation, snapshot=True)
 
+    def _activity_lock_matches(self, identity: Any) -> bool:
+        if identity is None:
+            return False
+        try:
+            info = self.lock_path.lstat()
+            return (stat.S_ISREG(info.st_mode) and stat.S_ISREG(identity.st_mode)
+                    and (info.st_dev, info.st_ino) == (identity.st_dev, identity.st_ino))
+        except (OSError, ValueError):
+            return False
+
+    def _activity_lock_valid(self) -> bool:
+        state = self._file_lock_state
+        return (bool(getattr(state, "activity_locked", False))
+                and self._activity_lock_matches(getattr(state, "activity_lock_identity", None)))
+
     def _with_file_lock(self, operation: Callable[[], Any], *, snapshot: bool = False) -> bool:
         state = self._file_lock_state
         depth = getattr(state, "depth", 0)
         if depth:
             # History and bindings must never run under the directory-only snapshot fallback.
-            if not snapshot and not getattr(state, "activity_locked", False):
+            if not snapshot and not self._activity_lock_valid():
                 return False
             state.depth = depth + 1
             try:
                 return operation() is True
             finally:
                 state.depth = depth
+        owner = (threading.get_ident(), self.session_dir)
+        with _ACTIVITY_LOCK_OWNERS_GUARD:
+            if owner in _ACTIVITY_LOCK_OWNERS:
+                return False
         root_fd = None
         directory_fd = None
         directory_locked = False
@@ -1558,6 +1582,9 @@ class TurnActivity:
                 # Every publisher uses this order: state directory, then activity.lock.
                 fcntl.flock(directory_fd, fcntl.LOCK_EX)
             directory_locked = True
+            with _ACTIVITY_LOCK_OWNERS_GUARD:
+                # Same-thread callbacks cannot re-enter another instance while this lock is held.
+                _ACTIVITY_LOCK_OWNERS.add(owner)
             state.depth = 1
             state.activity_locked = False
             lock_stream = None
@@ -1566,6 +1593,9 @@ class TurnActivity:
                 lock_stream = _fdopen_checked(lock_fd, "a+")
                 if fcntl is not None:
                     fcntl.flock(lock_stream.fileno(), fcntl.LOCK_EX)
+                state.activity_lock_identity = os.fstat(lock_stream.fileno())
+                if not self._activity_lock_matches(state.activity_lock_identity):
+                    raise OSError(errno.ELOOP, "activity lock name changed")
             except OSError:
                 if lock_stream is not None:
                     lock_stream.close()
@@ -1579,9 +1609,12 @@ class TurnActivity:
             else:
                 state.activity_locked = True
                 try:
+                    if not self._activity_lock_matches(state.activity_lock_identity):
+                        raise OSError(errno.ELOOP, "activity lock name changed")
                     completed = operation() is True
                 finally:
                     state.activity_locked = False
+                    state.activity_lock_identity = None
                     try:
                         if fcntl is not None:
                             fcntl.flock(lock_stream.fileno(), fcntl.LOCK_UN)
@@ -1596,6 +1629,9 @@ class TurnActivity:
         finally:
             state.depth = 0
             state.activity_locked = False
+            state.activity_lock_identity = None
+            with _ACTIVITY_LOCK_OWNERS_GUARD:
+                _ACTIVITY_LOCK_OWNERS.discard(owner)
             try:
                 if directory_locked and fcntl is not None:
                     fcntl.flock(directory_fd, fcntl.LOCK_UN)
@@ -1640,16 +1676,46 @@ class TurnActivity:
 
     def bind_assistant_row(self, row: dict[str, Any], offset: int, raw_line: bytes) -> bool:
         """Bind a frozen final summary to one exact append-only assistant journal row."""
-        summary = self._final_summary
-        if (self._state != "final" or not isinstance(summary, dict)
-                or not self._history_published or summary.get("detail", {}).get("available") is not True):
-            return False
-        digest = hashlib.sha256(raw_line).hexdigest()
-        record = {"turn_id": self._turn_id, "revision": summary["revision"],
-                  "journal": {"kind": "assistant", "turn": row.get("turn"), "ts": row.get("ts"),
-                              "offset": offset, "sha256": digest}}
+        with self._lock:
+            summary = self._final_summary
+            turn_id = self._turn_id
+            revision = summary.get("revision") if isinstance(summary, dict) else None
+            detail = summary.get("detail") if isinstance(summary, dict) else None
+            if (self._state != "final" or not isinstance(summary, dict)
+                    or not self._history_published or not isinstance(detail, dict)
+                    or detail.get("available") is not True or detail.get("revision") != revision
+                    or type(revision) is not int or revision < 1):
+                return False
+            digest = hashlib.sha256(raw_line).hexdigest()
+            record = {"turn_id": turn_id, "revision": revision,
+                      "journal": {"kind": "assistant", "turn": row.get("turn"), "ts": row.get("ts"),
+                                  "offset": offset, "sha256": digest}}
 
         def write() -> bool:
+            if not self._activity_lock_valid():
+                return False
+            bindings = self._read_bindings()
+            if any(item["turn_id"] == turn_id and item["revision"] > revision for item in bindings):
+                return False
+            try:
+                history = self._read_history(strict=True)
+            except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+                return False
+            eligible = [item for item in history if item.get("turn_id") == turn_id
+                        and item.get("revision") == revision
+                        and item.get("detail", {}).get("available") is True
+                        and item.get("detail", {}).get("revision") == revision]
+            if len(eligible) != 1:
+                return False
+            try:
+                persisted = self._read_private_json(self.path, ACTIVITY_MAX_JSON_BYTES)
+            except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+                return False
+            detail = persisted.get("detail") if isinstance(persisted, dict) else None
+            if (not isinstance(persisted, dict) or persisted.get("turn_id") != turn_id
+                    or persisted.get("revision") != revision or not isinstance(detail, dict)
+                    or detail.get("available") is not True or detail.get("revision") != revision):
+                return False
             journal_fd = self._open_safe_read(self.session_dir / "log" / "journal.jsonl")
             if journal_fd is None:
                 return False
@@ -1658,7 +1724,9 @@ class TurnActivity:
                 if journal.read(len(raw_line)) != raw_line \
                         or hashlib.sha256(raw_line).hexdigest() != digest:
                     return False
-            bindings = [item for item in self._read_bindings() if item["turn_id"] != self._turn_id]
+            if not self._activity_lock_valid():
+                return False
+            bindings = [item for item in bindings if item["turn_id"] != turn_id]
             bindings.append(record)
             bindings = bindings[-32:]
             payload = _activity_json({"schema": ACTIVITY_BINDING_SCHEMA, "bindings": bindings})

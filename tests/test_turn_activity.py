@@ -1999,3 +1999,197 @@ def test_acp_evicted_terminal_raw_id_cannot_fail_reused_open_tool(tmp_path, monk
     assert activity["counts"]["total"] == 258
     assert "read-0" in client._ambiguous_overflow
     owner.finish_live_turn()
+
+
+def _activity_journal_row(root: Path, text: str):
+    row = {"kind": "assistant", "turn": 0, "ts": 1.0, "text": text}
+    raw = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+    path = root / "log" / "journal.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("ab") as stream:
+        offset = stream.tell()
+        stream.write(raw)
+    return row, offset, raw
+
+
+def _finished_activity(root: Path, *, revision: int = 2):
+    activity = _activity(root)
+    activity.start()
+    activity._revision = revision - 1
+    summary = activity.finish()
+    assert summary["revision"] == revision
+    assert summary["detail"]["available"] is True
+    return activity, summary
+
+
+def _publish_newer_same_turn(activity, summary, row, offset, raw):
+    newer = _activity(activity.session_dir)
+    newer._turn_id = activity._turn_id
+    newer._revision = summary["revision"] + 4
+    newer._started = True
+    newer._available = True
+    newer._started_wall = activity._started_wall
+    newer._started_mono = activity._started_mono
+    newer._state = "final"
+    newer._updated_wall = activity._updated_wall
+    newer_summary = newer.finish()
+    assert newer_summary["revision"] == 7
+    assert newer_summary["detail"]["available"] is True
+    assert newer.bind_assistant_row(row, offset, raw)
+
+
+def _pause_before_directory_flock(monkeypatch, thread_name):
+    import fcntl
+
+    paused = threading.Event()
+    release = threading.Event()
+    real_flock = fcntl.flock
+
+    def flock(fd, operation):
+        if (threading.current_thread().name == thread_name and operation == fcntl.LOCK_EX
+                and stat.S_ISDIR(os.fstat(fd).st_mode)):
+            paused.set()
+            if not release.wait(5):
+                raise TimeoutError("activity bind was not released")
+        return real_flock(fd, operation)
+
+    monkeypatch.setattr(live_turn.fcntl, "flock", flock)
+    return paused, release
+
+
+def test_activity_late_same_turn_bind_cannot_replace_newer_revision(tmp_path, monkeypatch):
+    row, offset, raw = _activity_journal_row(tmp_path, "reply")
+    activity, old_summary = _finished_activity(tmp_path, revision=2)
+    paused, release = _pause_before_directory_flock(monkeypatch, "activity-old-bind")
+    errors = []
+    results = []
+
+    def bind_old():
+        try:
+            results.append(activity.bind_assistant_row(row, offset, raw))
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=bind_old, name="activity-old-bind")
+    thread.start()
+    assert paused.wait(5)
+    _publish_newer_same_turn(activity, old_summary, row, offset, raw)
+    before = _read(activity.binding_path)
+    assert before["bindings"][-1]["revision"] == 7
+    release.set()
+    thread.join(5)
+    assert not thread.is_alive() and not errors
+    assert results == [False]
+    assert _read(activity.binding_path) == before
+
+
+def test_activity_late_same_turn_bind_without_overlap_is_stale(tmp_path):
+    row, offset, raw = _activity_journal_row(tmp_path, "reply")
+    activity, old_summary = _finished_activity(tmp_path, revision=2)
+    _publish_newer_same_turn(activity, old_summary, row, offset, raw)
+    before = _read(activity.binding_path)
+    assert before["bindings"][-1]["revision"] == 7
+    assert not activity.bind_assistant_row(row, offset, raw)
+    assert _read(activity.binding_path) == before
+
+
+def test_activity_reused_object_late_bind_preserves_distinct_turn(tmp_path, monkeypatch):
+    old_row, old_offset, old_raw = _activity_journal_row(tmp_path, "old")
+    new_row, new_offset, new_raw = _activity_journal_row(tmp_path, "new")
+    activity, old_summary = _finished_activity(tmp_path, revision=2)
+    paused, release = _pause_before_directory_flock(monkeypatch, "activity-old-turn")
+    errors = []
+    results = []
+
+    def bind_old_turn():
+        try:
+            results.append(activity.bind_assistant_row(old_row, old_offset, old_raw))
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=bind_old_turn, name="activity-old-turn")
+    thread.start()
+    assert paused.wait(5)
+    activity.start()
+    new_summary = activity.finish()
+    assert new_summary["turn_id"] != old_summary["turn_id"]
+    assert activity.bind_assistant_row(new_row, new_offset, new_raw)
+    before = (_read(activity.path), _read(activity.history_path), _read(activity.binding_path))
+    assert [item["detail"]["available"] for item in before[1]["summaries"]] == [False, True]
+    assert [item["turn_id"] for item in before[2]["bindings"]] == [new_summary["turn_id"]]
+    release.set()
+    thread.join(5)
+    assert not thread.is_alive() and not errors
+    assert results == [False]
+    assert (_read(activity.path), _read(activity.history_path), _read(activity.binding_path)) == before
+
+
+def test_activity_lock_swap_after_final_rename_fails_closed(tmp_path, monkeypatch):
+    row, offset, raw = _activity_journal_row(tmp_path, "final")
+    activity = _activity(tmp_path)
+    activity.start()
+    target = tmp_path / "lock-target"
+    target.write_text("keep")
+    real_replace = os.replace
+    replaced = [False]
+
+    def replace(source, destination):
+        if Path(destination) == activity.path and not replaced[0]:
+            replaced[0] = True
+            activity.lock_path.unlink()
+            activity.lock_path.symlink_to(target)
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(live_turn.os, "replace", replace)
+    summary = activity.finish()
+    assert replaced[0]
+    assert summary["detail"]["available"] is False
+    assert activity._final_summary["detail"]["available"] is False
+    assert activity._history_published is False
+    assert _read(activity.path)["detail"]["available"] is False
+    assert not activity.history_path.exists()
+    assert not activity.binding_path.exists()
+    assert target.read_text() == "keep"
+    assert activity.lock_path.is_symlink()
+    assert not activity.bind_assistant_row(row, offset, raw)
+    assert target.read_text() == "keep"
+
+
+def test_activity_cross_instance_same_thread_reentry_returns(tmp_path):
+    import signal
+
+    row, offset, raw = _activity_journal_row(tmp_path, "other")
+    other, _ = _finished_activity(tmp_path)
+    reads = [0]
+    results = []
+
+    def clock():
+        reads[0] += 1
+        if reads[0] == 2:
+            results.append(other.bind_assistant_row(row, offset, raw))
+        return float(reads[0])
+
+    def alarm(_signum, _frame):
+        raise TimeoutError("cross-instance re-entry deadlocked")
+
+    activity = _activity(tmp_path, mono_clock=clock)
+    old = signal.signal(signal.SIGALRM, alarm)
+    signal.alarm(2)
+    try:
+        activity.start()
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
+    assert results == [False]
+    assert not activity._file_lock_state.depth
+    assert not live_turn._ACTIVITY_LOCK_OWNERS
+
+
+def test_activity_bind_fails_closed_for_malformed_persisted_detail(tmp_path):
+    row, offset, raw = _activity_journal_row(tmp_path, "reply")
+    activity, _ = _finished_activity(tmp_path)
+    persisted = _read(activity.path)
+    persisted["detail"] = "invalid"
+    activity.path.write_text(json.dumps(persisted), encoding="utf-8")
+    assert activity.bind_assistant_row(row, offset, raw) is False
+    assert not activity.binding_path.exists()
