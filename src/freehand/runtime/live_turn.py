@@ -1,6 +1,7 @@
 """Atomic, redacted live-turn snapshots. Standard-library-only for Python 3.9 runtime containers."""
 from __future__ import annotations
 
+import collections
 import copy
 import fcntl
 import hashlib
@@ -24,6 +25,7 @@ MAX_TEXT = 24000
 MAX_TOOL_TITLE = 180
 MAX_TOOL_SUMMARY = 240
 MAX_ACTIVE_TOOLS = 64
+MAX_TERMINAL_TOOLS = 256
 MAX_JSON_BYTES = 65536
 MAX_SEQUENCE = 9007199254740991
 WRITE_INTERVAL_S = 0.25
@@ -174,7 +176,7 @@ class LiveTurn:
         self._text = ""
         self._tools: dict[str, dict[str, Any]] = {}
         self._starts: dict[str, float] = {}
-        self._terminal_tools: set[str] = set()
+        self._terminal_tools: collections.OrderedDict[str, None] = collections.OrderedDict()
         self._active_tool: str | None = None
         self._active_started = 0.0
         self._last_write_mono = 0.0
@@ -282,7 +284,7 @@ class LiveTurn:
                 self._text = ""
                 self._tools = {}
                 self._starts = {}
-                self._terminal_tools = set()
+                self._terminal_tools = collections.OrderedDict()
                 self._active_tool = None
                 self._active_started = self._started_at
                 self._published = None
@@ -460,7 +462,10 @@ class LiveTurn:
                 if not changed:
                     return
                 if status in ("completed", "failed", "cancelled"):
-                    self._terminal_tools.add(tool_id)
+                    self._terminal_tools[tool_id] = None
+                    self._terminal_tools.move_to_end(tool_id)
+                    while len(self._terminal_tools) > MAX_TERMINAL_TOOLS:
+                        self._terminal_tools.popitem(last=False)
                 self._dirty = True
                 lifecycle = prior is None or status != (prior or {}).get("status") or active != (
                     (prior or {}).get("status") in ("pending", "in_progress"))
@@ -492,7 +497,7 @@ class LiveTurn:
                 self._request_id = None
                 self._tools = {}
                 self._starts = {}
-                self._terminal_tools = set()
+                self._terminal_tools = collections.OrderedDict()
                 self._dirty = True
                 self._generation += 1
                 self._cancel_timer_locked()
@@ -737,6 +742,9 @@ ACTIVITY_SHOWN_OPS = 32
 ACTIVITY_MAX_JSON_BYTES = 16384
 ACTIVITY_HISTORY = 64
 ACTIVITY_HISTORY_BYTES = 16384
+ACTIVITY_BINDING_SCHEMA = "agents-turn-activity-binding-v1"
+ACTIVITY_MAX_EVICTED = 256
+ACTIVITY_MAX_LATE_TERMINAL = 256
 MAX_PURPOSE_BYTES = 48
 MAX_LABEL_BYTES = 24
 MAX_SUMMARY_BYTES = 80
@@ -847,10 +855,10 @@ class TurnActivity:
                  wall_clock: Callable[[], float] = time.time, mono_clock: Callable[[], float] = time.monotonic) -> None:
         self.session_dir = Path(session_dir).resolve()
         self.session_id = self.session_dir.name if session_id is None else _safe_text(session_id)
-        if not self.session_id or len(self.session_id.encode("utf-8", errors="replace")) > 128:
-            raise ValueError("activity session ID is invalid")
-        if any(ord(char) < 32 or ord(char) == 127 for char in self.session_id):
-            raise ValueError("activity session ID contains control characters")
+        self._activity_enabled = bool(self.session_id) and not any(
+            ord(char) < 32 or ord(char) == 127 for char in self.session_id)
+        if len(self.session_id.encode("utf-8", errors="replace")) > 128:
+            self._activity_enabled = False
         self.path = self.session_dir / ".state" / "activity.json"
         self.history_path = self.session_dir / ".state" / "activity-history.json"
         self.binding_path = self.session_dir / ".state" / "activity-binding.json"
@@ -863,8 +871,9 @@ class TurnActivity:
         self._order: list[str] = []
         self._starts: dict[str, float] = {}
         self._seen: set[str] = set()
-        self._evicted: set[str] = set()
-        self._evicted_open: set[str] = set()
+        self._evicted: collections.OrderedDict[str, None] = collections.OrderedDict()
+        self._evicted_open: collections.OrderedDict[str, None] = collections.OrderedDict()
+        self._late_terminal: collections.OrderedDict[str, str] = collections.OrderedDict()
         self._open: set[str] = set()
         self._total = 0
         self._failed = 0
@@ -961,13 +970,15 @@ class TurnActivity:
         with self._lock:
             if self._started and not self._finished:
                 return self.snapshot()
-            previous_turn = self._turn_id if self._started else (
-                self._history[-1].get("turn_id") if self._history else None)
-            previous_summary = copy.deepcopy(self._final_summary) if self._final_summary else None
-            previous_snapshot = copy.deepcopy(self._final_snapshot) if self._final_snapshot else None
+            if not self._activity_enabled:
+                self._started = True
+                self._disable_locked()
+                return self.snapshot()
             self._turn_id = uuid.uuid4().hex
             self._records, self._order, self._starts = {}, [], {}
-            self._seen, self._evicted, self._evicted_open, self._open = set(), set(), set(), set()
+            self._seen, self._open = set(), set()
+            self._evicted, self._evicted_open = collections.OrderedDict(), collections.OrderedDict()
+            self._late_terminal = collections.OrderedDict()
             self._total = self._failed = self._cancelled = 0
             self._started_wall = _finite(self.wall_clock())
             self._started_mono = _finite(self.mono_clock())
@@ -988,11 +999,10 @@ class TurnActivity:
                 self.last_error = exc
                 self._disable_locked()
                 return self.snapshot()
-            if previous_turn and previous_turn != self._turn_id:
-                try:
-                    self._retire_detail_locked(previous_turn, previous_summary, previous_snapshot)
-                except Exception as exc:  # noqa: BLE001  (history eviction is advisory)
-                    self.last_error = exc
+            try:
+                self._retire_all_history_locked()
+            except Exception as exc:  # noqa: BLE001  (history eviction is advisory)
+                self.last_error = exc
             return self.snapshot()
 
     def _disable_locked(self) -> None:
@@ -1002,8 +1012,9 @@ class TurnActivity:
         self._order = []
         self._starts = {}
         self._seen = set()
-        self._evicted = set()
-        self._evicted_open = set()
+        self._evicted = collections.OrderedDict()
+        self._evicted_open = collections.OrderedDict()
+        self._late_terminal = collections.OrderedDict()
         self._open = set()
         self._history_published = False
 
@@ -1114,6 +1125,8 @@ class TurnActivity:
             if not isinstance(occurrence, str) or not _OPAQUE_ID.fullmatch(occurrence):
                 occurrence = uuid.uuid4().hex
             if occurrence in self._evicted:
+                if occurrence in self._evicted_open:
+                    self.update(occurrence, status=status, result_code=result_code)
                 return occurrence
             if occurrence in self._seen:
                 self.update(occurrence, status=status, result_code=result_code)
@@ -1147,14 +1160,17 @@ class TurnActivity:
                 was_open = dropped in self._open
                 self._open.discard(dropped)
                 self._seen.discard(dropped)
-                self._evicted.add(dropped)
+                self._evicted[dropped] = None
+                self._evicted.move_to_end(dropped)
                 if was_open:
-                    self._evicted_open.add(dropped)
-                if len(self._evicted) > 256:
-                    self._evicted = set(list(self._evicted)[-256:])
-                if len(self._evicted_open) > 256:
-                    self._evicted_open = set(list(self._evicted_open)[-256:])
+                    self._evicted_open[dropped] = None
+                    self._evicted_open.move_to_end(dropped)
+                while len(self._evicted) > ACTIVITY_MAX_EVICTED:
+                    self._evicted.popitem(last=False)
+                while len(self._evicted_open) > ACTIVITY_MAX_EVICTED:
+                    self._evicted_open.popitem(last=False)
             if status in TERMINAL_ACTIVITY_STATUSES:
+                self._late_terminal.pop(occurrence, None)
                 self._complete(occurrence, status, result_code)
             self._revision += 1
             self._updated_wall = max(_finite(self.wall_clock()), self._updated_wall)
@@ -1171,7 +1187,7 @@ class TurnActivity:
                 return
             if occurrence in self._evicted_open:
                 if isinstance(status, str) and status in TERMINAL_ACTIVITY_STATUSES:
-                    self._evicted_open.discard(occurrence)
+                    self._record_evicted_terminal(occurrence, status)
                 return
             if occurrence not in self._records or occurrence not in self._open:
                 return
@@ -1192,6 +1208,26 @@ class TurnActivity:
             except Exception as exc:  # noqa: BLE001
                 self.last_error = exc
                 self._disable_locked()
+
+    def _record_evicted_terminal(self, occurrence: str, status: str) -> None:
+        if occurrence in self._late_terminal:
+            return
+        self._evicted_open.pop(occurrence, None)
+        if status == "failed":
+            self._failed += 1
+        elif status == "cancelled":
+            self._cancelled += 1
+        self._late_terminal[occurrence] = status
+        self._late_terminal.move_to_end(occurrence)
+        while len(self._late_terminal) > ACTIVITY_MAX_LATE_TERMINAL:
+            self._late_terminal.popitem(last=False)
+        self._revision += 1
+        self._updated_wall = max(_finite(self.wall_clock()), self._updated_wall)
+        try:
+            self._write_locked()
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = exc
+            self._disable_locked()
 
     def finish(self, state: str = "final") -> dict[str, Any]:
         with self._lock:
@@ -1271,6 +1307,21 @@ class TurnActivity:
             snapshot["detail"] = {"available": False, "revision": snapshot.get("revision")}
         self._with_file_lock(lambda: self._retire_history_locked(turn_id))
 
+    def _retire_all_history_locked(self) -> None:
+        def retire() -> None:
+            history = self._read_history(strict=True)
+            changed = False
+            for index, item in enumerate(history):
+                if item.get("detail", {}).get("available") is True:
+                    item = dict(item)
+                    item["detail"] = {"available": False, "revision": item["revision"]}
+                    history[index] = item
+                    changed = True
+            if changed:
+                self._write_history_entries_locked(history)
+
+        self._with_file_lock(retire)
+
     def _retire_history_locked(self, turn_id: str) -> None:
         history = self._read_history(strict=True)
         changed = False
@@ -1294,6 +1345,42 @@ class TurnActivity:
                 if fcntl is not None:
                     fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
+    @staticmethod
+    def _valid_binding(value: Any) -> bool:
+        if not isinstance(value, dict) or set(value) != {"turn_id", "revision", "journal"}:
+            return False
+        if not isinstance(value["turn_id"], str) or not _OPAQUE_ID.fullmatch(value["turn_id"]):
+            return False
+        if type(value["revision"]) is not int or value["revision"] < 1:
+            return False
+        journal = value["journal"]
+        if not isinstance(journal, dict) or set(journal) != {"kind", "turn", "ts", "offset", "sha256"}:
+            return False
+        if journal["kind"] != "assistant" or type(journal["turn"]) is not int or journal["turn"] < 0:
+            return False
+        if type(journal["ts"]) not in (int, float) or not math.isfinite(journal["ts"]):
+            return False
+        if type(journal["offset"]) is not int or journal["offset"] < 0:
+            return False
+        return isinstance(journal["sha256"], str) and len(journal["sha256"]) == 64 \
+            and all(char in "0123456789abcdef" for char in journal["sha256"])
+
+    def _read_bindings(self) -> list[dict[str, Any]]:
+        try:
+            info = self.binding_path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or not self._safe_read_path(self.binding_path)
+                    or info.st_size > ACTIVITY_HISTORY_BYTES):
+                return []
+            value = json.loads(self.binding_path.read_text(encoding="utf-8"))
+            bindings = value.get("bindings") if isinstance(value, dict) else None
+            if (not isinstance(value, dict) or set(value) != {"schema", "bindings"}
+                    or value.get("schema") != ACTIVITY_BINDING_SCHEMA or not isinstance(bindings, list)
+                    or any(not self._valid_binding(item) for item in bindings)):
+                return []
+            return bindings[-32:]
+        except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+            return []
+
     def bind_assistant_row(self, row: dict[str, Any], offset: int, raw_line: bytes) -> None:
         """Bind a frozen final summary to one exact append-only assistant journal row."""
         summary = self._final_summary
@@ -1306,20 +1393,21 @@ class TurnActivity:
                               "offset": offset, "sha256": digest}}
 
         def write() -> None:
-            bindings = []
             try:
-                current = json.loads(self.binding_path.read_text(encoding="utf-8"))
-                if isinstance(current, dict) and isinstance(current.get("bindings"), list):
-                    bindings = [item for item in current["bindings"] if isinstance(item, dict)
-                                and isinstance(item.get("turn_id"), str) and item.get("turn_id") != self._turn_id]
-            except (OSError, ValueError, TypeError, UnicodeError):
-                pass
+                with open(self.session_dir / "log" / "journal.jsonl", "rb") as journal:
+                    journal.seek(offset)
+                    if journal.read(len(raw_line)) != raw_line \
+                            or hashlib.sha256(raw_line).hexdigest() != digest:
+                        return
+            except OSError:
+                return
+            bindings = [item for item in self._read_bindings() if item["turn_id"] != self._turn_id]
             bindings.append(record)
             bindings = bindings[-32:]
-            payload = _activity_json({"schema": "agents-turn-activity-binding-v1", "bindings": bindings})
+            payload = _activity_json({"schema": ACTIVITY_BINDING_SCHEMA, "bindings": bindings})
             while len(payload) > ACTIVITY_HISTORY_BYTES and bindings:
                 bindings.pop(0)
-                payload = _activity_json({"schema": "agents-turn-activity-binding-v1", "bindings": bindings})
+                payload = _activity_json({"schema": ACTIVITY_BINDING_SCHEMA, "bindings": bindings})
             _atomic_activity_write(self.binding_path, payload)
 
         self._with_file_lock(write)
@@ -1328,7 +1416,17 @@ class TurnActivity:
         def append() -> None:
             history = self._read_history(strict=True)
             history = [item for item in history if item.get("turn_id") != summary["turn_id"]]
-            history.append(summary)
-            self._write_history_entries_locked(history)
+            reconciled = []
+            for item in history:
+                if item.get("detail", {}).get("available") is True:
+                    item = dict(item)
+                    item["detail"] = {"available": False, "revision": item["revision"]}
+                reconciled.append(item)
+            current = dict(summary)
+            current["detail"] = {"available": True, "revision": current["revision"]}
+            reconciled.append(current)
+            self._write_history_entries_locked(reconciled)
+            self._final_summary = copy.deepcopy(current)
+            self._final_snapshot["detail"] = dict(current["detail"])
 
         self._with_file_lock(append)
