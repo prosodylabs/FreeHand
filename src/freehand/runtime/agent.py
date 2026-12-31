@@ -792,11 +792,17 @@ class Agent:
         self.request_ends: list[int] = []               # message counts of the last requests (Claude cache points)
         self.observer: Callable[[str, dict[str, Any]], Any] | None = None   # a display: model calls, tools, edits, logs
         self.live_turn = _live_turn.LiveTurn(root)
+        self.turn_activity = _live_turn.TurnActivity(root)
+        self._activity_candidate: dict[str, Any] | None = None
+        self._activity_final_candidate: dict[str, Any] | None = None
+        self._activity_final_candidate_offset = 0
+        self._activity_final_candidate_raw = b""
         self._live_text = ""
         self._live_request_id: str | None = None
         self._live_turn_active = False
         self._live_native_seq = 0
         self._live_native_calls: dict[str, list[str]] = {}
+        self._turn_outcome = "final"
         # Live output is isolated by logical request while a turn can have several ACP responses.
         self._live_text_by_request: dict[str, str] = {}
         self._live_stream_request_id: str | None = None
@@ -850,6 +856,11 @@ class Agent:
                 self._live_text = ""
                 self._live_native_seq = 0
                 self._live_native_calls = {}
+                try:
+                    self.turn_activity.start()
+                except Exception as exc:  # noqa: BLE001  (activity is advisory)
+                    self.turn_activity.last_error = exc
+                    self.turn_activity._disable_locked()
                 self._acp_journaled_tools = set()
                 self._acp_legacy_journaled_tools = set()
                 self.live_turn.start(self._live_request_id)
@@ -879,14 +890,25 @@ class Agent:
             name = str(data.get("name") or "tool")
             if kind == "tool_start":
                 self._live_native_seq += 1
-                key = f"native:{name}:{self._live_native_seq}"
+                key = uuid.uuid4().hex
                 self._live_native_calls.setdefault(name, []).append(key)
+                command = data.get("args", {}).get("command") if name == "bash" and isinstance(data.get("args"), dict) else None
+                self._activity_operation(key, name, command)
+                preview_status = "in_progress"
             else:
                 calls = self._live_native_calls.get(name) or []
-                key = calls.pop(0) if calls else f"native:{name}:unknown"
+                if not calls:
+                    return
+                key = calls.pop(0)
+                activity_status = data.get("status", "completed")
+                if activity_status == "interrupted":
+                    activity_status = "cancelled"
+                elif activity_status not in ("completed", "failed", "cancelled"):
+                    activity_status = "unknown"
+                self._activity_update(key, activity_status, data.get("result_code"))
+                preview_status = "failed" if activity_status == "unknown" else activity_status
             tool_kind = "execute" if name == "bash" else _live_turn._kind(name)
-            self.live_turn.tool(key, {"tool_kind": tool_kind,
-                                       "status": "in_progress" if kind == "tool_start" else "completed"})
+            self.live_turn.tool(key, {"tool_kind": tool_kind, "status": preview_status})
         elif kind in ("retry", "compaction_start", "transport_fallback"):
             if not data.get("preserve_output"):
                 self._reset_live_output()
@@ -928,6 +950,17 @@ class Agent:
         except Exception:  # noqa: BLE001  (preview cleanup is advisory and must not mask a turn result)
             pass
         finally:
+            try:
+                activity_summary = self.turn_activity.finish(self._turn_outcome)
+                if self._turn_outcome == "final" and self._activity_final_candidate is not None:
+                    self.turn_activity.bind_assistant_row(
+                        self._activity_final_candidate, self._activity_final_candidate_offset,
+                        self._activity_final_candidate_raw, turn_id=activity_summary.get("turn_id"),
+                        revision=activity_summary.get("revision"))
+                self._activity_candidate = None
+                self._activity_final_candidate = None
+            except Exception:  # noqa: BLE001  (private activity cannot mask a turn result)
+                pass
             self._live_turn_active = False
             self._live_text = ""
             self._live_text_by_request = {}
@@ -935,6 +968,10 @@ class Agent:
             self._live_request_id = None
             self._live_native_calls = {}
             self._live_native_seq = 0
+            if self._neon_client is not None:
+                self._neon_client.reset_turn_matching()
+            self._activity_candidate = None
+            self._activity_final_candidate = None
 
     # ---- control from another thread (interactive UI) ------------------------------------------------------------ #
     def notify_route(self) -> None:
@@ -1068,8 +1105,30 @@ class Agent:
 
     def journal(self, kind: str, **fields: Any) -> None:
         rec = {"ts": round(now(), 3), "turn": self.meta["turn"], "kind": kind, **fields}
-        with open(self.log_dir / "journal.jsonl", "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False).encode("utf-8", errors="replace").decode("utf-8") + "\n")
+        line = (json.dumps(rec, ensure_ascii=False).encode("utf-8", errors="replace").decode("utf-8") + "\n").encode(
+            "utf-8", errors="replace")
+        journal_fd = _live_turn._open_session_regular(
+            self.h.resolve(), ("log", "journal.jsonl"), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+        with _live_turn._fdopen_checked(journal_fd, "a+b") as f:
+            if fcntl is not None:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            try:
+                f.write(line)
+                f.flush()
+                # Serialize offset capture with other Freehand writers; O_APPEND alone cannot do so.
+                offset = os.lseek(f.fileno(), 0, os.SEEK_CUR) - len(line)
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        if kind == "assistant":
+            self._activity_candidate = rec
+            self._activity_candidate_offset = offset
+            self._activity_candidate_raw = line
+
+    def _mark_activity_final_reply(self) -> None:
+        self._activity_final_candidate = self._activity_candidate
+        self._activity_final_candidate_offset = self._activity_candidate_offset
+        self._activity_final_candidate_raw = self._activity_candidate_raw
 
     def load_config(self) -> None:
         p = self.h / "config.json"
@@ -1853,7 +1912,20 @@ class Agent:
     def out_path(self, k: int) -> Path:
         return self.out_dir / f"t{self.meta['turn']:03d}_c{k}.txt"
 
+    def _activity_operation(self, occurrence: str, name: str, command: Any) -> None:
+        try:
+            self.turn_activity.operation(occurrence, "execute" if name == "bash" else name, command=command)
+        except Exception:  # noqa: BLE001  (activity must never stop execution)
+            pass
+
+    def _activity_update(self, occurrence: str, status: str, result_code: Any = None) -> None:
+        try:
+            self.turn_activity.update(occurrence, status=status, result_code=result_code)
+        except Exception:  # noqa: BLE001
+            pass
+
     def tool_bash(self, args: dict[str, Any], k: int) -> str:
+        self._last_bash_rc = None
         gate = self.tools_gate
         while gate is not None and not gate.wait(0.2):   # no command before the snapshot it could be undone to
             self._check_cancel()
@@ -1911,8 +1983,9 @@ class Agent:
             finally:
                 with self._cancel_lock:
                     self._proc = None
-        self._check_cancel()                   # cancel() killed it: the turn ends, the output is not shown to the model
         dur = now() - t1
+        self._last_bash_rc = rc if type(rc) is int else None
+        self._check_cancel()                   # cancel() killed it: the turn ends, the output is not shown to the model
         if self.post_bash_hook:
             try:
                 self.post_bash_hook(cmd, rc, dur)
@@ -2086,6 +2159,7 @@ class Agent:
     def run(self) -> int:
         """Headless: work on task.md until the model replies without a tool call or a stop condition is reached."""
         with self._session_lock():
+            self._turn_outcome = "interrupted"
             resumed = self.start()
             if not resumed:
                 tf = self.h / "task.md"
@@ -2097,8 +2171,23 @@ class Agent:
             else:
                 self.log(f"resumed at turn {self.meta['turn']} ({len(self.items)} items)")
             try:
-                status, summary = self.run_turn(interactive=False)
-                self.finish(status, summary)
+                try:
+                    status, summary = self.run_turn(interactive=False)
+                    self._turn_outcome = "final" if status in ("replied", "done") else "failed"
+                except KeyboardInterrupt:
+                    self._turn_outcome = "interrupted"
+                    raise
+                except Cancelled:
+                    self._turn_outcome = "cancelled"
+                    raise
+                except BaseException:
+                    self._turn_outcome = "failed"
+                    raise
+                try:
+                    self.finish(status, summary)
+                except BaseException:
+                    self._turn_outcome = "failed"
+                    raise
                 return 1 if status in ("error", "stopped_usage_limit") else 0
             finally:
                 self.finish_live_turn()
@@ -2135,6 +2224,7 @@ class Agent:
         with self._session_lock():
             self._submit_chat_ids = []
             self._live_request_id = request_id
+            self._turn_outcome = "interrupted"
             try:
                 try:
                     self.sync()
@@ -2152,19 +2242,28 @@ class Agent:
                     self.save_transcript()
                     status, summary = self.run_turn(interactive=True)
                 except (Cancelled, KeyboardInterrupt):
+                    self._turn_outcome = "interrupted" if isinstance(sys.exc_info()[1], KeyboardInterrupt) else "cancelled"
                     # Saved while the session lock is held: a later process must not be overwritten by this cleanup.
                     (on_cancel or self.interrupted)()
                     raise
+                except BaseException:
+                    self._turn_outcome = "failed"
+                    raise
+                self._turn_outcome = "final" if status in ("replied", "done") else "failed"
                 self.meta["status"] = "idle" if status in ("replied", "done") else status
                 self.meta["finish_summary"] = None if status in ("replied", "done") else summary
-                if status in ("replied", "done"):
-                    chat_ids = ([request_id] if request_id else []) + self._submit_chat_ids
-                    for chat_id in dict.fromkeys(chat_ids):
-                        self.journal("chat_committed", requestId=chat_id)
-                        self.observe("chat_committed", request_id=chat_id)
-                if status == "error":
-                    self.journal("turn_end", status=status, summary=summary)
-                self.save_meta()
+                try:
+                    if status in ("replied", "done"):
+                        chat_ids = ([request_id] if request_id else []) + self._submit_chat_ids
+                        for chat_id in dict.fromkeys(chat_ids):
+                            self.journal("chat_committed", requestId=chat_id)
+                            self.observe("chat_committed", request_id=chat_id)
+                    if status == "error":
+                        self.journal("turn_end", status=status, summary=summary)
+                    self.save_meta()
+                except BaseException:
+                    self._turn_outcome = "failed"
+                    raise
                 return status, summary
             finally:
                 self._submit_chat_ids = []
@@ -2229,6 +2328,18 @@ class Agent:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
         condition is reached."""
+        # Start the private activity record at the user-turn boundary, even when a stop condition
+        # prevents the first model call. The model_call observer is idempotent for the same turn.
+        if self._neon_client is not None:
+            reset = getattr(self._neon_client, "reset_turn_matching", None)
+            if callable(reset):
+                reset()
+        try:
+            self.turn_activity.start()
+        except Exception as exc:  # noqa: BLE001  (activity is advisory and must not block execution)
+            self.turn_activity.last_error = exc
+            self.turn_activity._disable_locked()
+        self._activity_final_candidate = None
         self.agy_home = None
         self.agy_plan = []
         self.paid_turn_usd = None
@@ -2276,6 +2387,7 @@ class Agent:
             except _subs.AntigravityError as exc:
                 return "error", str(exc)
             if reply is not None:
+                self._mark_activity_final_reply()
                 if self.cfg.get("agy_transport") == "print":
                     self._on_stream("response.output_text.delta", {"delta": reply})
                 self._on_stream("response.completed", {})
@@ -2467,19 +2579,36 @@ class Agent:
                 # output: where a bash command's output is being written, for a display to show it as it comes
                 self.observe("tool_start", name=name, args=args,
                              output=str(self.out_path(k)) if name == "bash" and result is None else None)
-                if result is None:
+                native_calls = self._live_native_calls.get(name) or []
+                occurrence = native_calls[0] if native_calls else uuid.uuid4().hex
+                activity_status = "completed"
+                activity_code = None
+                if result is not None:
+                    activity_status = "failed"
+                elif name != "bash":
+                    result = f"unknown tool {name}"
+                    activity_status = "failed"
+                else:
                     try:
-                        if name == "bash":
-                            result = self.tool_bash(args, k)
+                        result = self.tool_bash(args, k)
+                        activity_code = getattr(self, "_last_bash_rc", None)
+                        if type(activity_code) is not int:
+                            activity_status = "unknown"
                         else:
-                            result = f"unknown tool {name}"
+                            activity_status = "failed" if activity_code != 0 else "completed"
                     except Cancelled:
+                        self._activity_update(occurrence, "cancelled", getattr(self, "_last_bash_rc", None))
+                        raise
+                    except KeyboardInterrupt:
+                        self._activity_update(occurrence, "interrupted", getattr(self, "_last_bash_rc", None))
                         raise
                     except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
                         result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
+                        activity_status = "failed"
                         self.journal("tool_error", tool=name, error=result[:3000])
                 self.items.append(self.provider.tool_result(call.get("call_id"), result))
-                self.observe("tool_end", name=name, args=args, result=result)
+                self.observe("tool_end", name=name, args=args, result=result, status=activity_status,
+                             result_code=activity_code)
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
             self.flush_notes()                                 # so transcript.json is exactly what the next call sends
             if self.cfg.get("status_line", True):
@@ -2492,6 +2621,8 @@ class Agent:
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
             # A reply cut off by the output limit is not the model's decision to stop: it gets another call.
             if not calls and resp.get("status") != "incomplete":
+                if reply:
+                    self._mark_activity_final_reply()
                 return ("replied" if interactive else "done"), reply
 
 

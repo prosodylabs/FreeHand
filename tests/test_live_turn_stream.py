@@ -264,7 +264,8 @@ def test_acp_prompt_publishes_tool_metadata_and_journals_once(tmp_path, monkeypa
     assert data["tool_summary"] == "Read 1 file"
     journal = [json.loads(line) for line in (tmp_path / "log" / "journal.jsonl").read_text().splitlines()]
     tools = [entry for entry in journal if entry["kind"] == "agy_tool"]
-    assert len(tools) == 1 and tools[0]["id"].endswith(":call-1") and tools[0]["status"] == "completed"
+    assert len(tools) == 1 and tools[0]["status"] == "completed"
+    assert len(tools[0]["id"]) == 32 and tools[0]["id"] != "call-1"
     assert "raw private output" not in json.dumps(tools)
     agent.finish_live_turn()
 

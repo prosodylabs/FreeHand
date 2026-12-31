@@ -460,7 +460,10 @@ def test_acp_streams_preserves_home_reuses_worker_across_effort_and_hands_off(ne
     assert any(k == "stream" and d["event"] == "response.reasoning_summary_text.delta" for k, d in events)
     assert any(k == "agy_plan" and len(d["entries"]) == 2 for k, d in events)
     tools = [d for k, d in events if k == "agy_tool"]
-    assert [d["id"] for d in tools] == ["one", "two", "three", "one"]
+    assert len(tools) == 4 and len({d["id"] for d in tools}) == 3
+    assert [d["title"] for d in tools] == ["Read a file", "Edit file", "Run checks", "Read a file"]
+    assert all(len(d["id"]) == 32 and d["id"] not in {"one", "two", "three"} for d in tools)
+    assert tools[0]["id"] == tools[3]["id"]
     assert tools[1]["paths"] == ["test.py"] and tools[1]["tool_kind"] == "edit" and "+new = 2" in tools[1]["diff"]
     assert tools[2]["tool_kind"] == "execute" and tools[2]["command"] == "pytest -q"
     assert tools[3]["output"] == "file output" and tools[3]["title"] == "Read a file"
