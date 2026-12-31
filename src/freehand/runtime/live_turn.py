@@ -5,10 +5,12 @@ import json
 import math
 import os
 import re
+import shlex
 import stat
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -169,6 +171,7 @@ class LiveTurn:
         self._text = ""
         self._tools: dict[str, dict[str, Any]] = {}
         self._starts: dict[str, float] = {}
+        self._terminal_tools: set[str] = set()
         self._active_tool: str | None = None
         self._active_started = 0.0
         self._last_write_mono = 0.0
@@ -276,6 +279,7 @@ class LiveTurn:
                 self._text = ""
                 self._tools = {}
                 self._starts = {}
+                self._terminal_tools = set()
                 self._active_tool = None
                 self._active_started = self._started_at
                 self._published = None
@@ -411,6 +415,9 @@ class LiveTurn:
                 if not self._active:
                     return
                 prior = self._tools.get(tool_id)
+                if tool_id in self._terminal_tools or (
+                        prior and prior.get("status") in ("completed", "failed", "cancelled")):
+                    return
                 kind = _kind(data.get("tool_kind"), prior.get("tool_kind", "other") if prior else "other")
                 title = _TOOL_LABELS.get(kind, _TOOL_LABELS["other"])
                 # Trusted display metadata may refine a fixed label, but rawInput.description is never used here.
@@ -449,6 +456,8 @@ class LiveTurn:
                     changed = True
                 if not changed:
                     return
+                if status in ("completed", "failed", "cancelled"):
+                    self._terminal_tools.add(tool_id)
                 self._dirty = True
                 lifecycle = prior is None or status != (prior or {}).get("status") or active != (
                     (prior or {}).get("status") in ("pending", "in_progress"))
@@ -480,6 +489,7 @@ class LiveTurn:
                 self._request_id = None
                 self._tools = {}
                 self._starts = {}
+                self._terminal_tools = set()
                 self._dirty = True
                 self._generation += 1
                 self._cancel_timer_locked()
@@ -714,3 +724,426 @@ class LiveTurn:
                 os.fsync(stream.fileno())
         except OSError:
             pass
+
+
+ACTIVITY_SCHEMA = "agents-turn-activity-v1"
+ACTIVITY_SUMMARY_SCHEMA = "agents-turn-activity-summary-v1"
+ACTIVITY_HISTORY_SCHEMA = "agents-turn-activity-history-v1"
+ACTIVITY_MAX_OPS = 64
+ACTIVITY_SHOWN_OPS = 32
+ACTIVITY_MAX_JSON_BYTES = 16384
+ACTIVITY_HISTORY = 64
+ACTIVITY_HISTORY_BYTES = 16384
+MAX_PURPOSE_BYTES = 48
+MAX_LABEL_BYTES = 24
+MAX_SUMMARY_BYTES = 80
+ACTIVITY_STATUSES = frozenset({"pending", "running", "completed", "failed", "cancelled", "interrupted", "unknown"})
+TERMINAL_ACTIVITY_STATUSES = frozenset({"completed", "failed", "cancelled", "interrupted", "unknown"})
+_ACTIVITY_PURPOSES = frozenset({
+    "Working", "Using tool", "Reading files", "Editing files", "Running command", "Running tests",
+})
+_SHELL_OPERATORS = re.compile(r"(?:&&|\|\||[;|&`<>{}]|\$\(|\$\{|>>?|<|\n|\r)")
+_SHELL_EXPANSION = re.compile(r"(?:\$\w|\$\(|\$\{|`|[?*~])")
+_SAFE_WORD = re.compile(r"^[A-Za-z0-9_.=/+-]+$")
+_OPAQUE_ID = re.compile(r"^[0-9a-f]{32}$")
+_SUMMARY_TEXT = re.compile(
+    r"(?:[0-9]+ operations? · [0-9]+s|Failed|Cancelled|Interrupted|Working)"
+    r"(?: · [0-9]+ (?:failed|cancelled|interrupted))*"
+)
+
+
+def _utf8_trim(value: str, limit: int) -> str:
+    encoded = value.encode("utf-8", errors="replace")
+    return value if len(encoded) <= limit else encoded[:limit].decode("utf-8", errors="ignore")
+
+
+def classify_command(command: Any) -> tuple[str, str | None, str]:
+    """Classify a small command grammar without retaining arguments or paths."""
+    if not isinstance(command, str) or not command or len(command.encode("utf-8", errors="replace")) > 4096:
+        return "bash", None, "Running command"
+    if _SHELL_OPERATORS.search(command) or _SHELL_EXPANSION.search(command):
+        return "bash", None, "Running command"
+    try:
+        words = shlex.split(command, posix=True)
+    except (ValueError, TypeError):
+        return "bash", None, "Running command"
+    if not words or any(not _SAFE_WORD.fullmatch(word) for word in words):
+        return "bash", None, "Running command"
+    if len(words) == 2 and words[0] == "git" and words[1] in ("status", "diff"):
+        return "git", words[1], "Running command"
+    if words[0] in ("pytest", "py.test") and all(
+            word in ("-q", "--quiet", "-x", "--exitfirst") for word in words[1:]):
+        return "pytest", None, "Running tests"
+    if ((len(words) == 2 and words[0] in ("python", "python3", "py") and words[1] == "unittest")
+            or (len(words) == 3 and words[0] in ("python", "python3", "py")
+                and words[1:] == ["-m", "unittest"])):
+        return "python", "unittest", "Running tests"
+    if len(words) == 2 and words[0] == "cargo" and words[1] in ("test", "check", "build"):
+        return "cargo", words[1], "Running tests" if words[1] == "test" else "Running command"
+    return "bash", None, "Running command"
+
+
+def classify_tool(tool_kind: Any, command: Any = None) -> tuple[str, str | None, str]:
+    kind = _kind(tool_kind) if isinstance(tool_kind, str) else "other"
+    if kind == "execute" and isinstance(command, str) and command:
+        return classify_command(command)
+    if kind in ("read", "search", "fetch"):
+        return "read", None, "Reading files"
+    if kind in ("edit", "delete", "move"):
+        return "edit", None, "Editing files"
+    if kind == "execute":
+        return "bash", None, "Running command"
+    if kind == "think":
+        return "think", None, "Working"
+    return "tool", None, "Using tool"
+
+
+def _activity_json(data: dict[str, Any]) -> bytes:
+    return (json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def _atomic_activity_write(path: Path, payload: bytes) -> None:
+    directory = path.parent
+    if directory.is_symlink() or path.is_symlink():
+        raise OSError("unsafe activity state path")
+    directory.mkdir(parents=True, exist_ok=True)
+    if directory.is_symlink() or not directory.is_dir() or path.is_symlink():
+        raise OSError("unsafe activity state path")
+    fd, temporary = tempfile.mkstemp(prefix=".activity.", suffix=".tmp", dir=str(directory))
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        else:
+            os.chmod(temporary, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            fd = -1
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if path.is_symlink():
+            raise OSError("activity state path became a symlink")
+        os.replace(temporary, path)
+        temporary = ""
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
+            raise OSError("unsafe activity state permissions")
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if temporary:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
+class TurnActivity:
+    """Private bounded display activity; provider payloads never enter its records or files."""
+
+    def __init__(self, session_dir: Path, session_id: str | None = None,
+                 wall_clock: Callable[[], float] = time.time, mono_clock: Callable[[], float] = time.monotonic) -> None:
+        self.session_dir = Path(session_dir).resolve()
+        self.session_id = self.session_dir.name if session_id is None else _safe_text(session_id)
+        if not self.session_id or len(self.session_id.encode("utf-8", errors="replace")) > 128:
+            raise ValueError("activity session ID is invalid")
+        if any(ord(char) < 32 or ord(char) == 127 for char in self.session_id):
+            raise ValueError("activity session ID contains control characters")
+        self.path = self.session_dir / ".state" / "activity.json"
+        self.history_path = self.session_dir / ".state" / "activity-history.json"
+        self.wall_clock = wall_clock
+        self.mono_clock = mono_clock
+        self._lock = threading.RLock()
+        self._turn_id = uuid.uuid4().hex
+        self._records: dict[str, dict[str, Any]] = {}
+        self._order: list[str] = []
+        self._starts: dict[str, float] = {}
+        self._seen: set[str] = set()
+        self._open: set[str] = set()
+        self._dropped_open = 0
+        self._total = 0
+        self._failed = 0
+        self._cancelled = 0
+        self._started_wall = 0.0
+        self._started_mono = 0.0
+        self._last_turn_elapsed_ms = 0
+        self._last_operation_elapsed: dict[str, int] = {}
+        self._snapshot_mono: float | None = None
+        self._updated_wall = 0.0
+        self._revision = 0
+        self._state = "running"
+        self._started = False
+        self._finished = False
+        self._history: list[dict[str, Any]] = []
+        self._load_history()
+        self.last_error: Exception | None = None
+
+    def _load_history(self) -> None:
+        try:
+            info = self.history_path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or self.history_path.is_symlink()
+                    or info.st_size > ACTIVITY_HISTORY_BYTES):
+                return
+            value = json.loads(self.history_path.read_text(encoding="utf-8"))
+            summaries = value.get("summaries") if isinstance(value, dict) else None
+            if (not isinstance(value, dict) or value.get("schema") != ACTIVITY_HISTORY_SCHEMA
+                    or not isinstance(summaries, list)):
+                return
+            self._history = [item for item in summaries[-ACTIVITY_HISTORY:] if self._valid_summary(item)]
+        except (OSError, ValueError, TypeError, UnicodeError):
+            self._history = []
+
+    @staticmethod
+    def _valid_summary(value: Any) -> bool:
+        if not isinstance(value, dict) or set(value) != {
+                "schema", "turn_id", "revision", "state", "summary", "counts", "detail"}:
+            return False
+        if value["schema"] != ACTIVITY_SUMMARY_SCHEMA or value["state"] not in {
+                "running", "final", "failed", "cancelled", "interrupted", "unknown"}:
+            return False
+        if not isinstance(value["turn_id"], str) or not _OPAQUE_ID.fullmatch(value["turn_id"]):
+            return False
+        if type(value["revision"]) is not int or value["revision"] < 1:
+            return False
+        summary = value["summary"]
+        if (not isinstance(summary, str) or len(summary.encode("utf-8", errors="replace")) > MAX_SUMMARY_BYTES
+                or not _SUMMARY_TEXT.fullmatch(summary)):
+            return False
+        counts = value["counts"]
+        if not isinstance(counts, dict) or set(counts) != {
+                "total", "shown", "failed", "cancelled", "truncated"}:
+            return False
+        if any(type(counts[key]) is not int or counts[key] < 0 for key in
+               ("total", "shown", "failed", "cancelled")):
+            return False
+        if type(counts["truncated"]) is not bool:
+            return False
+        if counts["shown"] > ACTIVITY_SHOWN_OPS or counts["shown"] > counts["total"]:
+            return False
+        if counts["failed"] + counts["cancelled"] > counts["total"]:
+            return False
+        if counts["truncated"] != (counts["total"] > counts["shown"]):
+            return False
+        return value["detail"] == {"available": True, "revision": value["revision"]}
+
+    def start(self) -> dict[str, Any]:
+        with self._lock:
+            if self._started and not self._finished:
+                return self.snapshot()
+            self._turn_id = uuid.uuid4().hex
+            self._records, self._order, self._starts, self._seen, self._open = {}, [], {}, set(), set()
+            self._dropped_open = 0
+            self._total = self._failed = self._cancelled = 0
+            self._started_wall = _finite(self.wall_clock())
+            self._started_mono = _finite(self.mono_clock())
+            self._last_turn_elapsed_ms = 0
+            self._last_operation_elapsed = {}
+            self._updated_wall = self._started_wall
+            self._revision += 1
+            self._state = "running"
+            self._started = True
+            self._finished = False
+            self._write_locked()
+            return self.snapshot()
+
+    def _ensure_started(self) -> None:
+        if not self._started:
+            self.start()
+
+    def _elapsed_ms(self, occurrence: str | None = None, now: float | None = None) -> int:
+        if now is None:
+            now = self._snapshot_mono if self._snapshot_mono is not None else _finite(self.mono_clock())
+        start = self._starts.get(occurrence, self._started_mono) if occurrence else self._started_mono
+        elapsed = max(0, int((now - start) * 1000)) if now >= start else 0
+        elapsed = min(elapsed, 2**63 - 1)
+        if occurrence is None:
+            self._last_turn_elapsed_ms = max(self._last_turn_elapsed_ms, elapsed)
+            return self._last_turn_elapsed_ms
+        previous = self._last_operation_elapsed.get(occurrence, 0)
+        self._last_operation_elapsed[occurrence] = max(previous, elapsed)
+        return self._last_operation_elapsed[occurrence]
+
+    def _counts(self, shown: int) -> dict[str, Any]:
+        return {"total": self._total, "shown": shown, "failed": self._failed,
+                "cancelled": self._cancelled, "truncated": self._total > shown}
+
+    def _summary_text(self, state: str | None = None, now: float | None = None) -> str:
+        state = state or self._state
+        if state in ("failed", "cancelled", "interrupted"):
+            return state.capitalize()
+        noun = "operation" if self._total == 1 else "operations"
+        base = f"{self._total} {noun} · {self._elapsed_ms(now=now) // 1000}s"
+        candidates = [base]
+        if self._failed:
+            candidates.append(f"{base} · {self._failed} failed")
+        if self._cancelled:
+            candidates.append(f"{base} · {self._cancelled} cancelled")
+        for candidate in reversed(candidates):
+            if (len(candidate.encode("utf-8", errors="replace")) <= MAX_SUMMARY_BYTES
+                    and _SUMMARY_TEXT.fullmatch(candidate)):
+                return candidate
+        return "Working"
+
+    def _snapshot_locked(self) -> dict[str, Any]:
+        previous_snapshot_mono = self._snapshot_mono
+        self._snapshot_mono = _finite(self.mono_clock())
+        try:
+            return self._snapshot_locked_at(self._snapshot_mono)
+        finally:
+            self._snapshot_mono = previous_snapshot_mono
+
+    def _snapshot_locked_at(self, now: float) -> dict[str, Any]:
+        ops = []
+        for occurrence in self._order[-ACTIVITY_SHOWN_OPS:]:
+            item = self._records[occurrence]
+            duration = (self._elapsed_ms(occurrence, now) if item["status"] in ("pending", "running")
+                        else item["duration_ms"])
+            ops.append({"call_id": occurrence, "verb": item["verb"], "subcommand": item["subcommand"],
+                        "purpose": item["purpose"], "status": item["status"], "duration_ms": duration,
+                        "result_code": item["result_code"]})
+        data = {"schema": ACTIVITY_SCHEMA, "session_id": self.session_id, "turn_id": self._turn_id,
+                "revision": self._revision, "started_at": self._started_wall, "updated_at": self._updated_wall,
+                "state": self._state, "summary": self._summary_text(now=now), "ops": ops,
+                "counts": self._counts(len(ops)), "detail": {"available": True, "revision": self._revision}}
+        while len(_activity_json(data)) > ACTIVITY_MAX_JSON_BYTES and data["ops"]:
+            data["ops"].pop(0)
+            data["counts"]["shown"] = len(data["ops"])
+            data["counts"]["truncated"] = data["counts"]["total"] > len(data["ops"])
+        if len(_activity_json(data)) > ACTIVITY_MAX_JSON_BYTES:
+            data.update(session_id="unknown", ops=[], summary="Working")
+            data["counts"] = self._counts(0)
+        return data
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return self._snapshot_locked()
+
+    def _write_locked(self) -> None:
+        payload = _activity_json(self._snapshot_locked())
+        if len(payload) > ACTIVITY_MAX_JSON_BYTES:
+            raise ValueError("activity snapshot exceeded its byte budget")
+        _atomic_activity_write(self.path, payload)
+
+    def _complete(self, occurrence: str, status: str, result_code: Any = None) -> None:
+        item = self._records.get(occurrence)
+        if item is None or item["status"] in TERMINAL_ACTIVITY_STATUSES:
+            return
+        item["status"] = status
+        item["duration_ms"] = self._elapsed_ms(occurrence)
+        item["result_code"] = (result_code if type(result_code) is int
+                               and item["result_code_allowed"] and status != "unknown"
+                               and -2147483648 <= result_code <= 2147483647
+                               and status in TERMINAL_ACTIVITY_STATUSES else None)
+        self._open.discard(occurrence)
+        if status == "failed":
+            self._failed += 1
+        elif status == "cancelled":
+            self._cancelled += 1
+
+    def operation(self, occurrence: str, kind: Any = None, *, command: Any = None, status: str = "running",
+                  result_code: Any = None, started: float | None = None) -> str:
+        """Start one actual operation; only an opaque runtime ID is accepted as public identity."""
+        with self._lock:
+            self._ensure_started()
+            if not isinstance(occurrence, str) or not _OPAQUE_ID.fullmatch(occurrence):
+                occurrence = uuid.uuid4().hex
+            if occurrence in self._seen:
+                # Re-publishing an occurrence is an update, not a new operation. Route it through
+                # the same terminal guard so late frames cannot resurrect a completed record.
+                self.update(occurrence, status=status, result_code=result_code)
+                return occurrence
+            if not isinstance(status, str):
+                status = "unknown"
+            if status == "in_progress":
+                status = "running"
+            if status not in ACTIVITY_STATUSES:
+                status = "unknown"
+            self._total += 1
+            verb, subcommand, purpose = classify_tool(kind, command)
+            purpose = purpose if purpose in _ACTIVITY_PURPOSES else "Working"
+            self._records[occurrence] = {
+                "verb": _utf8_trim(verb, MAX_LABEL_BYTES),
+                "subcommand": _utf8_trim(subcommand or "", MAX_LABEL_BYTES) or None,
+                "purpose": _utf8_trim(purpose, MAX_PURPOSE_BYTES),
+                "status": status if status in ("pending", "running") else "running", "duration_ms": 0,
+                "result_code": None,
+                "result_code_allowed": isinstance(kind, str) and kind in ("execute", "bash"),
+            }
+            self._order.append(occurrence)
+            self._starts[occurrence] = _finite(started, self._started_mono)
+            self._seen.add(occurrence)
+            self._open.add(occurrence)
+            if len(self._order) > ACTIVITY_MAX_OPS:
+                dropped = self._order.pop(0)
+                self._records.pop(dropped, None)
+                self._starts.pop(dropped, None)
+                self._last_operation_elapsed.pop(dropped, None)
+                if dropped in self._open:
+                    self._open.discard(dropped)
+                    self._dropped_open += 1
+            if status in TERMINAL_ACTIVITY_STATUSES or status == "unknown":
+                self._complete(occurrence, status, result_code)
+            self._revision += 1
+            self._updated_wall = max(_finite(self.wall_clock()), self._updated_wall)
+            self._write_locked()
+            return occurrence
+
+    def update(self, occurrence: str, *, status: str, result_code: Any = None) -> None:
+        with self._lock:
+            if not isinstance(occurrence, str) or occurrence not in self._records or occurrence not in self._open:
+                return
+            if not isinstance(status, str):
+                status = "unknown"
+            if status == "in_progress":
+                status = "running"
+            if status not in ACTIVITY_STATUSES:
+                status = "unknown"
+            if status in ("pending", "running"):
+                self._records[occurrence]["status"] = status
+            else:
+                self._complete(occurrence, status, result_code)
+            self._revision += 1
+            self._updated_wall = max(_finite(self.wall_clock()), self._updated_wall)
+            self._write_locked()
+
+    def finish(self, state: str = "final") -> dict[str, Any]:
+        with self._lock:
+            if not self._started:
+                self.start()
+            if self._finished:
+                return self.summary(self._state)
+            if state not in ("final", "failed", "cancelled", "interrupted"):
+                state = "failed"
+            self._state = state
+            for occurrence in list(self._open):
+                terminal = ("interrupted" if state == "interrupted" else "cancelled" if state == "cancelled"
+                            else "unknown")
+                self._complete(occurrence, terminal)
+            if self._dropped_open:
+                if state == "cancelled":
+                    self._cancelled += self._dropped_open
+                self._dropped_open = 0
+            self._revision += 1
+            self._updated_wall = max(_finite(self.wall_clock()), self._updated_wall)
+            self._write_locked()
+            summary = self.summary(state)
+            self._history.append(summary)
+            self._history = self._history[-ACTIVITY_HISTORY:]
+            self._write_history_locked()
+            self._finished = True
+            return summary
+
+    def summary(self, state: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            snapshot = self._snapshot_locked()
+            state = state or self._state
+            return {"schema": ACTIVITY_SUMMARY_SCHEMA, "turn_id": self._turn_id, "revision": self._revision,
+                    "state": state, "summary": snapshot["summary"] if state == self._state else self._summary_text(state),
+                    "counts": snapshot["counts"],
+                    "detail": {"available": True, "revision": self._revision}}
+
+    def _write_history_locked(self) -> None:
+        payload = _activity_json({"schema": ACTIVITY_HISTORY_SCHEMA, "summaries": self._history})
+        while len(payload) > ACTIVITY_HISTORY_BYTES and self._history:
+            self._history.pop(0)
+            payload = _activity_json({"schema": ACTIVITY_HISTORY_SCHEMA, "summaries": self._history})
+        _atomic_activity_write(self.history_path, payload)

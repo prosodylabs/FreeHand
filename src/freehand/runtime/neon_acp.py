@@ -13,6 +13,7 @@ import sqlite3
 import subprocess
 import threading
 import time
+import uuid
 import weakref
 from datetime import datetime
 from pathlib import Path
@@ -566,17 +567,28 @@ def _publish_live_tool(agent: Any, key: str, tool: dict, *, immediate: bool = Tr
                        flush: bool = False, logical_id: str | None = None,
                        journal: bool | None = None) -> None:
     """Keep preview advisory; persistence failures become non-replayable evidence."""
+    identity = logical_id or _text(tool.get("_acp_id")) or key
     publisher = getattr(agent, "live_turn", None)
     if publisher is not None:
         try:
-            publisher.tool(key, tool, immediate=immediate)
+            publisher.tool(identity, tool, immediate=immediate)
         except Exception:  # noqa: BLE001
+            pass
+    activity = getattr(agent, "turn_activity", None)
+    if activity is not None:
+        try:
+            raw_status = tool.get("status")
+            status = ({"pending": "pending", "in_progress": "running", "completed": "completed",
+                       "failed": "failed", "cancelled": "cancelled"}.get(raw_status, "unknown")
+                      if isinstance(raw_status, str) else "unknown")
+            command = tool.get("command") if tool.get("tool_kind") == "execute" else None
+            activity.operation(identity, tool.get("tool_kind"), command=command, status=status)
+        except Exception:  # noqa: BLE001  (activity is advisory and never changes ACP authority)
             pass
     if journal is None:
         journal = flush or tool.get("status") not in ("pending", "in_progress")
     if not journal:
         return
-    identity = logical_id or _text(tool.get("_acp_id")) or key
     try:
         _journal_tool(agent, key, tool, logical_id=identity)
     except Exception as exc:  # noqa: BLE001
@@ -599,6 +611,9 @@ class Client:
         self.mode = ""
         self.capabilities: dict[str, Any] = {}
         self.sequence = 0
+        self._occurrences: dict[str, dict[int, str]] = {}
+        self._dispatch_tools: dict[tuple[int, str], str] = {}
+        self._terminal_occurrences: set[str] = set()
         self.inbox: queue.Queue = queue.Queue()
         self.stderr_tail: collections.deque = collections.deque(maxlen=30)
         self.proc = None
@@ -649,12 +664,15 @@ class Client:
         latest: dict | None = None
         handoff_ready = True
         stream_chat: str | None = None
+        prompt_serials: dict[int, int] = {}
         chat_parts: dict[str, list[str]] = {}
         take_wake = agent.take_acp_wake if wakes is not None else None
         take_chat = agent.take_acp_chat if chats is not None else None
         if agent.cfg.get("mid_turn_steering") in (False, "off"):
             take_wake = take_chat = None
         if method == "session/prompt":
+            agent._acp_prompt_serial += 1
+            prompt_serials[primary] = agent._acp_prompt_serial
             # Mark the attempt before I/O: a write or flush error has an ambiguous outcome.
             agent._acp_prompt_dispatched = True
         self._send(id=primary, method=method, params=params)
@@ -688,6 +706,8 @@ class Client:
                     outstanding.add(self.sequence)
                     wakes[self.sequence] = wake
                     agent._check_cancel()
+                    agent._acp_prompt_serial += 1
+                    prompt_serials[self.sequence] = agent._acp_prompt_serial
                     self._send(id=self.sequence, method=method, params={
                         "sessionId": self.session, "prompt": [{"type": "text", "text": text}],
                     })
@@ -719,6 +739,8 @@ class Client:
                     chats[self.sequence] = chat
                     agent.acp_chats[request_id] = chat
                     agent.acp_chat_attempted.add(request_id)
+                    agent._acp_prompt_serial += 1
+                    prompt_serials[self.sequence] = agent._acp_prompt_serial
                     self._send(id=self.sequence, method=method, params={
                         "sessionId": self.session, "prompt": prompt,
                     })
@@ -735,6 +757,7 @@ class Client:
                 suffix = f" ({hint})" if hint else ""
                 raise ProtocolError(f"ACP disconnected during {method}{suffix}.", detail=hint, disconnected=True)
             if "method" in msg:
+                active_serial = prompt_serials.get(msg.get("id"), agent._acp_prompt_serial)
                 body = msg.get("params") if isinstance(msg.get("params"), dict) else {}
                 if "id" in msg:
                     if msg["method"] == "session/request_permission":
@@ -773,6 +796,8 @@ class Client:
                     item = body.get("update")
                     if isinstance(item, dict):
                         deadline = time.monotonic() + timeout
+                        if active_serial is not None:
+                            item = {**item, "_freehand_prompt_serial": active_serial}
                         if stream_chat is not None:
                             item = {**item, "_freehand_chat_request_id": stream_chat}
                         produced = update(item)
@@ -948,6 +973,15 @@ class Client:
         tools: dict[str, dict] = {}
         tool_order: list[str] = []
         terminal_tool_ids: set[str] = set()
+        occurrences = getattr(self, "_occurrences", None)
+        if not isinstance(occurrences, dict):
+            occurrences = self._occurrences = {}
+        terminal_occurrences = getattr(self, "_terminal_occurrences", None)
+        if not isinstance(terminal_occurrences, set):
+            terminal_occurrences = self._terminal_occurrences = set()
+        dispatch_tools = getattr(self, "_dispatch_tools", None)
+        if not isinstance(dispatch_tools, dict):
+            dispatch_tools = self._dispatch_tools = {}
         usage: dict[str, int] = {}
         blocked_title: str | None = None
         boundary = False
@@ -995,25 +1029,57 @@ class Client:
                 key = _text(item.get("toolCallId"))
                 if not key:
                     raise ProtocolError("ACP tool update has no identifier.")
-                prior = tools.get(key, {})
+                serial = item.get("_freehand_prompt_serial")
+                if type(serial) is not int or serial < 1:
+                    serial = agent._acp_prompt_serial
+                pair = (serial, key)
+                logical_id = dispatch_tools.get(pair)
+                if logical_id is not None and logical_id in terminal_occurrences:
+                    return None
+                if logical_id is None:
+                    candidates = occurrences.get(key, {})
+                    if kind == "tool_call":
+                        # A new tool_call in a new dispatch proves a new execution, even when the
+                        # provider reuses its raw identifier.
+                        logical_id = uuid.uuid4().hex
+                        dispatch_tools[pair] = logical_id
+                        candidates[serial] = logical_id
+                        occurrences[key] = candidates
+                    else:
+                        # An update-only frame cannot create an occurrence. If the latest known
+                        # occurrence is terminal, ignore the frame rather than reviving an older
+                        # occurrence that happens to share the same raw identifier.
+                        # With several dispatches sharing a raw ID, an update-only frame is
+                        # ambiguous. Fail closed instead of applying an old terminal occurrence's
+                        # update to a newer execution. A same-dispatch tool_call establishes the
+                        # pair above and is unambiguous.
+                        if len(candidates) != 1:
+                            return None
+                        logical_id = next(iter(candidates.values()))
+                        if logical_id in terminal_occurrences:
+                            return None
+                if logical_id in terminal_occurrences:
+                    return None
+                prior = tools.get(logical_id, {})
                 tool = _tool(item, prior)
                 if tool != prior:
                     if not prior:
                         agent.meta["tool_calls"] += 1
-                        tool_order.append(key)
+                        tool_order.append(logical_id)
                     if tool["tool_kind"] == "execute" and prior.get("tool_kind") != "execute":
                         agent.meta["bash_calls"] += 1
                     if tool["tool_kind"] in MUTATING_TOOL_KINDS or tool.get("command") or tool.get("diff"):
                         mutated = True
-                    tool["_acp_id"] = f"{self.session}:p{agent._acp_prompt_serial}:{key}"
-                    tools[key] = tool
+                    tool["_acp_id"] = logical_id
+                    tools[logical_id] = tool
                     boundary = True
                     terminal = tool["status"] in TERMINAL_STATUSES
                     if terminal:
-                        terminal_tool_ids.add(key)
+                        terminal_tool_ids.add(logical_id)
+                        terminal_occurrences.add(logical_id)
                     was_active = prior.get("status") in ("pending", "in_progress")
-                    _publish_live_tool(agent, key, tool, immediate=not prior or terminal or was_active,
-                                       logical_id=tool["_acp_id"])
+                    _publish_live_tool(agent, logical_id, tool, immediate=not prior or terminal or was_active,
+                                       logical_id=logical_id)
                     agent.observe("agy_tool", id=key, first=not prior, **tool)
             elif kind == "plan":
                 raw_entries = item.get("entries") if isinstance(item.get("entries"), list) else []
@@ -1043,7 +1109,6 @@ class Client:
                             agent.cfg["context_window"] = got["context_size"]
                         agent.notify_route()
 
-        agent._acp_prompt_serial += 1
         agent._acp_prompt_dispatched = False
         agent._acp_prompt_rejected = False
         agent._acp_persistence_failed = False
