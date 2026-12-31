@@ -929,6 +929,7 @@ class TurnActivity:
         self.wall_clock = wall_clock
         self.mono_clock = mono_clock
         self._lock = threading.RLock()
+        self._file_lock_state = threading.local()
         self._turn_id = uuid.uuid4().hex
         self._records: dict[str, dict[str, Any]] = {}
         self._order: list[str] = []
@@ -1067,16 +1068,28 @@ class TurnActivity:
             self._final_snapshot = None
             self._final_summary = None
             self._history_published = False
+
+            def publish() -> bool:
+                try:
+                    if not self._write_locked(force=True):
+                        raise OSError("activity snapshot was not published")
+                except Exception as exc:  # noqa: BLE001  (activity is advisory)
+                    self.last_error = exc
+                    self._disable_locked()
+                    return False
+                try:
+                    self._retire_all_history_locked()
+                except Exception as exc:  # noqa: BLE001  (history eviction is advisory)
+                    self.last_error = exc
+                return True
+
             try:
-                self._write_locked()
+                completed = self._with_file_lock(publish)
+                if not completed and self._available:
+                    raise OSError("activity lock was not available")
             except Exception as exc:  # noqa: BLE001  (activity is advisory)
                 self.last_error = exc
                 self._disable_locked()
-                return self.snapshot()
-            try:
-                self._retire_all_history_locked()
-            except Exception as exc:  # noqa: BLE001  (history eviction is advisory)
-                self.last_error = exc
             return self.snapshot()
 
     def _disable_locked(self) -> None:
@@ -1165,13 +1178,34 @@ class TurnActivity:
         with self._lock:
             return self._snapshot_locked()
 
-    def _write_locked(self) -> None:
+    def _write_locked(self, *, force: bool = False) -> bool:
         if not self._available or self._finished:
-            return
+            return False
         payload = _activity_json(self._snapshot_locked_at(_finite(self.mono_clock())))
         if len(payload) > ACTIVITY_MAX_JSON_BYTES:
             raise ValueError("activity snapshot exceeded its byte budget")
-        _atomic_activity_write(self.path, payload)
+        attempted = False
+
+        def write() -> bool:
+            nonlocal attempted
+            attempted = True
+            if not force:
+                try:
+                    persisted = self._read_private_json(self.path, ACTIVITY_MAX_JSON_BYTES)
+                except FileNotFoundError:
+                    persisted = None
+                if persisted is not None:
+                    if not isinstance(persisted, dict) or persisted.get("turn_id") != self._turn_id:
+                        return False
+                    if type(persisted.get("revision")) is int and persisted["revision"] > self._revision:
+                        return False
+            _atomic_activity_write(self.path, payload)
+            return True
+
+        completed = self._with_snapshot_lock(write)
+        if not attempted:
+            raise OSError("activity lock was not available")
+        return completed
 
     def _complete(self, occurrence: str, status: str, result_code: Any = None) -> None:
         item = self._records.get(occurrence)
@@ -1334,53 +1368,100 @@ class TurnActivity:
             self._final_summary = summary
             self._finished = True
             self._available = False
-            try:
-                self._write_final_activity(snapshot)
-            except Exception as exc:  # noqa: BLE001  (publication is advisory, never reopens the turn)
-                self.last_error = exc
-                detail = {"available": False, "revision": self._revision}
-                snapshot["detail"] = detail
-                summary["detail"] = dict(detail)
-            else:
+            attempted = False
+
+            def publish() -> bool:
+                nonlocal attempted
+                attempted = True
                 try:
+                    written = self._write_final_activity(snapshot)
+                    if not written:
+                        # A newer owner retains its detail; this summary must not retire it.
+                        self._mark_unpublished(snapshot, summary)
+                        self._history_published = self._append_history_locked(summary, available=False)
+                        return True
                     self._history_published = self._append_history_locked(summary)
                     if not self._history_published:
-                        detail = {"available": False, "revision": self._revision}
-                        summary["detail"] = dict(detail)
-                        self._final_summary["detail"] = dict(detail)
-                        self._final_snapshot["detail"] = dict(detail)
-                        self._retire_unpublished_detail()
-                except Exception as exc:  # noqa: BLE001
+                        self._mark_unpublished(snapshot, summary)
+                        self._retire_unpublished_detail(snapshot)
+                except Exception as exc:  # noqa: BLE001  (publication is advisory)
                     self.last_error = exc
                     self._history_published = False
-                    detail = {"available": False, "revision": self._revision}
-                    summary["detail"] = dict(detail)
-                    self._final_summary["detail"] = dict(detail)
-                    self._final_snapshot["detail"] = dict(detail)
-                    self._retire_unpublished_detail()
+                    self._mark_unpublished(snapshot, summary)
+                    self._retire_unpublished_detail(snapshot)
+                return True
+
+            try:
+                completed = self._with_file_lock(publish)
+                if not completed and not attempted:
+                    # A symlinked or missing lock cannot protect history or bindings. A
+                    # guarded snapshot correction is still safe for our own old snapshot.
+                    self.last_error = OSError("activity lock was not available")
+                    self._history_published = False
+                    self._mark_unpublished(snapshot, summary)
+                    self._retire_unpublished_detail(snapshot)
+                elif not completed:
+                    raise OSError("activity publication was not completed")
+            except Exception as exc:  # noqa: BLE001  (publication is advisory, never reopens the turn)
+                self.last_error = exc
+                self._history_published = False
+                self._mark_unpublished(snapshot, summary)
+                self._retire_unpublished_detail(snapshot)
             return copy.deepcopy(self._final_summary)
 
-    def _write_final_activity(self, snapshot: dict[str, Any]) -> None:
-        try:
-            persisted = self._read_private_json(self.path, ACTIVITY_MAX_JSON_BYTES)
-        except FileNotFoundError:
-            persisted = None
-        if persisted is not None:
-            if not isinstance(persisted, dict) or persisted.get("turn_id") != self._turn_id:
-                return
-            if type(persisted.get("revision")) is int and persisted["revision"] > self._revision:
-                return
-        _atomic_activity_write(self.path, _activity_json(snapshot))
+    def _mark_unpublished(self, snapshot: dict[str, Any], summary: dict[str, Any]) -> None:
+        detail = {"available": False, "revision": self._revision}
+        snapshot["detail"] = detail
+        summary["detail"] = dict(detail)
+        self._final_summary["detail"] = dict(detail)
+        self._final_snapshot["detail"] = dict(detail)
 
-    def _retire_unpublished_detail(self) -> None:
-        try:
-            persisted = self._read_private_json(self.path, ACTIVITY_MAX_JSON_BYTES)
-            if (not isinstance(persisted, dict) or persisted.get("turn_id") != self._turn_id
-                    or persisted.get("revision") != self._revision):
-                return
-            snapshot = dict(persisted)
-            snapshot["detail"] = {"available": False, "revision": self._revision}
+    def _write_final_activity(self, snapshot: dict[str, Any]) -> bool:
+        attempted = False
+
+        def write() -> bool:
+            nonlocal attempted
+            attempted = True
+            try:
+                persisted = self._read_private_json(self.path, ACTIVITY_MAX_JSON_BYTES)
+            except FileNotFoundError:
+                persisted = None
+            if persisted is not None:
+                if not isinstance(persisted, dict) or persisted.get("turn_id") != self._turn_id:
+                    return False
+                if type(persisted.get("revision")) is int and persisted["revision"] > self._revision:
+                    return False
             _atomic_activity_write(self.path, _activity_json(snapshot))
+            return True
+
+        completed = self._with_snapshot_lock(write)
+        if not attempted:
+            raise OSError("activity lock was not available")
+        return completed
+
+    def _retire_unpublished_detail(self, snapshot: dict[str, Any] | None = None) -> None:
+        def retire() -> bool:
+            try:
+                persisted = self._read_private_json(self.path, ACTIVITY_MAX_JSON_BYTES)
+            except FileNotFoundError:
+                return False
+            if not isinstance(persisted, dict) or persisted.get("turn_id") != self._turn_id:
+                return False
+            revision = persisted.get("revision")
+            if snapshot is None:
+                if revision != self._revision:
+                    return False
+                corrected = dict(persisted)
+            else:
+                if type(revision) is int and revision > self._revision:
+                    return False
+                corrected = snapshot
+            corrected["detail"] = {"available": False, "revision": self._revision}
+            _atomic_activity_write(self.path, _activity_json(corrected))
+            return True
+
+        try:
+            self._with_snapshot_lock(retire)
         except Exception as exc:  # noqa: BLE001  (availability is advisory)
             self.last_error = exc
 
@@ -1419,7 +1500,7 @@ class TurnActivity:
         self._with_file_lock(lambda: self._retire_history_locked(turn_id))
 
     def _retire_all_history_locked(self) -> None:
-        def retire() -> None:
+        def retire() -> bool:
             history = self._read_history(strict=True)
             changed = False
             for index, item in enumerate(history):
@@ -1430,6 +1511,7 @@ class TurnActivity:
                     changed = True
             if changed:
                 self._write_history_entries_locked(history)
+            return True
 
         self._with_file_lock(retire)
 
@@ -1445,22 +1527,66 @@ class TurnActivity:
         if changed:
             self._write_history_entries_locked(history)
 
-    def _with_file_lock(self, operation: Callable[[], Any]) -> bool:
+    def _with_snapshot_lock(self, operation: Callable[[], Any]) -> bool:
+        return self._with_file_lock(operation, snapshot=True)
+
+    def _with_file_lock(self, operation: Callable[[], Any], *, snapshot: bool = False) -> bool:
+        state = self._file_lock_state
+        depth = getattr(state, "depth", 0)
+        if depth:
+            # History and bindings must never run under the directory-only snapshot fallback.
+            if not snapshot and not getattr(state, "activity_locked", False):
+                return False
+            state.depth = depth + 1
+            try:
+                return operation() is True
+            finally:
+                state.depth = depth
         root_fd = None
         directory_fd = None
+        directory_locked = False
         completed = False
         try:
+            if self.session_dir.is_symlink():
+                return False
+            self.session_dir.mkdir(parents=True, exist_ok=True)
+            if not self.session_dir.is_dir() or self.session_dir.is_symlink():
+                return False
             root_fd = os.open(self.session_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             directory_fd = _open_directory_at(root_fd, ".state", create=True)
-            lock_fd = _open_regular_at(directory_fd, ("activity.lock",), os.O_RDWR | os.O_CREAT)
-            with _fdopen_checked(lock_fd, "a+") as lock:
+            if fcntl is not None:
+                # Every publisher uses this order: state directory, then activity.lock.
+                fcntl.flock(directory_fd, fcntl.LOCK_EX)
+            directory_locked = True
+            state.depth = 1
+            state.activity_locked = False
+            lock_stream = None
+            try:
+                lock_fd = _open_regular_at(directory_fd, ("activity.lock",), os.O_RDWR | os.O_CREAT)
+                lock_stream = _fdopen_checked(lock_fd, "a+")
                 if fcntl is not None:
-                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                    fcntl.flock(lock_stream.fileno(), fcntl.LOCK_EX)
+            except OSError:
+                if lock_stream is not None:
+                    lock_stream.close()
+                # Only an unsafe named lock may use the directory-only snapshot fallback.
+                # Other I/O errors must fail closed rather than publishing without reconciliation.
+                if not snapshot or not self.lock_path.is_symlink():
+                    raise
+                lock_stream = None
+            if lock_stream is None:
+                completed = operation() is True
+            else:
+                state.activity_locked = True
                 try:
                     completed = operation() is True
                 finally:
-                    if fcntl is not None:
-                        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+                    state.activity_locked = False
+                    try:
+                        if fcntl is not None:
+                            fcntl.flock(lock_stream.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        lock_stream.close()
         except FileNotFoundError:
             return False
         except OSError as exc:
@@ -1468,10 +1594,16 @@ class TurnActivity:
                 raise
             return False
         finally:
-            if directory_fd is not None:
-                os.close(directory_fd)
-            if root_fd is not None:
-                os.close(root_fd)
+            state.depth = 0
+            state.activity_locked = False
+            try:
+                if directory_locked and fcntl is not None:
+                    fcntl.flock(directory_fd, fcntl.LOCK_UN)
+            finally:
+                if directory_fd is not None:
+                    os.close(directory_fd)
+                if root_fd is not None:
+                    os.close(root_fd)
         return completed
 
     @staticmethod
@@ -1538,18 +1670,20 @@ class TurnActivity:
 
         return self._with_file_lock(write)
 
-    def _append_history_locked(self, summary: dict[str, Any]) -> bool:
+    def _append_history_locked(self, summary: dict[str, Any], *, available: bool = True) -> bool:
         def append() -> bool:
             history = self._read_history(strict=True)
-            history = [item for item in history if item.get("turn_id") != summary["turn_id"]]
+            history = [item for item in history if item.get("turn_id") != summary["turn_id"]
+                       or (not available and type(item.get("revision")) is int
+                           and item["revision"] > summary["revision"])]
             reconciled = []
             for item in history:
-                if item.get("detail", {}).get("available") is True:
+                if available and item.get("detail", {}).get("available") is True:
                     item = dict(item)
                     item["detail"] = {"available": False, "revision": item["revision"]}
                 reconciled.append(item)
             current = dict(summary)
-            current["detail"] = {"available": True, "revision": current["revision"]}
+            current["detail"] = {"available": available, "revision": current["revision"]}
             reconciled.append(current)
             self._write_history_entries_locked(reconciled)
             self._final_summary = copy.deepcopy(current)

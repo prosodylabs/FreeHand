@@ -6,9 +6,12 @@ import json
 import os
 import queue
 import stat
+import threading
 import uuid
 from pathlib import Path
 from unittest.mock import Mock
+
+import pytest
 
 from freehand.runtime import agent as runtime_agent, live_turn, neon_acp
 
@@ -691,6 +694,22 @@ def test_activity_evicted_open_operations_are_not_cancelled(tmp_path):
     assert summary["counts"]["failed"] == 1
     assert summary["counts"]["cancelled"] == live_turn.ACTIVITY_MAX_OPS
     assert len(activity._seen) <= live_turn.ACTIVITY_MAX_OPS
+
+
+def test_activity_reverse_finish_keeps_newer_owner_detail(tmp_path):
+    first = _activity(tmp_path)
+    second = _activity(tmp_path)
+    first.start()
+    second.start()
+    second_summary = second.finish()
+    first_summary = first.finish()
+    persisted = _read(first.path)
+    history = _read(first.history_path)["summaries"]
+    assert persisted["turn_id"] == second_summary["turn_id"]
+    assert persisted["detail"]["available"] is True
+    assert first_summary["detail"]["available"] is False
+    assert [(item["turn_id"], item["detail"]["available"]) for item in history] == [
+        (second_summary["turn_id"], True), (first_summary["turn_id"], False)]
 
 
 def test_activity_history_reloads_under_lock_for_sequential_writers(tmp_path):
@@ -1616,6 +1635,156 @@ def test_activity_history_failure_preserves_newer_on_disk_turn(tmp_path, monkeyp
     monkeypatch.setattr(live_turn, "_atomic_activity_write", refuse_history)
     owner.finish_live_turn()
     assert _read(activity.path) == newer
+
+
+def _pause_activity_replace(monkeypatch, activity, *, pause_detail=True, history_error=None):
+    import errno
+
+    paused = threading.Event()
+    release = threading.Event()
+    errors = []
+    real_replace = os.replace
+
+    def replace(source, destination):
+        if threading.current_thread().name == "activity-a" and Path(destination) == activity.path:
+            detail = json.loads(Path(source).read_text(encoding="utf-8"))["detail"]
+            if detail["available"] is pause_detail:
+                paused.set()
+                if not release.wait(5):
+                    raise TimeoutError("activity replacement was not released")
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(live_turn.os, "replace", replace)
+    if history_error is not None:
+        real_write = live_turn._atomic_activity_write
+        failed = [False]
+
+        def write(path, payload):
+            if (threading.current_thread().name == "activity-a" and path == activity.history_path
+                    and not failed[0]):
+                failed[0] = True
+                if history_error == "eio":
+                    raise OSError(errno.EIO, "injected")
+                raise FileNotFoundError(path)
+            return real_write(path, payload)
+
+        monkeypatch.setattr(live_turn, "_atomic_activity_write", write)
+    return paused, release, errors
+
+
+def _run_activity_publisher(activity, name, errors, *, finish=True):
+    def publish():
+        try:
+            if finish:
+                activity.finish()
+            else:
+                activity.start()
+        except BaseException as exc:  # pragma: no cover - asserted by the test
+            errors.append(exc)
+
+    thread = threading.Thread(target=publish, name=name)
+    thread.start()
+    return thread
+
+
+def test_activity_start_replacement_is_serialized(tmp_path, monkeypatch):
+    first = _activity(tmp_path)
+    first.start()
+    first.finish()
+    second = _activity(tmp_path)
+    paused, release, errors = _pause_activity_replace(monkeypatch, first)
+    first_thread = _run_activity_publisher(first, "activity-a", errors, finish=False)
+    assert paused.wait(5)
+    second_thread = _run_activity_publisher(second, "activity-b", errors, finish=False)
+    second_thread.join(0.1)
+    assert second_thread.is_alive()
+    release.set()
+    first_thread.join(5)
+    second_thread.join(5)
+    assert not first_thread.is_alive() and not second_thread.is_alive() and not errors
+    persisted = _read(first.path)
+    assert persisted["turn_id"] == second._turn_id
+    assert persisted["state"] == "running"
+    assert persisted["detail"]["available"] is True
+
+
+def test_activity_final_replace_waits_for_new_turn(tmp_path, monkeypatch):
+    first = _activity(tmp_path)
+    first.start()
+    first_turn = first._turn_id
+    second = _activity(tmp_path)
+    paused, release, errors = _pause_activity_replace(monkeypatch, first)
+    first_thread = _run_activity_publisher(first, "activity-a", errors)
+    assert paused.wait(5)
+    second_thread = _run_activity_publisher(second, "activity-b", errors)
+    second_thread.join(0.1)
+    assert second_thread.is_alive()
+    release.set()
+    first_thread.join(5)
+    second_thread.join(5)
+    assert not first_thread.is_alive() and not second_thread.is_alive() and not errors
+    persisted = _read(first.path)
+    assert persisted["turn_id"] == second._turn_id
+    assert persisted["detail"]["available"] is True
+    history = _read(first.history_path)["summaries"]
+    by_turn = {item["turn_id"]: item for item in history}
+    assert by_turn[first_turn]["detail"]["available"] is False
+    assert by_turn[second._turn_id]["detail"]["available"] is True
+
+
+@pytest.mark.parametrize("history_error", ["eio", "missing"])
+def test_activity_correction_replace_waits_for_finished_turn(tmp_path, monkeypatch, history_error):
+    first = _activity(tmp_path)
+    first.start()
+    second = _activity(tmp_path)
+    paused, release, errors = _pause_activity_replace(
+        monkeypatch, first, pause_detail=False, history_error=history_error)
+    first_thread = _run_activity_publisher(first, "activity-a", errors)
+    assert paused.wait(5)
+    second_thread = _run_activity_publisher(second, "activity-b", errors)
+    second_thread.join(0.1)
+    assert second_thread.is_alive()
+    release.set()
+    first_thread.join(5)
+    second_thread.join(5)
+    assert not first_thread.is_alive() and not second_thread.is_alive() and not errors
+    persisted = _read(first.path)
+    assert persisted["turn_id"] == second._turn_id
+    assert persisted["detail"]["available"] is True
+    history = _read(first.history_path)["summaries"]
+    by_turn = {item["turn_id"]: item for item in history}
+    assert by_turn[second._turn_id]["detail"]["available"] is True
+    assert first._turn_id not in by_turn or by_turn[first._turn_id]["detail"]["available"] is False
+
+
+def test_activity_higher_same_turn_revision_survives_older_final(tmp_path, monkeypatch):
+    activity = _activity(tmp_path)
+    activity.start()
+    activity._revision = 2
+    activity._write_locked(force=True)
+    newer = _activity(tmp_path)
+    newer._turn_id = activity._turn_id
+    newer._revision = 6
+    newer._started = True
+    newer._available = True
+    newer._started_wall = activity._started_wall
+    newer._started_mono = activity._started_mono
+    paused, release, errors = _pause_activity_replace(monkeypatch, activity)
+    first_thread = _run_activity_publisher(activity, "activity-a", errors)
+    assert paused.wait(5)
+    second_thread = _run_activity_publisher(newer, "activity-b", errors)
+    second_thread.join(0.1)
+    assert second_thread.is_alive()
+    release.set()
+    first_thread.join(5)
+    second_thread.join(5)
+    assert not first_thread.is_alive() and not second_thread.is_alive() and not errors
+    persisted = _read(activity.path)
+    assert persisted["turn_id"] == activity._turn_id
+    assert persisted["revision"] == 7
+    assert persisted["detail"] == {"available": True, "revision": 7}
+    history = _read(activity.history_path)["summaries"]
+    assert [(item["revision"], item["detail"]["available"]) for item in history] == [(7, True)]
 
 
 def test_symlinked_lock_prevents_orphan_binding(tmp_path):
