@@ -2246,6 +2246,83 @@ def test_activity_conflicting_rebind_same_identity_is_refused(tmp_path):
     assert _read(activity.binding_path) == before
 
 
+@pytest.mark.parametrize("failure_stage", ["open", "read"])
+def test_activity_unreadable_binding_preserves_existing_owner(tmp_path, monkeypatch, failure_stage):
+    import errno
+
+    row, offset, raw = _activity_journal_row(tmp_path, "reply")
+    other_row, other_offset, other_raw = _activity_journal_row(tmp_path, "other")
+    activity, summary = _finished_activity(tmp_path)
+    assert activity.bind_assistant_row(
+        row, offset, raw, turn_id=summary["turn_id"], revision=summary["revision"])
+    assert stat.S_IMODE(activity.binding_path.stat().st_mode) == 0o600
+    before = (_read(activity.path), _read(activity.history_path), _read(activity.binding_path))
+    original = live_turn._open_session_regular
+    binding_fds = set()
+
+    def fail_binding_open(session_dir, parts, flags, mode=0o600):
+        if parts == (".state", "activity-binding.json"):
+            if failure_stage == "open":
+                raise OSError(errno.EIO, "injected")
+            fd = original(session_dir, parts, flags, mode)
+            binding_fds.add(fd)
+            return fd
+        return original(session_dir, parts, flags, mode)
+
+    monkeypatch.setattr(live_turn, "_open_session_regular", fail_binding_open)
+    if failure_stage == "read":
+        real_fdopen = live_turn.os.fdopen
+
+        def fail_binding_read(fd, mode, *args, **kwargs):
+            stream = real_fdopen(fd, mode, *args, **kwargs)
+            if fd in binding_fds:
+                binding_fds.remove(fd)
+
+                def read(*args, **kwargs):
+                    raise OSError(errno.EIO, "injected")
+
+                stream.read = read
+            return stream
+
+        monkeypatch.setattr(live_turn.os, "fdopen", fail_binding_read)
+    assert activity.bind_assistant_row(
+        other_row, other_offset, other_raw, turn_id=summary["turn_id"], revision=summary["revision"]) is False
+    assert (_read(activity.path), _read(activity.history_path), _read(activity.binding_path)) == before
+
+
+def test_activity_permission_denied_binding_preserves_existing_owner(tmp_path):
+    if os.name != "posix" or os.geteuid() == 0:
+        pytest.skip("permission bits do not restrict this user")
+    row, offset, raw = _activity_journal_row(tmp_path, "reply")
+    activity, summary = _finished_activity(tmp_path)
+    assert activity.bind_assistant_row(
+        row, offset, raw, turn_id=summary["turn_id"], revision=summary["revision"])
+    before = activity.binding_path.read_bytes()
+    original_mode = stat.S_IMODE(activity.binding_path.stat().st_mode)
+    try:
+        activity.binding_path.chmod(0)
+        result = activity.bind_assistant_row(
+            row, offset, raw, turn_id=summary["turn_id"], revision=summary["revision"])
+    finally:
+        activity.binding_path.chmod(original_mode)
+    assert result is False
+    assert activity.binding_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("state", ["failed", "cancelled", "interrupted"])
+@pytest.mark.parametrize("explicit_identity", [False, True])
+def test_activity_non_final_turn_cannot_be_bound(tmp_path, state, explicit_identity):
+    row, offset, raw = _activity_journal_row(tmp_path, "reply")
+    activity = _activity(tmp_path)
+    activity.start()
+    summary = activity.finish(state)
+    assert not activity.bind_assistant_row(row, offset, raw)
+    if explicit_identity:
+        assert not activity.bind_assistant_row(
+            row, offset, raw, turn_id=summary["turn_id"], revision=summary["revision"])
+    assert not activity.binding_path.exists()
+
+
 @pytest.mark.parametrize("mutation", ["top-float", "detail-float", "detail-extra", "top-bool"])
 def test_activity_bind_refuses_malformed_revision_and_detail_shape(tmp_path, mutation):
     row, offset, raw = _activity_journal_row(tmp_path, "reply")
@@ -2310,6 +2387,29 @@ def test_activity_history_lock_rotation_after_fsync_prevents_publication(tmp_pat
     assert activity._history_published is False
     assert _read(activity.path)["detail"]["available"] is False
     assert not activity.history_path.exists()
+    assert not activity.binding_path.exists()
+    assert not list(activity.path.parent.glob(".activity.*.tmp"))
+    if kind == "symlink":
+        assert activity.lock_path.is_symlink()
+        assert target.read_text() == "keep"
+    else:
+        assert activity.lock_path.is_file() and not activity.lock_path.is_symlink()
+
+
+@pytest.mark.parametrize("kind", ["symlink", "regular"])
+@pytest.mark.parametrize("explicit_identity", [False, True])
+def test_activity_darwin_eloop_lock_rotation_returns_false(
+        tmp_path, monkeypatch, kind, explicit_identity):
+    import errno
+
+    row, offset, raw = _activity_journal_row(tmp_path, "reply")
+    activity, summary = _finished_activity(tmp_path)
+    target, rotated = _rotate_lock_at_fsync(
+        monkeypatch, activity, live_turn.ACTIVITY_BINDING_SCHEMA, kind)
+    monkeypatch.setattr(errno, "ELOOP", 62)
+    identity = {"turn_id": summary["turn_id"], "revision": summary["revision"]} if explicit_identity else {}
+    assert activity.bind_assistant_row(row, offset, raw, **identity) is False
+    assert rotated[0]
     assert not activity.binding_path.exists()
     assert not list(activity.path.parent.glob(".activity.*.tmp"))
     if kind == "symlink":

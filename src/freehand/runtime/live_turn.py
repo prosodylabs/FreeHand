@@ -964,11 +964,13 @@ class TurnActivity:
         self.last_error: Exception | None = None
         self._history = self._read_history()
 
-    def _open_safe_read(self, path: Path) -> int | None:
+    def _open_safe_read(self, path: Path, *, strict: bool = False) -> int | None:
         try:
             relative = path.relative_to(self.session_dir)
             return _open_session_regular(self.session_dir, relative.parts, os.O_RDONLY)
         except (OSError, ValueError):
+            if strict:
+                raise
             return None
 
     def _safe_read_path(self, path: Path) -> bool:
@@ -978,10 +980,10 @@ class TurnActivity:
         os.close(fd)
         return True
 
-    def _read_private_json(self, path: Path, max_bytes: int) -> Any:
-        if not path.exists() and not path.is_symlink():
+    def _read_private_json(self, path: Path, max_bytes: int, *, strict: bool = False) -> Any:
+        if not strict and not path.exists() and not path.is_symlink():
             raise FileNotFoundError(path)
-        fd = self._open_safe_read(path)
+        fd = self._open_safe_read(path, strict=strict)
         if fd is None:
             raise ValueError("unsafe activity input")
         with _fdopen_checked(fd, "r", encoding="utf-8") as stream:
@@ -1625,7 +1627,7 @@ class TurnActivity:
         except FileNotFoundError:
             return False
         except OSError as exc:
-            if exc.errno not in (2, 20, 21, 40):
+            if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.EISDIR, errno.ELOOP):
                 raise
             return False
         finally:
@@ -1664,16 +1666,20 @@ class TurnActivity:
         return isinstance(journal["sha256"], str) and len(journal["sha256"]) == 64 \
             and all(char in "0123456789abcdef" for char in journal["sha256"])
 
-    def _read_bindings(self) -> list[dict[str, Any]]:
+    def _read_bindings(self) -> list[dict[str, Any]] | None:
         try:
-            value = self._read_private_json(self.binding_path, ACTIVITY_HISTORY_BYTES)
+            value = self._read_private_json(self.binding_path, ACTIVITY_HISTORY_BYTES, strict=True)
             bindings = value.get("bindings") if isinstance(value, dict) else None
             if (not isinstance(value, dict) or set(value) != {"schema", "bindings"}
                     or value.get("schema") != ACTIVITY_BINDING_SCHEMA or not isinstance(bindings, list)
                     or any(not self._valid_binding(item) for item in bindings)):
                 return []
             return bindings[-32:]
-        except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+        except FileNotFoundError:
+            return []
+        except OSError:
+            return None
+        except (ValueError, TypeError, UnicodeError, RecursionError):
             return []
 
     def bind_assistant_row(self, row: dict[str, Any], offset: int, raw_line: bytes,
@@ -1722,6 +1728,8 @@ class TurnActivity:
             if not self._activity_lock_valid():
                 return False
             bindings = self._read_bindings()
+            if bindings is None:
+                return False
             if any(item["turn_id"] == turn_id and item["revision"] > revision for item in bindings):
                 return False
             same_identity = [item for item in bindings
@@ -1734,6 +1742,7 @@ class TurnActivity:
                 return False
             eligible = [item for item in history if item.get("turn_id") == turn_id
                         and item.get("revision") == revision
+                        and item.get("state") == "final"
                         and item.get("detail", {}).get("available") is True
                         and item.get("detail", {}).get("revision") == revision]
             if len(eligible) != 1:
@@ -1745,6 +1754,7 @@ class TurnActivity:
             detail = persisted.get("detail") if isinstance(persisted, dict) else None
             if (not isinstance(persisted, dict) or persisted.get("turn_id") != turn_id
                     or type(persisted.get("revision")) is not int or persisted.get("revision") != revision
+                    or persisted.get("state") != "final"
                     or not isinstance(detail, dict) or set(detail) != {"available", "revision"}
                     or type(detail.get("available")) is not bool or detail.get("available") is not True
                     or type(detail.get("revision")) is not int or detail.get("revision") != revision):
