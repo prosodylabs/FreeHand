@@ -879,7 +879,7 @@ def _activity_json(data: dict[str, Any]) -> bytes:
     return (json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n").encode("utf-8")
 
 
-def _atomic_activity_write(path: Path, payload: bytes) -> None:
+def _atomic_activity_write(path: Path, payload: bytes, *, before_replace: Callable[[], bool] | None = None) -> None:
     directory = path.parent
     if directory.is_symlink() or directory.parent.is_symlink() or path.is_symlink():
         raise OSError("unsafe activity state path")
@@ -899,6 +899,8 @@ def _atomic_activity_write(path: Path, payload: bytes) -> None:
             os.fsync(stream.fileno())
         if path.is_symlink():
             raise OSError("activity state path became a symlink")
+        if before_replace is not None and not before_replace():
+            raise OSError(errno.ELOOP, "activity lock name changed")
         os.replace(temporary, path)
         temporary = ""
         info = path.lstat()
@@ -1493,7 +1495,7 @@ class TurnActivity:
         while len(payload) > ACTIVITY_HISTORY_BYTES and self._history:
             self._history.pop(0)
             payload = _activity_json({"schema": ACTIVITY_HISTORY_SCHEMA, "summaries": self._history})
-        _atomic_activity_write(self.history_path, payload)
+        _atomic_activity_write(self.history_path, payload, before_replace=self._activity_lock_valid)
 
     def _retire_detail_locked(self, turn_id: str, summary: dict[str, Any] | None,
                               snapshot: dict[str, Any] | None) -> None:
@@ -1674,28 +1676,57 @@ class TurnActivity:
         except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
             return []
 
-    def bind_assistant_row(self, row: dict[str, Any], offset: int, raw_line: bytes) -> bool:
+    def bind_assistant_row(self, row: dict[str, Any], offset: int, raw_line: bytes,
+                           turn_id: str | None = None, revision: int | None = None) -> bool:
         """Bind a frozen final summary to one exact append-only assistant journal row."""
-        with self._lock:
-            summary = self._final_summary
-            turn_id = self._turn_id
-            revision = summary.get("revision") if isinstance(summary, dict) else None
-            detail = summary.get("detail") if isinstance(summary, dict) else None
-            if (self._state != "final" or not isinstance(summary, dict)
-                    or not self._history_published or not isinstance(detail, dict)
-                    or detail.get("available") is not True or detail.get("revision") != revision
+        owner = (threading.get_ident(), self.session_dir)
+        if getattr(self._file_lock_state, "depth", 0) == 0:
+            with _ACTIVITY_LOCK_OWNERS_GUARD:
+                if owner in _ACTIVITY_LOCK_OWNERS:
+                    return False
+        explicit_identity = turn_id is not None
+        if (turn_id is None) != (revision is None):
+            return False
+        if not isinstance(row, dict):
+            return False
+        if explicit_identity:
+            if (not isinstance(turn_id, str) or not _OPAQUE_ID.fullmatch(turn_id)
                     or type(revision) is not int or revision < 1):
                 return False
-            digest = hashlib.sha256(raw_line).hexdigest()
-            record = {"turn_id": turn_id, "revision": revision,
-                      "journal": {"kind": "assistant", "turn": row.get("turn"), "ts": row.get("ts"),
-                                  "offset": offset, "sha256": digest}}
+        else:
+            with self._lock:
+                summary = self._final_summary
+                turn_id = self._turn_id
+                revision = summary.get("revision") if isinstance(summary, dict) else None
+                detail = copy.deepcopy(summary.get("detail")) if isinstance(summary, dict) else None
+                state = self._state
+                history_published = self._history_published
+            if (not isinstance(turn_id, str) or not _OPAQUE_ID.fullmatch(turn_id)
+                    or type(revision) is not int or revision < 1 or state != "final" or not history_published
+                    or not isinstance(detail, dict) or set(detail) != {"available", "revision"}
+                    or type(detail.get("available")) is not bool or detail.get("available") is not True
+                    or type(detail.get("revision")) is not int or detail.get("revision") != revision):
+                return False
+        digest = hashlib.sha256(raw_line).hexdigest()
+        record = {"turn_id": turn_id, "revision": revision,
+                  "journal": {"kind": "assistant", "turn": row.get("turn"), "ts": row.get("ts"),
+                              "offset": offset, "sha256": digest}}
+
+        if not explicit_identity:
+            with self._lock:
+                if (self._turn_id != turn_id or self._state != state
+                        or self._final_summary is not summary or not self._history_published):
+                    return False
 
         def write() -> bool:
             if not self._activity_lock_valid():
                 return False
             bindings = self._read_bindings()
             if any(item["turn_id"] == turn_id and item["revision"] > revision for item in bindings):
+                return False
+            same_identity = [item for item in bindings
+                             if item["turn_id"] == turn_id and item["revision"] == revision]
+            if same_identity and (len(same_identity) != 1 or same_identity[0]["journal"] != record["journal"]):
                 return False
             try:
                 history = self._read_history(strict=True)
@@ -1713,8 +1744,10 @@ class TurnActivity:
                 return False
             detail = persisted.get("detail") if isinstance(persisted, dict) else None
             if (not isinstance(persisted, dict) or persisted.get("turn_id") != turn_id
-                    or persisted.get("revision") != revision or not isinstance(detail, dict)
-                    or detail.get("available") is not True or detail.get("revision") != revision):
+                    or type(persisted.get("revision")) is not int or persisted.get("revision") != revision
+                    or not isinstance(detail, dict) or set(detail) != {"available", "revision"}
+                    or type(detail.get("available")) is not bool or detail.get("available") is not True
+                    or type(detail.get("revision")) is not int or detail.get("revision") != revision):
                 return False
             journal_fd = self._open_safe_read(self.session_dir / "log" / "journal.jsonl")
             if journal_fd is None:
@@ -1726,6 +1759,8 @@ class TurnActivity:
                     return False
             if not self._activity_lock_valid():
                 return False
+            if same_identity:
+                return True
             bindings = [item for item in bindings if item["turn_id"] != turn_id]
             bindings.append(record)
             bindings = bindings[-32:]
@@ -1733,7 +1768,7 @@ class TurnActivity:
             while len(payload) > ACTIVITY_HISTORY_BYTES and bindings:
                 bindings.pop(0)
                 payload = _activity_json({"schema": ACTIVITY_BINDING_SCHEMA, "bindings": bindings})
-            _atomic_activity_write(self.binding_path, payload)
+            _atomic_activity_write(self.binding_path, payload, before_replace=self._activity_lock_valid)
             return True
 
         return self._with_file_lock(write)

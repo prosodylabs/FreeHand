@@ -951,11 +951,12 @@ class Agent:
             pass
         finally:
             try:
-                self.turn_activity.finish(self._turn_outcome)
+                activity_summary = self.turn_activity.finish(self._turn_outcome)
                 if self._turn_outcome == "final" and self._activity_final_candidate is not None:
                     self.turn_activity.bind_assistant_row(
                         self._activity_final_candidate, self._activity_final_candidate_offset,
-                        self._activity_final_candidate_raw)
+                        self._activity_final_candidate_raw, turn_id=activity_summary.get("turn_id"),
+                        revision=activity_summary.get("revision"))
                 self._activity_candidate = None
                 self._activity_final_candidate = None
             except Exception:  # noqa: BLE001  (private activity cannot mask a turn result)

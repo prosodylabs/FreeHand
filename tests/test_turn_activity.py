@@ -883,10 +883,10 @@ def test_activity_history_refusal_closes_generation_and_prevents_binding(tmp_pat
     activity = _activity(tmp_path)
     activity.start()
     real_write = live_turn._atomic_activity_write
-    def refuse_history(path, payload):
+    def refuse_history(path, payload, **kwargs):
         if path == activity.history_path:
             raise OSError("refused")
-        return real_write(path, payload)
+        return real_write(path, payload, **kwargs)
     monkeypatch.setattr(live_turn, "_atomic_activity_write", refuse_history)
     first = activity.finish()
     assert activity._finished is True
@@ -1077,11 +1077,11 @@ def test_activity_retirement_refusal_is_reconciled_by_next_writer(tmp_path, monk
     real_write = live_turn._atomic_activity_write
     refused = [False]
 
-    def refuse_second(path, payload):
+    def refuse_second(path, payload, **kwargs):
         if path == activities[1].history_path and not refused[0]:
             refused[0] = True
             raise OSError("refused")
-        return real_write(path, payload)
+        return real_write(path, payload, **kwargs)
 
     monkeypatch.setattr(live_turn, "_atomic_activity_write", refuse_second)
     second = activities[1]
@@ -1608,10 +1608,10 @@ def test_history_write_failure_does_not_publish_orphan_binding(tmp_path, monkeyp
     activity = owner.turn_activity
     real_write = live_turn._atomic_activity_write
 
-    def refuse_history(path, payload):
+    def refuse_history(path, payload, **kwargs):
         if path == activity.history_path:
             raise FileNotFoundError(path)
-        return real_write(path, payload)
+        return real_write(path, payload, **kwargs)
 
     monkeypatch.setattr(live_turn, "_atomic_activity_write", refuse_history)
     owner.finish_live_turn()
@@ -1627,10 +1627,10 @@ def test_activity_history_failure_preserves_newer_on_disk_turn(tmp_path, monkeyp
     activity.path.write_text(json.dumps(newer))
     real_write = live_turn._atomic_activity_write
 
-    def refuse_history(path, payload):
+    def refuse_history(path, payload, **kwargs):
         if path == activity.history_path:
             raise FileNotFoundError(path)
-        return real_write(path, payload)
+        return real_write(path, payload, **kwargs)
 
     monkeypatch.setattr(live_turn, "_atomic_activity_write", refuse_history)
     owner.finish_live_turn()
@@ -1659,14 +1659,14 @@ def _pause_activity_replace(monkeypatch, activity, *, pause_detail=True, history
         real_write = live_turn._atomic_activity_write
         failed = [False]
 
-        def write(path, payload):
+        def write(path, payload, **kwargs):
             if (threading.current_thread().name == "activity-a" and path == activity.history_path
                     and not failed[0]):
                 failed[0] = True
                 if history_error == "eio":
                     raise OSError(errno.EIO, "injected")
                 raise FileNotFoundError(path)
-            return real_write(path, payload)
+            return real_write(path, payload, **kwargs)
 
         monkeypatch.setattr(live_turn, "_atomic_activity_write", write)
     return paused, release, errors
@@ -2193,3 +2193,209 @@ def test_activity_bind_fails_closed_for_malformed_persisted_detail(tmp_path):
     activity.path.write_text(json.dumps(persisted), encoding="utf-8")
     assert activity.bind_assistant_row(row, offset, raw) is False
     assert not activity.binding_path.exists()
+
+
+def test_activity_delayed_explicit_bind_cannot_replace_new_turn(tmp_path, monkeypatch):
+    old_row, old_offset, old_raw = _activity_journal_row(tmp_path, "old")
+    new_row, new_offset, new_raw = _activity_journal_row(tmp_path, "new")
+    activity, old_summary = _finished_activity(tmp_path, revision=2)
+    entered = threading.Event()
+    release = threading.Event()
+    original = activity.bind_assistant_row
+
+    def delayed_bind(*args, **kwargs):
+        entered.set()
+        if not release.wait(5):
+            raise TimeoutError("delayed bind was not released")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(activity, "bind_assistant_row", delayed_bind)
+    results = []
+    errors = []
+
+    def bind_old():
+        try:
+            results.append(activity.bind_assistant_row(
+                old_row, old_offset, old_raw, turn_id=old_summary["turn_id"], revision=old_summary["revision"]))
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=bind_old, name="activity-delayed-bind")
+    thread.start()
+    assert entered.wait(5)
+    activity.start()
+    new_summary = activity.finish()
+    assert original(new_row, new_offset, new_raw)
+    before = (_read(activity.path), _read(activity.history_path), _read(activity.binding_path))
+    release.set()
+    thread.join(5)
+    assert not thread.is_alive() and not errors
+    assert results == [False]
+    assert new_summary["turn_id"] != old_summary["turn_id"]
+    assert (_read(activity.path), _read(activity.history_path), _read(activity.binding_path)) == before
+
+
+def test_activity_conflicting_rebind_same_identity_is_refused(tmp_path):
+    row, offset, raw = _activity_journal_row(tmp_path, "reply")
+    other_row, other_offset, other_raw = _activity_journal_row(tmp_path, "other")
+    activity, summary = _finished_activity(tmp_path)
+    assert activity.bind_assistant_row(row, offset, raw, turn_id=summary["turn_id"], revision=summary["revision"])
+    before = _read(activity.binding_path)
+    assert not activity.bind_assistant_row(
+        other_row, other_offset, other_raw, turn_id=summary["turn_id"], revision=summary["revision"])
+    assert _read(activity.binding_path) == before
+
+
+@pytest.mark.parametrize("mutation", ["top-float", "detail-float", "detail-extra", "top-bool"])
+def test_activity_bind_refuses_malformed_revision_and_detail_shape(tmp_path, mutation):
+    row, offset, raw = _activity_journal_row(tmp_path, "reply")
+    activity, _ = _finished_activity(tmp_path)
+    persisted = _read(activity.path)
+    if mutation == "top-float":
+        persisted["revision"] = float(persisted["revision"])
+    elif mutation == "top-bool":
+        persisted["revision"] = True
+    elif mutation == "detail-float":
+        persisted["detail"]["revision"] = float(persisted["detail"]["revision"])
+    else:
+        persisted["detail"]["extra"] = True
+    activity.path.write_text(json.dumps(persisted), encoding="utf-8")
+    assert activity.bind_assistant_row(row, offset, raw) is False
+    assert not activity.binding_path.exists()
+
+
+def _rotate_lock_at_fsync(monkeypatch, activity, schema, kind):
+    target = activity.session_dir / "lock-target"
+    target.write_text("keep")
+    real_mkstemp = live_turn.tempfile.mkstemp
+    real_fsync = live_turn.os.fsync
+    temporaries = {}
+    rotated = [False]
+
+    def mkstemp(*args, **kwargs):
+        fd, temporary = real_mkstemp(*args, **kwargs)
+        temporaries[fd] = Path(temporary)
+        return fd, temporary
+
+    def fsync(fd):
+        real_fsync(fd)
+        temporary = temporaries.get(fd)
+        if temporary is None or rotated[0]:
+            return
+        payload = json.loads(temporary.read_text(encoding="utf-8"))
+        if payload.get("schema") != schema:
+            return
+        rotated[0] = True
+        activity.lock_path.unlink()
+        if kind == "symlink":
+            activity.lock_path.symlink_to(target)
+        else:
+            replacement = os.open(activity.lock_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.close(replacement)
+
+    monkeypatch.setattr(live_turn.tempfile, "mkstemp", mkstemp)
+    monkeypatch.setattr(live_turn.os, "fsync", fsync)
+    return target, rotated
+
+
+@pytest.mark.parametrize("kind", ["symlink", "regular"])
+def test_activity_history_lock_rotation_after_fsync_prevents_publication(tmp_path, monkeypatch, kind):
+    activity = _activity(tmp_path)
+    activity.start()
+    target, rotated = _rotate_lock_at_fsync(
+        monkeypatch, activity, live_turn.ACTIVITY_HISTORY_SCHEMA, kind)
+    summary = activity.finish()
+    assert rotated[0]
+    assert summary["detail"]["available"] is False
+    assert activity._history_published is False
+    assert _read(activity.path)["detail"]["available"] is False
+    assert not activity.history_path.exists()
+    assert not activity.binding_path.exists()
+    assert not list(activity.path.parent.glob(".activity.*.tmp"))
+    if kind == "symlink":
+        assert activity.lock_path.is_symlink()
+        assert target.read_text() == "keep"
+    else:
+        assert activity.lock_path.is_file() and not activity.lock_path.is_symlink()
+
+
+@pytest.mark.parametrize("kind", ["symlink", "regular"])
+def test_activity_binding_lock_rotation_after_fsync_preserves_previous_files(tmp_path, monkeypatch, kind):
+    row, offset, raw = _activity_journal_row(tmp_path, "reply")
+    activity, _ = _finished_activity(tmp_path)
+    before = (_read(activity.path), _read(activity.history_path))
+    target, rotated = _rotate_lock_at_fsync(
+        monkeypatch, activity, live_turn.ACTIVITY_BINDING_SCHEMA, kind)
+    assert activity.bind_assistant_row(row, offset, raw) is False
+    assert rotated[0]
+    assert (_read(activity.path), _read(activity.history_path)) == before
+    assert not activity.binding_path.exists()
+    assert not list(activity.path.parent.glob(".activity.*.tmp"))
+    if kind == "symlink":
+        assert activity.lock_path.is_symlink()
+        assert target.read_text() == "keep"
+    else:
+        assert activity.lock_path.is_file() and not activity.lock_path.is_symlink()
+
+
+def test_activity_contended_callback_checks_ownership_before_instance_lock(tmp_path, monkeypatch):
+    import fcntl
+    import signal
+
+    row, offset, raw = _activity_journal_row(tmp_path, "reply")
+    other, _ = _finished_activity(tmp_path)
+    owner = _activity(tmp_path)
+    directory_locked = threading.Event()
+    other_waiting = threading.Event()
+    results = []
+    errors = []
+    real_flock = live_turn.fcntl.flock
+    original_name = threading.current_thread().name
+    other_thread = None
+
+    def start_other():
+        nonlocal other_thread
+        other_thread = threading.Thread(target=other.start, name="activity-other")
+        other_thread.start()
+
+    def flock(fd, operation):
+        if operation == fcntl.LOCK_EX and stat.S_ISDIR(os.fstat(fd).st_mode):
+            if threading.current_thread().name == original_name:
+                result = real_flock(fd, operation)
+                directory_locked.set()
+                start_other()
+                return result
+            if threading.current_thread().name == "activity-other":
+                other_waiting.set()
+        return real_flock(fd, operation)
+
+    reads = [0]
+
+    def clock():
+        reads[0] += 1
+        if reads[0] == 2:
+            assert other_waiting.wait(2)
+            results.append(other.bind_assistant_row(row, offset, raw))
+        return float(reads[0])
+
+    def alarm(_signum, _frame):
+        raise TimeoutError("contended callback deadlocked")
+
+    monkeypatch.setattr(live_turn.fcntl, "flock", flock)
+    owner.mono_clock = clock
+    old = signal.signal(signal.SIGALRM, alarm)
+    signal.alarm(3)
+    try:
+        owner.start()
+    except BaseException as exc:
+        errors.append(exc)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
+    if other_thread is not None:
+        other_thread.join(5)
+    assert not errors
+    assert directory_locked.is_set() and other_waiting.is_set()
+    assert other_thread is not None and not other_thread.is_alive()
+    assert results == [False]
+    assert not live_turn._ACTIVITY_LOCK_OWNERS
