@@ -1106,7 +1106,9 @@ class Agent:
         rec = {"ts": round(now(), 3), "turn": self.meta["turn"], "kind": kind, **fields}
         line = (json.dumps(rec, ensure_ascii=False).encode("utf-8", errors="replace").decode("utf-8") + "\n").encode(
             "utf-8", errors="replace")
-        with open(self.log_dir / "journal.jsonl", "a+b") as f:
+        journal_fd = _live_turn._open_session_regular(
+            self.h.resolve(), ("log", "journal.jsonl"), os.O_RDWR | os.O_CREAT, 0o600)
+        with os.fdopen(journal_fd, "a+b") as f:
             offset = f.tell()
             f.write(line)
             f.flush()

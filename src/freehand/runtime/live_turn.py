@@ -79,6 +79,50 @@ def _redact(value: str) -> str:
     return _CREDENTIALS.sub("[redacted]", value)
 
 
+def _open_directory_at(root_fd: int, name: str, *, create: bool = False) -> int:
+    if create:
+        try:
+            os.mkdir(name, mode=0o700, dir_fd=root_fd)
+        except FileExistsError:
+            pass
+    return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+
+
+def _open_regular_at(root_fd: int, parts: tuple[str, ...], flags: int, mode: int = 0o600) -> int:
+    current = os.dup(root_fd)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current)
+            os.close(current)
+            current = next_fd
+        fd = os.open(parts[-1], flags | os.O_NOFOLLOW, mode, dir_fd=current)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            raise OSError("activity input is not a regular file")
+        os.close(current)
+        return fd
+    except Exception:
+        os.close(current)
+        raise
+
+
+def _open_session_regular(session_dir: Path, parts: tuple[str, ...], flags: int, mode: int = 0o600) -> int:
+    root_fd = os.open(session_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        return _open_regular_at(root_fd, parts, flags, mode)
+    finally:
+        os.close(root_fd)
+
+
+def _finite_timestamp(value: Any) -> bool:
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, ValueError):
+        return False
+
+
 def _finite(value: Any, default: float = 0.0) -> float:
     if type(value) not in (int, float):
         return default
@@ -895,23 +939,34 @@ class TurnActivity:
         self.last_error: Exception | None = None
         self._history = self._read_history()
 
+    def _open_safe_read(self, path: Path) -> int | None:
+        try:
+            relative = path.relative_to(self.session_dir)
+            return _open_session_regular(self.session_dir, relative.parts, os.O_RDONLY)
+        except (OSError, ValueError):
+            return None
+
     def _safe_read_path(self, path: Path) -> bool:
-        current = path.parent
-        while current != current.parent:
-            if current.is_symlink():
-                return False
-            current = current.parent
-        return not path.is_symlink()
+        fd = self._open_safe_read(path)
+        if fd is None:
+            return False
+        os.close(fd)
+        return True
+
+    def _read_private_json(self, path: Path, max_bytes: int) -> Any:
+        if not path.exists() and not path.is_symlink():
+            raise FileNotFoundError(path)
+        fd = self._open_safe_read(path)
+        if fd is None:
+            raise ValueError("unsafe activity input")
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            if os.fstat(stream.fileno()).st_size > max_bytes:
+                raise ValueError("activity input is too large")
+            return json.load(stream)
 
     def _read_history(self, *, strict: bool = False) -> list[dict[str, Any]]:
         try:
-            info = self.history_path.lstat()
-            if (not stat.S_ISREG(info.st_mode) or not self._safe_read_path(self.history_path)
-                    or info.st_size > ACTIVITY_HISTORY_BYTES):
-                if strict:
-                    raise ValueError("invalid activity history")
-                return []
-            value = json.loads(self.history_path.read_text(encoding="utf-8"))
+            value = self._read_private_json(self.history_path, ACTIVITY_HISTORY_BYTES)
             summaries = value.get("summaries") if isinstance(value, dict) else None
             if (not isinstance(value, dict) or value.get("schema") != ACTIVITY_HISTORY_SCHEMA
                     or not isinstance(summaries, list)):
@@ -1124,9 +1179,12 @@ class TurnActivity:
                 return occurrence if isinstance(occurrence, str) else uuid.uuid4().hex
             if not isinstance(occurrence, str) or not _OPAQUE_ID.fullmatch(occurrence):
                 occurrence = uuid.uuid4().hex
+            if occurrence in self._late_terminal:
+                return occurrence
+            if occurrence in self._evicted_open:
+                self.update(occurrence, status=status, result_code=result_code)
+                return occurrence
             if occurrence in self._evicted:
-                if occurrence in self._evicted_open:
-                    self.update(occurrence, status=status, result_code=result_code)
                 return occurrence
             if occurrence in self._seen:
                 self.update(occurrence, status=status, result_code=result_code)
@@ -1335,15 +1393,31 @@ class TurnActivity:
             self._write_history_entries_locked(history)
 
     def _with_file_lock(self, operation: Callable[[], None]) -> None:
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.lock_path, "a+") as lock:
-            if fcntl is not None:
-                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-            try:
-                operation()
-            finally:
+        root_fd = None
+        directory_fd = None
+        try:
+            root_fd = os.open(self.session_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            directory_fd = _open_directory_at(root_fd, ".state", create=True)
+            lock_fd = _open_regular_at(directory_fd, ("activity.lock",), os.O_RDWR | os.O_CREAT)
+            with os.fdopen(lock_fd, "a+") as lock:
                 if fcntl is not None:
-                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                try:
+                    operation()
+                finally:
+                    if fcntl is not None:
+                        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if exc.errno not in (2, 20, 21, 40):
+                raise
+            return
+        finally:
+            if directory_fd is not None:
+                os.close(directory_fd)
+            if root_fd is not None:
+                os.close(root_fd)
 
     @staticmethod
     def _valid_binding(value: Any) -> bool:
@@ -1358,7 +1432,7 @@ class TurnActivity:
             return False
         if journal["kind"] != "assistant" or type(journal["turn"]) is not int or journal["turn"] < 0:
             return False
-        if type(journal["ts"]) not in (int, float) or not math.isfinite(journal["ts"]):
+        if not _finite_timestamp(journal["ts"]):
             return False
         if type(journal["offset"]) is not int or journal["offset"] < 0:
             return False
@@ -1367,11 +1441,7 @@ class TurnActivity:
 
     def _read_bindings(self) -> list[dict[str, Any]]:
         try:
-            info = self.binding_path.lstat()
-            if (not stat.S_ISREG(info.st_mode) or not self._safe_read_path(self.binding_path)
-                    or info.st_size > ACTIVITY_HISTORY_BYTES):
-                return []
-            value = json.loads(self.binding_path.read_text(encoding="utf-8"))
+            value = self._read_private_json(self.binding_path, ACTIVITY_HISTORY_BYTES)
             bindings = value.get("bindings") if isinstance(value, dict) else None
             if (not isinstance(value, dict) or set(value) != {"schema", "bindings"}
                     or value.get("schema") != ACTIVITY_BINDING_SCHEMA or not isinstance(bindings, list)
@@ -1393,14 +1463,14 @@ class TurnActivity:
                               "offset": offset, "sha256": digest}}
 
         def write() -> None:
-            try:
-                with open(self.session_dir / "log" / "journal.jsonl", "rb") as journal:
-                    journal.seek(offset)
-                    if journal.read(len(raw_line)) != raw_line \
-                            or hashlib.sha256(raw_line).hexdigest() != digest:
-                        return
-            except OSError:
+            journal_fd = self._open_safe_read(self.session_dir / "log" / "journal.jsonl")
+            if journal_fd is None:
                 return
+            with os.fdopen(journal_fd, "rb") as journal:
+                journal.seek(offset)
+                if journal.read(len(raw_line)) != raw_line \
+                        or hashlib.sha256(raw_line).hexdigest() != digest:
+                    return
             bindings = [item for item in self._read_bindings() if item["turn_id"] != self._turn_id]
             bindings.append(record)
             bindings = bindings[-32:]

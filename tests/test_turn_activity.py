@@ -1195,3 +1195,264 @@ def test_acp_new_prompt_does_not_complete_previous_generation_tool(tmp_path, mon
     assert data["counts"]["total"] == 1
     assert data["ops"][0]["status"] == "running"
     owner.finish_live_turn()
+
+
+def _finished_owner(root: Path) -> runtime_agent.Agent:
+    owner = runtime_agent.Agent(root)
+    owner.observe("model_call", turn=1)
+    owner.journal("assistant", text="final")
+    owner._turn_outcome = "final"
+    owner._mark_activity_final_reply()
+    return owner
+
+
+def test_activity_binding_refuses_symlinked_journal_and_log_parent(tmp_path):
+    for linked_parent in (False, True):
+        root = tmp_path / ("parent" if linked_parent else "leaf")
+        owner = _finished_owner(root)
+        journal = root / "log" / "journal.jsonl"
+        saved = journal.read_bytes()
+        if linked_parent:
+            target = tmp_path / "parent-target"
+            target.mkdir()
+            journal.unlink()
+            (root / "log").rename(tmp_path / "log-old")
+            (root / "log").symlink_to(target, target_is_directory=True)
+            (target / "journal.jsonl").write_bytes(saved)
+        else:
+            target = tmp_path / "journal-target"
+            target.write_bytes(saved)
+            journal.unlink()
+            journal.symlink_to(target)
+        owner.finish_live_turn()
+        assert not owner.turn_activity.binding_path.exists()
+        actual = target / "journal.jsonl" if linked_parent else target
+        assert actual.read_bytes() == saved
+
+
+def test_activity_binding_refuses_symlinked_state_before_creating_lock(tmp_path):
+    owner = runtime_agent.Agent(tmp_path / "root")
+    owner.observe("model_call", turn=1)
+    owner.turn_activity.start()
+    owner.turn_activity.finish()
+    target = tmp_path / "actual-state"
+    target.mkdir()
+    (tmp_path / "root" / ".state").rename(tmp_path / "old-state")
+    (tmp_path / "root" / ".state").symlink_to(target, target_is_directory=True)
+    owner.turn_activity._final_summary = owner.turn_activity.summary()
+    owner.turn_activity._history_published = True
+    owner.turn_activity.bind_assistant_row({"turn": 0, "ts": 1.0}, 0, b"{}\n")
+    assert not (target / "activity.lock").exists()
+    assert not owner.turn_activity.binding_path.exists()
+
+
+def test_activity_binding_drops_huge_timestamp_and_publishes_valid_reply(tmp_path):
+    owner = _finished_owner(tmp_path)
+    binding = owner.turn_activity.binding_path
+    binding.parent.mkdir(parents=True, exist_ok=True)
+    valid = {"turn_id": _new_id(), "revision": 1,
+             "journal": {"kind": "assistant", "turn": 0, "ts": 1.0, "offset": 0, "sha256": "0" * 64}}
+    invalid = dict(valid, turn_id=_new_id(), journal=dict(valid["journal"], ts=10**400))
+    binding.write_text(json.dumps({"schema": live_turn.ACTIVITY_BINDING_SCHEMA,
+                                   "bindings": [invalid, valid]}))
+    assert len(owner.turn_activity._read_bindings()) == 0
+    owner.finish_live_turn()
+    data = _read(binding)
+    assert len(data["bindings"]) == 1
+    assert data["bindings"][0]["turn_id"] == owner.turn_activity._turn_id
+
+
+def test_acp_new_prompt_ignores_prior_ambiguity_for_fresh_failure(tmp_path, monkeypatch):
+    owner = runtime_agent.Agent(tmp_path)
+    owner.observe("model_call", turn=1)
+    owner.cfg.update(stream_idle_timeout_ms=1000, acp_active_wait_max_s=0)
+    receipt = tmp_path / "wake.receipt"
+    sent = [("wake", receipt)]
+    owner.take_acp_wake = lambda: sent.pop(0) if sent else None
+    client = _acp_client(tmp_path, [])
+    _stub_child(monkeypatch)
+
+    def send(**message):
+        if message.get("method") != "session/prompt":
+            return
+        if message["id"] == 1:
+            client.inbox.put(_acp_update("tool_call", toolCallId="one", kind="read", status="in_progress"))
+        elif message["id"] == 2:
+            client.inbox.put(_acp_update("tool_call", toolCallId="one", kind="read", status="in_progress"))
+            client.inbox.put({"id": 2, "result": {"stopReason": "end_turn"}})
+            client.inbox.put(_acp_update("tool_call_update", toolCallId="one", status="failed"))
+            client.inbox.put({"id": 1, "result": {"stopReason": "end_turn"}})
+
+    client._send = send
+    client.inbox = queue.Queue()
+    client.prompt(owner, [{"type": "text", "text": "primary"}])
+    assert owner.turn_activity.snapshot()["counts"]["failed"] == 0
+
+    client.inbox = queue.Queue()
+    for message in [
+        _acp_update("tool_call", toolCallId="one", kind="read", status="in_progress"),
+        _acp_update("tool_call_update", toolCallId="one", status="failed"),
+        {"id": 3, "result": {"stopReason": "end_turn"}},
+        None,
+    ]:
+        client.inbox.put(message)
+    client.prompt(owner, [{"type": "text", "text": "fresh"}])
+    data = _read(owner.turn_activity.path)
+    assert data["counts"]["total"] == 3
+    assert data["counts"]["failed"] == 1
+    assert data["ops"][-1]["status"] == "failed"
+    assert len({op["call_id"] for op in data["ops"]}) == 3
+    owner.finish_live_turn()
+
+
+def test_acp_evicted_open_failure_is_not_a_new_start(tmp_path, monkeypatch):
+    owner = runtime_agent.Agent(tmp_path)
+    owner.observe("model_call", turn=1)
+    messages = [_acp_update("tool_call", toolCallId="read-0", kind="read", status="in_progress")]
+    for index in range(1, 321):
+        raw = f"read-{index}"
+        messages.extend([
+            _acp_update("tool_call", toolCallId=raw, kind="read", status="completed"),
+            _acp_update("tool_call_update", toolCallId=raw, status="completed"),
+        ])
+    messages.extend([
+        _acp_update("tool_call_update", toolCallId="read-0", status="failed"),
+        {"id": 1, "result": {"stopReason": "end_turn"}},
+    ])
+    client = _acp_client(tmp_path, messages)
+    _stub_child(monkeypatch)
+    client.prompt(owner, [{"type": "text", "text": "primary"}])
+    activity = owner.turn_activity
+    assert activity.snapshot()["counts"]["total"] == 321
+    assert activity.snapshot()["counts"]["failed"] == 1
+    first_id = owner._acp_prompt_evidence["tools"][0]["_acp_id"]
+    activity.operation(first_id, "read", status="failed")
+    activity.operation(first_id, "read", status="failed")
+    assert activity.snapshot()["counts"]["total"] == 321
+    assert activity.snapshot()["counts"]["failed"] == 1
+    owner.finish_live_turn()
+
+
+def test_acp_matching_tables_are_bounded_for_running_and_concurrent_starts(tmp_path, monkeypatch):
+    owner = runtime_agent.Agent(tmp_path)
+    owner.observe("model_call", turn=1)
+    messages = [
+        _acp_update("tool_call", toolCallId=f"read-{index}", kind="read", status="in_progress")
+        for index in range(400)
+    ]
+    messages.append({"id": 1, "result": {"stopReason": "end_turn"}})
+    client = _acp_client(tmp_path, messages)
+    _stub_child(monkeypatch)
+    client.prompt(owner, [{"type": "text", "text": "primary"}])
+    assert len(client._occurrences) <= 256
+    assert len(client._dispatch_tools) <= 256
+    assert len(client._ambiguous_raw) <= 256
+    assert len(client._dispatch_prompts) <= 256
+    assert not client._active_dispatches
+    owner.finish_live_turn()
+
+    other = runtime_agent.Agent(tmp_path / "concurrent")
+    other.observe("model_call", turn=1)
+    other.cfg.update(stream_idle_timeout_ms=1000, acp_active_wait_max_s=0)
+    receipt = tmp_path / "concurrent.receipt"
+    sent = [("wake", receipt)]
+    other.take_acp_wake = lambda: sent.pop(0) if sent else None
+    client = _acp_client(tmp_path / "concurrent", [])
+    _stub_child(monkeypatch)
+
+    def send(**message):
+        if message.get("method") != "session/prompt":
+            return
+        if message["id"] == 2:
+            for index in range(400):
+                client.inbox.put(_acp_update(
+                    "tool_call", toolCallId=f"shared-{index}", kind="read", status="in_progress"))
+            client.inbox.put({"id": 2, "result": {"stopReason": "end_turn"}})
+            client.inbox.put({"id": 1, "result": {"stopReason": "end_turn"}})
+
+    client._send = send
+    client.inbox = queue.Queue()
+    client.prompt(other, [{"type": "text", "text": "primary"}])
+    assert len(client._ambiguous_raw) <= 256
+    assert len(client._occurrences) <= 256
+    assert len(client._dispatch_tools) <= 256
+    assert not client._dispatch_prompts
+    other.finish_live_turn()
+
+
+def test_acp_sequential_dispatches_leave_no_dispatch_prompt_metadata(tmp_path, monkeypatch):
+    owner = runtime_agent.Agent(tmp_path)
+    owner.observe("model_call", turn=1)
+    client = _acp_client(tmp_path, [])
+    _stub_child(monkeypatch)
+    for request_id in range(1, 151):
+        client.inbox = queue.Queue()
+        client.inbox.put({"id": request_id, "result": {"stopReason": "end_turn"}})
+        client.inbox.put(None)
+        client.prompt(owner, [{"type": "text", "text": f"prompt-{request_id}"}])
+        assert not client._active_dispatches
+    assert len(client._dispatch_prompts) <= 256
+    assert not client._dispatch_prompts
+    owner.finish_live_turn()
+
+
+def test_acp_forgotten_terminal_start_is_not_a_new_occurrence(tmp_path, monkeypatch):
+    owner = runtime_agent.Agent(tmp_path)
+    owner.observe("model_call", turn=1)
+    messages = [
+        _acp_update("tool_call", toolCallId=f"read-{index}", kind="read", status="completed")
+        for index in range(257)
+    ]
+    messages.extend([
+        _acp_update("tool_call", toolCallId="read-0", kind="read", status="completed"),
+        {"id": 1, "result": {"stopReason": "end_turn"}},
+    ])
+    client = _acp_client(tmp_path, messages)
+    _stub_child(monkeypatch)
+    client.prompt(owner, [{"type": "text", "text": "primary"}])
+    data = _read(owner.turn_activity.path)
+    assert data["counts"]["total"] == 257
+    assert owner.meta["tool_calls"] == 257
+    assert len(data["ops"]) <= live_turn.ACTIVITY_SHOWN_OPS
+    assert len(client._occurrences) <= 256
+    assert len(client._dispatch_tools) <= 256
+    assert len(client._terminal_occurrences) <= 256
+    owner.finish_live_turn()
+
+
+def test_activity_lock_leaf_symlink_is_refused_without_touching_target(tmp_path):
+    owner = _finished_owner(tmp_path)
+    activity = owner.turn_activity
+    activity.start()
+    activity.finish()
+    target = tmp_path / "lock-target"
+    target.write_text("keep")
+    activity.lock_path.unlink()
+    activity.lock_path.symlink_to(target)
+    activity._final_summary = activity.summary()
+    activity._history_published = True
+    activity.bind_assistant_row({"turn": 0, "ts": 1.0}, 0, b"{}\n")
+    assert target.read_text() == "keep"
+    assert activity.lock_path.is_symlink()
+    assert not activity.binding_path.exists()
+
+
+def test_agent_journal_refuses_symlinked_log_parent_and_leaf(tmp_path):
+    for linked_parent in (False, True):
+        root = tmp_path / ("parent-write" if linked_parent else "leaf-write")
+        owner = runtime_agent.Agent(root)
+        journal = root / "log" / "journal.jsonl"
+        target = tmp_path / ("parent-write-target" if linked_parent else "leaf-write-target")
+        if linked_parent:
+            target.mkdir()
+            (root / "log").rename(root / "log-old")
+            (root / "log").symlink_to(target, target_is_directory=True)
+            (target / "journal.jsonl").write_text("keep")
+        else:
+            target.write_text("keep")
+            journal.unlink(missing_ok=True)
+            journal.symlink_to(target)
+        with __import__("pytest").raises(OSError):
+            owner.journal("assistant", text="must not be written")
+        actual = target / "journal.jsonl" if linked_parent else target
+        assert actual.read_text() == "keep"
