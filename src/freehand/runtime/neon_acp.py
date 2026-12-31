@@ -625,8 +625,13 @@ class Client:
         self.sequence = 0
         self._occurrences: collections.OrderedDict[str, collections.OrderedDict[int, str]] = collections.OrderedDict()
         self._dispatch_tools: collections.OrderedDict[tuple[int, str], str] = collections.OrderedDict()
-        self._terminal_occurrences: collections.OrderedDict[str, None] = collections.OrderedDict()
+        self._terminal_occurrences: collections.OrderedDict[str, str] = collections.OrderedDict()
         self._ambiguous_raw: collections.OrderedDict[str, None] = collections.OrderedDict()
+        self._ambiguous_overflow: collections.OrderedDict[str, None] = collections.OrderedDict()
+        self._ambiguity_overflowed = False
+        self._retired_raw: collections.OrderedDict[str, str] = collections.OrderedDict()
+        # Logical ID -> raw ACP ID. Open tools are bounded independently of terminal history.
+        self._open_occurrences: collections.OrderedDict[str, str] = collections.OrderedDict()
         self._active_dispatches: set[int] = set()
         self._dispatch_prompts: collections.OrderedDict[int, int] = collections.OrderedDict()
         self._prompt_generation = 0
@@ -830,7 +835,8 @@ class Client:
                             item = {**item, "_freehand_active_serials": active,
                                     "_freehand_prompt_generation": self._prompt_generation}
                         if active_serial is not None:
-                            item = {**item, "_freehand_prompt_serial": active_serial}
+                            item = {**item, "_freehand_prompt_serial": active_serial,
+                                    "_freehand_prompt_serial_inferred": "id" not in msg}
                         if stream_chat is not None:
                             item = {**item, "_freehand_chat_request_id": stream_chat}
                         produced = update(item)
@@ -921,6 +927,10 @@ class Client:
         self._dispatch_tools = collections.OrderedDict()
         self._terminal_occurrences = collections.OrderedDict()
         self._ambiguous_raw = collections.OrderedDict()
+        self._ambiguous_overflow = collections.OrderedDict()
+        self._ambiguity_overflowed = False
+        self._retired_raw = collections.OrderedDict()
+        self._open_occurrences = collections.OrderedDict()
         self._active_dispatches = set()
         self._dispatch_prompts = collections.OrderedDict()
         self._prompt_generation = 0
@@ -941,6 +951,10 @@ class Client:
         self._dispatch_tools.clear()
         self._terminal_occurrences.clear()
         self._ambiguous_raw.clear()
+        self._ambiguous_overflow.clear()
+        self._ambiguity_overflowed = False
+        self._retired_raw.clear()
+        self._open_occurrences.clear()
         self._dispatch_prompts.clear()
         self._active_dispatches.clear()
 
@@ -949,14 +963,37 @@ class Client:
         while len(table) > limit:
             table.popitem(last=False)
 
+    def _poison_raw(self, key: str) -> None:
+        self._ambiguous_overflow[key] = None
+        self._ambiguous_overflow.move_to_end(key)
+        while len(self._ambiguous_overflow) > 256:
+            self._ambiguous_overflow.popitem(last=False)
+            # If even the overflow set cannot retain every poisoned ID, fail closed globally.
+            self._ambiguity_overflowed = True
+
+    def _mark_ambiguous(self, key: str) -> None:
+        self._ambiguous_raw[key] = None
+        self._ambiguous_raw.move_to_end(key)
+        while len(self._ambiguous_raw) > 256:
+            ambiguous, _ = self._ambiguous_raw.popitem(last=False)
+            # Once ambiguous, a raw ID must never become attributable merely through cache eviction.
+            self._poison_raw(ambiguous)
+
+    def _register_open(self, key: str, logical_id: str) -> None:
+        self._open_occurrences[logical_id] = key
+        self._open_occurrences.move_to_end(logical_id)
+        while len(self._open_occurrences) > 256:
+            _evicted, evicted_key = self._open_occurrences.popitem(last=False)
+            # An evicted open tool must not be confused with a sole remaining tool with the same raw ID.
+            self._poison_raw(evicted_key)
+
+    def _raw_open(self, key: str) -> set[str]:
+        return {logical_id for logical_id, raw_key in self._open_occurrences.items() if raw_key == key}
+
     def _track_occurrence(self, key: str, serial: int | None, logical_id: str) -> None:
         if serial is None or serial not in self._active_dispatches:
-            self._ambiguous_raw[key] = None
-            while len(self._ambiguous_raw) > 256:
-                ambiguous, _ = self._ambiguous_raw.popitem(last=False)
-                # Forget untagged provenance as well: an untagged update must not become attributable
-                # merely because its ambiguity marker was evicted.
-                self._occurrences.pop(ambiguous, None)
+            self._mark_ambiguous(key)
+            self._register_open(key, logical_id)
             return
         candidates = self._occurrences.get(key)
         if candidates is None:
@@ -971,14 +1008,18 @@ class Client:
         self._dispatch_tools.move_to_end((serial, key))
         self._bounded(self._occurrences)
         self._bounded(self._dispatch_tools)
+        self._register_open(key, logical_id)
         if len(candidates) > 1:
-            self._ambiguous_raw[key] = None
-            self._ambiguous_raw.move_to_end(key)
-            while len(self._ambiguous_raw) > 256:
-                ambiguous, _ = self._ambiguous_raw.popitem(last=False)
-                self._occurrences.pop(ambiguous, None)
+            self._mark_ambiguous(key)
 
-    def _forget_terminal(self, logical_id: str) -> None:
+    def _forget_terminal(self, logical_id: str, raw_key: str | None = None) -> None:
+        self._retired_raw[logical_id] = raw_key or ""
+        while len(self._retired_raw) > 256:
+            self._retired_raw.popitem(last=False)
+        open_key = self._open_occurrences.pop(logical_id, None)
+        raw_key = raw_key or open_key
+        if raw_key:
+            self._poison_raw(raw_key)
         for pair, recorded in list(self._dispatch_tools.items()):
             if recorded == logical_id:
                 self._dispatch_tools.pop(pair, None)
@@ -989,13 +1030,48 @@ class Client:
             if not candidates:
                 self._occurrences.pop(key, None)
 
-    def _track_terminal(self, logical_id: str) -> None:
-        self._terminal_occurrences[logical_id] = None
+    def _track_terminal(self, logical_id: str, raw_key: str) -> None:
+        self._terminal_occurrences[logical_id] = raw_key
         self._terminal_occurrences.move_to_end(logical_id)
         while len(self._terminal_occurrences) > 256:
-            oldest, _ = self._terminal_occurrences.popitem(last=False)
-            self._forget_terminal(oldest)
+            oldest, oldest_key = self._terminal_occurrences.popitem(last=False)
+            self._forget_terminal(oldest, oldest_key)
         self._bounded(self._dispatch_prompts)
+
+    def _raw_update_owner(self, key: str, candidates: collections.OrderedDict,
+                          serial: int | None, deterministic_id: str | None,
+                          tools: dict[str, dict], active_serials: list[int],
+                          serial_inferred: bool = False) -> str | None:
+        raw_open = self._raw_open(key)
+        poisoned = (self._ambiguity_overflowed or key in self._ambiguous_raw
+                    or key in self._ambiguous_overflow)
+        if serial is not None and serial_inferred and poisoned:
+            # The last active request is not evidence for an ID already seen under another dispatch.
+            serial = None
+        logical_id = self._dispatch_tools.get((serial, key)) if serial is not None else None
+        if serial is not None:
+            # An exact dispatch mapping remains useful even when the raw ID is ambiguous.
+            if logical_id is None and serial in candidates:
+                logical_id = candidates[serial]
+            if logical_id is None and not poisoned:
+                if deterministic_id in tools:
+                    logical_id = deterministic_id
+                if logical_id is None and len(raw_open) == 1:
+                    # Terminal/occurrence caches may evict the mapping, but a unique open tool remains
+                    # recoverable across handoff. Completed tools have already left this set.
+                    logical_id = next(iter(raw_open))
+                if logical_id is None and len(candidates) == 1:
+                    logical_id = next(iter(candidates.values()))
+            if logical_id not in tools or logical_id not in raw_open:
+                return None
+            return logical_id
+        # A sole active request is not provenance after an earlier ambiguous ID or retired raw ID.
+        if poisoned or len(active_serials) != 1 or len(raw_open) != 1:
+            return None
+        logical_id = next(iter(raw_open))
+        if logical_id not in tools or logical_id in self._retired_raw:
+            return None
+        return logical_id
 
     @staticmethod
     def _logical_id(serial: int, key: str) -> str:
@@ -1111,6 +1187,14 @@ class Client:
         ambiguous_raw = getattr(self, "_ambiguous_raw", None)
         if not isinstance(ambiguous_raw, collections.OrderedDict):
             ambiguous_raw = self._ambiguous_raw = collections.OrderedDict()
+        if not hasattr(self, "_ambiguous_overflow"):
+            self._ambiguous_overflow = collections.OrderedDict()
+        if not hasattr(self, "_ambiguity_overflowed"):
+            self._ambiguity_overflowed = False
+        if not hasattr(self, "_retired_raw"):
+            self._retired_raw = collections.OrderedDict()
+        if not hasattr(self, "_open_occurrences"):
+            self._open_occurrences = collections.OrderedDict()
         self._active_dispatches = getattr(self, "_active_dispatches", set())
         if not hasattr(self, "_dispatch_prompts"):
             self._dispatch_prompts = collections.OrderedDict()
@@ -1163,8 +1247,10 @@ class Client:
                 if not key:
                     raise ProtocolError("ACP tool update has no identifier.")
                 serial = item.get("_freehand_prompt_serial")
+                serial_inferred = item.get("_freehand_prompt_serial_inferred") is True
                 if type(serial) is not int or serial < 1:
                     serial = None
+                    serial_inferred = False
                 active_serials = item.get("_freehand_active_serials")
                 if not isinstance(active_serials, list):
                     active_serials = list(self._active_dispatches)
@@ -1175,11 +1261,8 @@ class Client:
                     mutated = True
                 if item.get("status") in TERMINAL_STATUSES:
                     has_terminal_tool = True
-                if kind == "tool_call_update" and key in ambiguous_raw:
-                    return None
                 is_start = kind == "tool_call"
                 candidates = occurrences.get(key, {})
-                logical_id = dispatch_tools.get((serial, key)) if serial is not None else None
                 deterministic_id = self._logical_id(serial, key) if serial is not None else None
                 if is_start:
                     if serial is None or serial not in self._active_dispatches:
@@ -1188,31 +1271,20 @@ class Client:
                         logical_id = uuid.uuid4().hex
                         self._track_occurrence(key, serial, logical_id)
                     else:
-                        if logical_id is None and deterministic_id in tools:
-                            logical_id = deterministic_id
+                        logical_id = dispatch_tools.get((serial, key))
                         if logical_id is None:
                             logical_id = deterministic_id
-                        self._track_occurrence(key, serial, logical_id)
                         prior_start = tools.get(logical_id)
-                        if prior_start and prior_start.get("status") in TERMINAL_STATUSES:
+                        if ((prior_start and prior_start.get("status") in TERMINAL_STATUSES)
+                                or logical_id in terminal_occurrences or logical_id in self._retired_raw):
                             return None
+                        self._track_occurrence(key, serial, logical_id)
                 else:
-                    if serial is not None:
-                        if logical_id is None and deterministic_id in tools:
-                            logical_id = deterministic_id
-                        if logical_id is None and len(candidates) == 1:
-                            logical_id = next(iter(candidates.values()))
-                        if logical_id is None or logical_id not in tools:
-                            return None
-                    else:
-                        # With no dispatch tag, only a single current dispatch and a single raw-ID
-                        # candidate are safe. Reused IDs across dispatches fail closed.
-                        if key in ambiguous_raw or len(active_serials) != 1 or len(candidates) != 1:
-                            return None
-                        logical_id = next(iter(candidates.values()))
-                        if logical_id not in tools:
-                            return None
-                if logical_id in terminal_occurrences:
+                    logical_id = self._raw_update_owner(
+                        key, candidates, serial, deterministic_id, tools, active_serials, serial_inferred)
+                    if logical_id is None:
+                        return None
+                if logical_id in terminal_occurrences or logical_id in self._retired_raw:
                     return None
                 prior = tools.get(logical_id, {})
                 tool = _tool(item, prior)
@@ -1231,7 +1303,8 @@ class Client:
                     if terminal:
                         terminal_tool_ids.add(logical_id)
                         has_terminal_tool = True
-                        self._track_terminal(logical_id)
+                        self._track_terminal(logical_id, key)
+                        self._open_occurrences.pop(logical_id, None)
                     was_active = prior.get("status") in ("pending", "in_progress")
                     _publish_live_tool(agent, logical_id, tool, immediate=not prior or terminal or was_active,
                                        logical_id=logical_id, activity_start=not prior)

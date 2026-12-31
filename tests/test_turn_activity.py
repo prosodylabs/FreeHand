@@ -1456,3 +1456,284 @@ def test_agent_journal_refuses_symlinked_log_parent_and_leaf(tmp_path):
             owner.journal("assistant", text="must not be written")
         actual = target / "journal.jsonl" if linked_parent else target
         assert actual.read_text() == "keep"
+
+
+def _open_fds() -> set[int]:
+    return {int(item) for item in os.listdir("/proc/self/fd") if item.isdigit()}
+
+
+def test_journal_kernel_append_and_post_write_offset_under_overlap(tmp_path, monkeypatch):
+    import fcntl
+    import threading
+
+    original_fdopen = live_turn.os.fdopen
+    monkeypatch.setattr(runtime_agent, "now", lambda: 1000.0)
+    for other_length in (4000, 16, 64):
+        root = tmp_path / str(other_length)
+        owner = runtime_agent.Agent(root)
+        journal = root / "log" / "journal.jsonl"
+        opened = threading.Event()
+        release = threading.Event()
+        errors = []
+
+        def capture(fd, mode, *args, **kwargs):
+            stream = original_fdopen(fd, mode, *args, **kwargs)
+            if threading.current_thread().name == "writer-a":
+                import fcntl
+                assert fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_APPEND
+                opened.set()
+                if not release.wait(5):
+                    raise TimeoutError("journal writer was not released")
+            return stream
+
+        monkeypatch.setattr(live_turn.os, "fdopen", capture)
+
+        def write_a():
+            try:
+                owner.journal("assistant", text="a" * 64)
+            except BaseException as exc:
+                errors.append(exc)
+
+        first = threading.Thread(target=write_a, name="writer-a")
+        first.start()
+        assert opened.wait(5)
+        # A is paused after fdopen and before write; B appends a different-length row first.
+        other = runtime_agent.Agent(root / "other")
+        other.h = root
+        other.journal("assistant", text="b" * other_length)
+        release.set()
+        first.join(5)
+        assert not first.is_alive() and not errors
+        lines = journal.read_bytes().splitlines(keepends=True)
+        assert len(lines) == 2
+        assert [json.loads(line)["text"] for line in lines] == ["b" * other_length, "a" * 64]
+        if other_length == 64:
+            assert len(lines[0]) == len(lines[1])
+        assert owner._activity_candidate_offset == len(lines[0])
+        assert journal.read_bytes()[owner._activity_candidate_offset:] == owner._activity_candidate_raw
+        fd = live_turn._open_session_regular(root, ("log", "journal.jsonl"), os.O_RDWR | os.O_APPEND)
+        try:
+            assert fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_APPEND
+        finally:
+            os.close(fd)
+        monkeypatch.setattr(live_turn.os, "fdopen", original_fdopen)
+
+
+def test_fifo_leaf_paths_fail_without_blocking(tmp_path):
+    import signal
+
+    def alarm(_signum, _frame):
+        raise RuntimeError("blocking open")
+    old = signal.signal(signal.SIGALRM, alarm)
+    try:
+        for index, relative in enumerate((
+                ".state/activity-history.json", ".state/activity-binding.json", "log/journal.jsonl")):
+            root = tmp_path / str(index)
+            signal.alarm(1)
+            try:
+                if relative.endswith("journal.jsonl"):
+                    owner = runtime_agent.Agent(root)
+                    path = owner.h / relative
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    os.mkfifo(path)
+                    with __import__("pytest").raises(OSError):
+                        owner.journal("assistant", text="no")
+                else:
+                    activity = _activity(root)
+                    path = activity.session_dir / relative
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    os.mkfifo(path)
+                    with __import__("pytest").raises((OSError, ValueError)):
+                        activity._read_private_json(path, 100)
+            finally:
+                signal.alarm(0)
+    finally:
+        signal.signal(signal.SIGALRM, old)
+
+
+def test_leaf_fstat_errors_close_descriptors(tmp_path, monkeypatch):
+    owner = runtime_agent.Agent(tmp_path)
+    activity = owner.turn_activity
+    activity.start()
+    activity.binding_path.write_text("{}")
+    owner.journal("assistant", text="final")
+    real_fstat = os.fstat
+    failures = [True]
+
+    def fail_once(fd):
+        if failures[0]:
+            failures[0] = False
+            raise OSError(5, "injected")
+        return real_fstat(fd)
+
+    monkeypatch.setattr(live_turn.os, "fstat", fail_once)
+    for operation, error in (
+        (lambda: activity._read_private_json(activity.binding_path, 100), ValueError),
+        (lambda: owner.journal("assistant", text="next"), OSError),
+        (lambda: activity._with_file_lock(lambda: True), OSError),
+    ):
+        before = _open_fds()
+        with __import__("pytest").raises(error):
+            operation()
+        assert _open_fds() == before
+        failures[0] = True
+
+
+def test_history_write_failure_does_not_publish_orphan_binding(tmp_path, monkeypatch):
+    owner = _finished_owner(tmp_path)
+    activity = owner.turn_activity
+    real_write = live_turn._atomic_activity_write
+
+    def refuse_history(path, payload):
+        if path == activity.history_path:
+            raise FileNotFoundError(path)
+        return real_write(path, payload)
+
+    monkeypatch.setattr(live_turn, "_atomic_activity_write", refuse_history)
+    owner.finish_live_turn()
+    assert activity._history_published is False
+    assert not activity.binding_path.exists()
+
+
+def test_symlinked_lock_prevents_orphan_binding(tmp_path):
+    owner = _finished_owner(tmp_path)
+    activity = owner.turn_activity
+    target = tmp_path / "lock-target"
+    target.write_text("keep")
+    activity.lock_path.unlink(missing_ok=True)
+    activity.lock_path.symlink_to(target)
+    owner.finish_live_turn()
+    assert activity._history_published is False
+    assert activity._final_summary["detail"]["available"] is False
+    assert target.read_text() == "keep"
+    assert activity.lock_path.is_symlink()
+    assert not activity.binding_path.exists()
+
+
+def test_acp_evicted_terminal_update_changes_no_output(tmp_path, monkeypatch):
+    owner = runtime_agent.Agent(tmp_path)
+    owner.observe("model_call", turn=1)
+    events = []
+    owner.observer = lambda kind, data: events.append((kind, data))
+    messages = [
+        _acp_update("tool_call", toolCallId=f"read-{index}", kind="read", status="completed")
+        for index in range(257)
+    ]
+    messages.extend([
+        _acp_update("tool_call_update", toolCallId="read-0", status="failed"),
+        {"id": 1, "result": {"stopReason": "end_turn"}},
+    ])
+    client = _acp_client(tmp_path, messages)
+    _stub_child(monkeypatch)
+    result = client.prompt(owner, [{"type": "text", "text": "primary"}])
+    activity = _read(owner.turn_activity.path)
+    assert activity["counts"]["failed"] == 0
+    assert all(tool["status"] == "completed" for tool in result["tools"])
+    assert not any(kind == "agy_tool" and data.get("status") == "failed" for kind, data in events)
+    journal = [json.loads(line) for line in (tmp_path / "log/journal.jsonl").read_text().splitlines()]
+    assert not any(row["kind"] == "agy_tool" and row["status"] == "failed" for row in journal)
+    owner.finish_live_turn()
+
+
+def test_acp_unique_open_tool_survives_completed_cache_eviction_across_handoff(tmp_path, monkeypatch):
+    owner = runtime_agent.Agent(tmp_path)
+    owner.observe("model_call", turn=1)
+    owner.cfg.update(stream_idle_timeout_ms=1000, acp_active_wait_max_s=0)
+    receipt = tmp_path / "wake.receipt"
+    sent = [("continuation", receipt)]
+    owner.take_acp_wake = lambda: sent.pop(0) if sent else None
+    client = _acp_client(tmp_path, [])
+    _stub_child(monkeypatch)
+
+    def send(**message):
+        if message.get("method") != "session/prompt":
+            return
+        if message["id"] == 1:
+            client.inbox.put(_acp_update("tool_call", toolCallId="one", kind="read", status="in_progress"))
+            for index in range(256):
+                client.inbox.put(_acp_update(
+                    "tool_call", toolCallId=f"read-{index}", kind="read", status="completed"))
+        elif message["id"] == 2:
+            client.inbox.put({"id": 1, "result": {"stopReason": "end_turn"}})
+            client.inbox.put(_acp_update("tool_call_update", toolCallId="one", status="failed"))
+            client.inbox.put({"id": 2, "result": {"stopReason": "end_turn"}})
+
+    client._send = send
+    client.inbox = queue.Queue()
+    client.prompt(owner, [{"type": "text", "text": "primary"}])
+    activity = owner.turn_activity.snapshot()
+    assert activity["counts"]["failed"] == 1
+    journal = [json.loads(line) for line in (tmp_path / "log/journal.jsonl").read_text().splitlines()]
+    assert any(row["kind"] == "agy_tool" and row["status"] == "failed" for row in journal)
+    owner.finish_live_turn()
+
+
+def test_acp_ambiguous_raw_id_stays_unresolved_after_ambiguity_eviction(tmp_path, monkeypatch):
+    owner = runtime_agent.Agent(tmp_path)
+    owner.observe("model_call", turn=1)
+    owner.cfg.update(stream_idle_timeout_ms=1000, acp_active_wait_max_s=0)
+    receipt = tmp_path / "wake.receipt"
+    sent = [("steer", receipt)]
+    owner.take_acp_wake = lambda: sent.pop(0) if sent else None
+    client = _acp_client(tmp_path, [])
+    _stub_child(monkeypatch)
+
+    def send(**message):
+        if message.get("method") != "session/prompt":
+            return
+        if message["id"] == 1:
+            client.inbox.put(_acp_update("tool_call", toolCallId="one", kind="read", status="in_progress"))
+        elif message["id"] == 2:
+            client.inbox.put(_acp_update("tool_call", toolCallId="one", kind="read", status="in_progress"))
+            for index in range(256):
+                client.inbox.put(_acp_update(
+                    "tool_call", toolCallId=f"filler-{index}", kind="read", status="completed"))
+            client.inbox.put({"id": 2, "result": {"stopReason": "end_turn"}})
+            client.inbox.put(_acp_update("tool_call_update", toolCallId="one", status="failed"))
+            client.inbox.put({"id": 1, "result": {"stopReason": "end_turn"}})
+
+    client._send = send
+    client.inbox = queue.Queue()
+    client.prompt(owner, [{"type": "text", "text": "primary"}])
+    activity = owner.turn_activity.snapshot()
+    assert activity["counts"]["total"] == 258
+    assert activity["counts"]["failed"] == 0
+    assert "one" in client._ambiguous_overflow
+    assert "one" not in client._ambiguous_raw
+    assert "one" not in owner.turn_activity.snapshot()["summary"]
+    journal = [json.loads(line) for line in (tmp_path / "log/journal.jsonl").read_text().splitlines()]
+    assert not any(row["kind"] == "agy_tool" and row["status"] == "failed" for row in journal)
+    owner.finish_live_turn()
+
+
+def test_acp_evicted_terminal_raw_id_cannot_fail_reused_open_tool(tmp_path, monkeypatch):
+    owner = runtime_agent.Agent(tmp_path)
+    owner.observe("model_call", turn=1)
+    owner.cfg.update(stream_idle_timeout_ms=1000, acp_active_wait_max_s=0)
+    receipt = tmp_path / "wake.receipt"
+    sent = [("continuation", receipt)]
+    owner.take_acp_wake = lambda: sent.pop(0) if sent else None
+    client = _acp_client(tmp_path, [])
+    _stub_child(monkeypatch)
+
+    def send(**message):
+        if message.get("method") != "session/prompt":
+            return
+        if message["id"] == 1:
+            for index in range(257):
+                client.inbox.put(_acp_update(
+                    "tool_call", toolCallId=f"read-{index}", kind="read", status="completed"))
+        elif message["id"] == 2:
+            client.inbox.put({"id": 1, "result": {"stopReason": "end_turn"}})
+            client.inbox.put(_acp_update("tool_call", toolCallId="read-0", kind="read", status="in_progress"))
+            client.inbox.put(_acp_update("tool_call_update", toolCallId="read-0", status="failed"))
+            client.inbox.put({"id": 2, "result": {"stopReason": "end_turn"}})
+
+    client._send = send
+    client.inbox = queue.Queue()
+    client.prompt(owner, [{"type": "text", "text": "primary"}])
+    activity = owner.turn_activity.snapshot()
+    assert activity["counts"]["failed"] == 0
+    assert activity["counts"]["total"] == 258
+    assert "read-0" in client._ambiguous_overflow
+    owner.finish_live_turn()

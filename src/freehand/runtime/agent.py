@@ -1107,11 +1107,18 @@ class Agent:
         line = (json.dumps(rec, ensure_ascii=False).encode("utf-8", errors="replace").decode("utf-8") + "\n").encode(
             "utf-8", errors="replace")
         journal_fd = _live_turn._open_session_regular(
-            self.h.resolve(), ("log", "journal.jsonl"), os.O_RDWR | os.O_CREAT, 0o600)
-        with os.fdopen(journal_fd, "a+b") as f:
-            offset = f.tell()
-            f.write(line)
-            f.flush()
+            self.h.resolve(), ("log", "journal.jsonl"), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+        with _live_turn._fdopen_checked(journal_fd, "a+b") as f:
+            if fcntl is not None:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            try:
+                f.write(line)
+                f.flush()
+                # Serialize offset capture with other Freehand writers; O_APPEND alone cannot do so.
+                offset = os.lseek(f.fileno(), 0, os.SEEK_CUR) - len(line)
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
         if kind == "assistant":
             self._activity_candidate = rec
             self._activity_candidate_offset = offset

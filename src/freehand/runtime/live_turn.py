@@ -90,19 +90,38 @@ def _open_directory_at(root_fd: int, name: str, *, create: bool = False) -> int:
 
 def _open_regular_at(root_fd: int, parts: tuple[str, ...], flags: int, mode: int = 0o600) -> int:
     current = os.dup(root_fd)
+    leaf_fd = None
     try:
         for part in parts[:-1]:
             next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current)
             os.close(current)
             current = next_fd
-        fd = os.open(parts[-1], flags | os.O_NOFOLLOW, mode, dir_fd=current)
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            os.close(fd)
+        # A FIFO without a writer must not block before the regular-file check runs.
+        leaf_fd = os.open(parts[-1], flags | os.O_NONBLOCK | os.O_NOFOLLOW, mode, dir_fd=current)
+        if not stat.S_ISREG(os.fstat(leaf_fd).st_mode):
             raise OSError("activity input is not a regular file")
+        current_flags = fcntl.fcntl(leaf_fd, fcntl.F_GETFL)
+        fcntl.fcntl(leaf_fd, fcntl.F_SETFL, current_flags & ~os.O_NONBLOCK)
         os.close(current)
-        return fd
+        current = -1
+        return leaf_fd
     except Exception:
-        os.close(current)
+        if leaf_fd is not None:
+            os.close(leaf_fd)
+        if current >= 0:
+            os.close(current)
+        raise
+
+
+def _fdopen_checked(fd: int, mode: str, *args: Any, **kwargs: Any):
+    """Transfer a leaf descriptor to a stream, or close it if that transfer fails."""
+    try:
+        return os.fdopen(fd, mode, *args, **kwargs)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
         raise
 
 
@@ -959,7 +978,7 @@ class TurnActivity:
         fd = self._open_safe_read(path)
         if fd is None:
             raise ValueError("unsafe activity input")
-        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+        with _fdopen_checked(fd, "r", encoding="utf-8") as stream:
             if os.fstat(stream.fileno()).st_size > max_bytes:
                 raise ValueError("activity input is too large")
             return json.load(stream)
@@ -1324,11 +1343,19 @@ class TurnActivity:
                 summary["detail"] = dict(detail)
             else:
                 try:
-                    self._append_history_locked(summary)
-                    self._history_published = True
+                    self._history_published = self._append_history_locked(summary)
+                    if not self._history_published:
+                        detail = {"available": False, "revision": self._revision}
+                        summary["detail"] = dict(detail)
+                        self._final_summary["detail"] = dict(detail)
+                        self._final_snapshot["detail"] = dict(detail)
                 except Exception as exc:  # noqa: BLE001
                     self.last_error = exc
                     self._history_published = False
+                    detail = {"available": False, "revision": self._revision}
+                    summary["detail"] = dict(detail)
+                    self._final_summary["detail"] = dict(detail)
+                    self._final_snapshot["detail"] = dict(detail)
             return copy.deepcopy(self._final_summary)
 
     def _unavailable_summary(self) -> dict[str, Any]:
@@ -1392,32 +1419,34 @@ class TurnActivity:
         if changed:
             self._write_history_entries_locked(history)
 
-    def _with_file_lock(self, operation: Callable[[], None]) -> None:
+    def _with_file_lock(self, operation: Callable[[], Any]) -> bool:
         root_fd = None
         directory_fd = None
+        completed = False
         try:
             root_fd = os.open(self.session_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             directory_fd = _open_directory_at(root_fd, ".state", create=True)
             lock_fd = _open_regular_at(directory_fd, ("activity.lock",), os.O_RDWR | os.O_CREAT)
-            with os.fdopen(lock_fd, "a+") as lock:
+            with _fdopen_checked(lock_fd, "a+") as lock:
                 if fcntl is not None:
                     fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
                 try:
-                    operation()
+                    completed = operation() is True
                 finally:
                     if fcntl is not None:
                         fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
         except FileNotFoundError:
-            return
+            return False
         except OSError as exc:
             if exc.errno not in (2, 20, 21, 40):
                 raise
-            return
+            return False
         finally:
             if directory_fd is not None:
                 os.close(directory_fd)
             if root_fd is not None:
                 os.close(root_fd)
+        return completed
 
     @staticmethod
     def _valid_binding(value: Any) -> bool:
@@ -1451,26 +1480,26 @@ class TurnActivity:
         except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
             return []
 
-    def bind_assistant_row(self, row: dict[str, Any], offset: int, raw_line: bytes) -> None:
+    def bind_assistant_row(self, row: dict[str, Any], offset: int, raw_line: bytes) -> bool:
         """Bind a frozen final summary to one exact append-only assistant journal row."""
         summary = self._final_summary
         if (self._state != "final" or not isinstance(summary, dict)
                 or not self._history_published or summary.get("detail", {}).get("available") is not True):
-            return
+            return False
         digest = hashlib.sha256(raw_line).hexdigest()
         record = {"turn_id": self._turn_id, "revision": summary["revision"],
                   "journal": {"kind": "assistant", "turn": row.get("turn"), "ts": row.get("ts"),
                               "offset": offset, "sha256": digest}}
 
-        def write() -> None:
+        def write() -> bool:
             journal_fd = self._open_safe_read(self.session_dir / "log" / "journal.jsonl")
             if journal_fd is None:
-                return
-            with os.fdopen(journal_fd, "rb") as journal:
+                return False
+            with _fdopen_checked(journal_fd, "rb") as journal:
                 journal.seek(offset)
                 if journal.read(len(raw_line)) != raw_line \
                         or hashlib.sha256(raw_line).hexdigest() != digest:
-                    return
+                    return False
             bindings = [item for item in self._read_bindings() if item["turn_id"] != self._turn_id]
             bindings.append(record)
             bindings = bindings[-32:]
@@ -1479,11 +1508,12 @@ class TurnActivity:
                 bindings.pop(0)
                 payload = _activity_json({"schema": ACTIVITY_BINDING_SCHEMA, "bindings": bindings})
             _atomic_activity_write(self.binding_path, payload)
+            return True
 
-        self._with_file_lock(write)
+        return self._with_file_lock(write)
 
-    def _append_history_locked(self, summary: dict[str, Any]) -> None:
-        def append() -> None:
+    def _append_history_locked(self, summary: dict[str, Any]) -> bool:
+        def append() -> bool:
             history = self._read_history(strict=True)
             history = [item for item in history if item.get("turn_id") != summary["turn_id"]]
             reconciled = []
@@ -1498,5 +1528,6 @@ class TurnActivity:
             self._write_history_entries_locked(reconciled)
             self._final_summary = copy.deepcopy(current)
             self._final_snapshot["detail"] = dict(current["detail"])
+            return True
 
-        self._with_file_lock(append)
+        return self._with_file_lock(append)
