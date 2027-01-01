@@ -288,6 +288,34 @@ cancelled attempts) so reloads, reconnects and multiple tabs do not start anothe
 requests have no tools or hooks, do not edit the main context, do not retry, and are cancelled after 15 seconds.
 A model may return nothing when no natural follow-up is implied; suggestions are never a promise of a next task.
 
+### Quiet status at tool boundaries
+
+Set `"quiet_status": true` in the user's `~/.freehand/config.json` before starting the interactive session.
+It is off by default and not loaded from repository settings. Remove it or set it to `false` to opt out on the
+next launch. This uses the existing native harness note, not shell hook output or an extra model request.
+With the normal status line enabled, a native tool batch can end with:
+
+```text
+… | 2027-01-02 06:32 AWST | 38% window
+[inbox] 5 open · 2 new · 1 priority · project-agents #471 · oldest 18m
+```
+
+- Clock: Perth time (UTC+08). Context: the last reported usage against the model window, **not** the changing
+  shared KV allowance. Unknown windows have no percentage. Crossing 70% suggests a checkpoint; 85% recommends
+  a structured handoff. Advice rearms after a drop of more than five percentage points below the band.
+- This opt-in also caps the existing last-resort compaction threshold at 95% of a known window, even when
+  rolling summaries are disabled. Earlier reserve and configured thresholds still apply. The normal pre-call
+  estimate includes new content, so it can trigger before a displayed percentage. Normal summary accounting,
+  cancellation, archive, reduction and recent-message checks still apply. A summary can require a model call;
+  a status note never does. There is no instruction to edit the raw transcript.
+- Inbox: reads only the private v1 summary `$XDG_STATE_HOME/agents/inbox/.status/<session-id>.json` (default
+  `~/.local/state`), not message files. New means first observed by this session, not unread. Suppress unchanged
+  counts and IDs for 15 minutes; no hint for empty, invalid, absent or stale data. Only numeric information and
+  known role labels are rendered. No acknowledgement, interruption, additional turn or inbox mutation. The
+  separate idle reminders remain responsible for progress when no tools are being used.
+- Applies to FreeHand's own loop. The external AGY/ACP transport manages its own tool loop and does not receive
+  these mid-call notes. Disabling the model status line hides notes but does not override the protection option.
+
 ### Optional context compaction
 
 Context remains model-managed by default: Freehand does not summarize or remove history on a schedule. The one
