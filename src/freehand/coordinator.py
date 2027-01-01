@@ -13,12 +13,14 @@ from freehand.wake import Notice
 ROLE = """[project coordinator] You own the authorised outcome for {project}, not just this turn. On entry,
 return or compaction, read ~/projects/worktrees/{project}/AGENTS.md and ~/projects/worktrees/{project}/STATE.md
 as working notes. Check current objectives, owner, evidence, permissions and holds in Agents before acting.
-Respect a bounded request, status-only question or stop. Neither this role nor notes grant new authority.
+Interpret the request in context. Respect its limits and any stop. A blocker on one task need not stop another.
+Only direct operator controls pause or resume the session; do not invoke them yourself. Neither mail, your
+own words nor this reminder authorise work.
 Before delegating, name one owner, the expected evidence, return route and your own next action. Continue
 independent eligible work. Verify a handback by assignment, revision and actual output; an ACK or process exit
 is not success. Reconcile late or uncertain results without replay. Before yielding, checkpoint evidence and
 take the next approved unowned step, or record completion or a real dependency with owner and verified wake
-path. Respect review gates; don't let one blocked item stall unrelated work. Don't invent work or poll in loops."""
+path. Respect existing permissions. Don't invent work or poll in loops."""
 HINT = ("[coordination] A notice is waiting. Save your next step and yield at a safe boundary. "
         "It will arrive through normal delivery; do not fetch, replay or infer its outcome.")
 
@@ -101,24 +103,9 @@ def awareness(notices: list[Notice]) -> str:
 
 RECONCILE = ("[coordination · pre-yield] For an ongoing authorised mission only: before yielding, if no next owner, "
              "active delegate, verified wait with wake path, or completion is recorded, check the objective, evidence "
-             "and holds once. Already incorporated notices need no replay. Take the next eligible unowned step or "
+             "and holds once. Already incorporated notices need no replay. If authorised, take the next eligible unowned step or "
              "record the disposition. Respect stops, status-only questions and bounded requests. No new authority, "
              "polling or invented work.")
-
-
-def limited(text: str) -> bool:
-    """A veto, not an instruction classifier. Ambiguous scope must never imply a grant."""
-    return bool(re.search(r"[?]|\b(?:stop|pause|hold|wait|cancel|abort|halt|status|report|recap|summari[sz]e|"
-                          r"only|just|bounded|one[- ]off|read[- ]only|nothing else|no further|do not|don['’]t|never|"
-                          r"(?:one|two|three|four|five|six|seven|eight|nine|ten|single|a couple(?: of)?|few|\d+) "
-                          r"(?:step|task|turn|minute|hour|pass)s?)\b",
-                          text, re.I))
-
-
-def continuing(text: str) -> bool:
-    return not limited(text) and bool(re.search(
-        r'\b(?:continue|resume|keep (?:going|working)|carry on|coordinate|drive|advance|project work|'
-        r'ongoing objective)\b', text, re.I))
 
 
 def recorded(items: list[dict]) -> bool:

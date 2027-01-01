@@ -30,8 +30,10 @@ both and the transcript before intervening. Completion means a committed reply, 
 On any model the last eligible wake request, or the first request after a tool batch on ongoing work, can carry
 one conditional pre-yield check. Transports that own their entire tool loop receive it with their native prompt.
 Explicit assistant checkpoints (`Next owner:`, `Active delegate:`, `Verified wait:`, `Mission complete:`) suppress
-it. Scope is conservative: stops, status questions and limited requests are not continuation requests. No new
-model call, task, approval, timer or automatic replay. The model must still verify external state in Agents.
+it. Interpret scope in context; obey stops and limits. A question, a model declining a task, or a turn
+interrupt neither pauses the session nor authorises continuation. Only a direct operator request through
+`session.control` should pause/resume. The old inferred `mission_hold` flag is not a control. No new model
+call, task, approval, timer or automatic replay. The model must still verify external state in Agents.
 
 Only enable on a dedicated, single-project session. The primary history belongs to the original owner, not a new
 assignment. Never transfer it or opt in mid-turn. The first enabled revision is pinned until terminal reopen;

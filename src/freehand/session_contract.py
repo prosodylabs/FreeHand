@@ -194,6 +194,19 @@ class SessionContract:
             return dict(project_id=session["project"], ownership_revision=session["revision"])
         return None
 
+    def allows_wake(self) -> bool:
+        """Only an explicit control fences routine wakes, not dialogue or a turn interrupt."""
+        with self.lock:
+            if self.db is None:
+                return not self.root.exists()
+            try:
+                if not self._ledger_healthy():
+                    return False
+                row = self._session()
+                return bool(row and row["sid"] == self.sid and row["paused"] == 0)
+            except (sqlite3.Error, OSError):
+                return False
+
     def active_binding(self, *, drained: bool = False) -> dict | None:
         """Read-only: never enrol, open a ledger or settle work just to assemble a request."""
         with self.lock:
