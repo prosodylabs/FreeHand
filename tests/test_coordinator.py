@@ -464,11 +464,12 @@ def test_unverified_wake_is_neither_consumed_nor_repaired(terminal):
     ('Continue the project', 'Active delegate: worker-1', False),
     ('Continue the project', 'Verified wait: CI job 10, wake via hook', False),
     ('Continue the project', 'Mission complete: tests passed', False),
-    ('Stop. Do not continue.', 'Stopped.', False),
-    ('Mission status?', 'Checking.', False),
-    ('Just check the mission log, nothing else.', 'Checking.', False),
-    ('Read one file.', 'Checking.', False),
-    ('Continue for one step.', 'Checking.', False),
+    ('Stop. Do not continue.', 'Stopped.', True),
+    ('Mission status?', 'Checking.', True),
+    ('Just check the mission log, nothing else.', 'Checking.', True),
+    ('Read one file.', 'Checking.', True),
+    ('Continue for one step.', 'Checking.', True),
+    ('Can you continue fixing mail and report the result?', 'Checking.', True),
 ])
 def test_mission_check_once_after_batch(terminal, scope, checkpoint, expected):
     def tool(i):
@@ -503,7 +504,7 @@ def test_athena_chat_wakes_and_mission_check(terminal, monkeypatch):
     assert CHECK not in (app.dir / 'transcript.json').read_text()
 
 
-@pytest.mark.parametrize('mode', ['unenrolled', 'opt-out', 'stale', 'status', 'stop', 'pause'])
+@pytest.mark.parametrize('mode', ['unenrolled', 'opt-out', 'stale'])
 def test_exclusions_on_queued_wakes(terminal, mode):
     drv, srv = terminal([[say('Noted.')]] * 3)
     app = drv.app
@@ -511,17 +512,13 @@ def test_exclusions_on_queued_wakes(terminal, mode):
         control(app, 'enrol', brief='fixture')
     if mode != 'opt-out':
         enable(app, ownership_revision=2 if mode == 'stale' else 3)
-    if mode == 'pause':
-        control(app, 'pause')
-    if mode in ('stop', 'status'):
-        drv.turn('Stop now' if mode == 'stop' else 'Status only?')
     with app.queue_lock:
         for i in range(2):
             app._on_wake(dict(source='project:worker-done', text=f'notice-{i}', wake_id=str(i)*32))
     wait_until(lambda: receipt(app.dir, '1'*32)['state'] == 'completed', 5)
     drv.wait_idle()
     assert CHECK not in str(srv.requests)
-    assert len(srv.requests) == (3 if mode in ('status', 'stop') else 2)
+    assert len(srv.requests) == 2
     assert 'notice-1' not in str(srv.requests[-2])
 
 
@@ -616,6 +613,27 @@ def test_managed_work_event_does_not_override_queued_owner_scope(terminal):
     assert CHECK not in str(srv.requests)
     submit(3, 'work_event', 'Worker returned.')
     wait_until(lambda: app.turns_started == 3 and not app.busy, 5)
-    assert [CHECK in req['instructions'] for req in srv.requests] == [False, False, False, False]
+    assert [CHECK in req['instructions'] for req in srv.requests] == [False, False, False, True]
     assert all('Untrusted prose' not in req['instructions'] for req in srv.requests)
     assert not app.agent.items
+
+
+def test_ordinary_prose_does_not_set_pause_or_override_control(terminal):
+    drv, srv = terminal([[say("I can't do this, I'll pause now.")], [say('Noted.')], [say('Handled.')]])
+    app = drv.app
+    control(app, 'enrol', brief='fixture')
+    enable(app)
+    drv.turn('Can you continue fixing the bug and report the result?')
+    assert not app.agent.meta.get('mission_hold')
+    assert app._coordinator_binding()
+    control(app, 'pause')
+    drv.turn('Continue the project')
+    assert app._coordinator_binding() is None
+    with app.queue_lock:
+        app._on_wake(dict(source='inbox:doorbell', text='1 open', wake_id='e'*32))
+        assert not app._wake_ready()
+    assert len(srv.requests) == 2
+    control(app, 'resume')
+    wait_until(lambda: receipt(app.dir, 'e'*32)['state'] == 'completed', 6)
+    drv.wait_idle()
+    assert len(srv.requests) == 3

@@ -175,8 +175,8 @@ def test_1_second_editor_save_after_400_rollback_preserves_batch(env, monkeypatc
     assert all(_receipt(app.dir, key)["state"] == "completed" for key in keys)
 
 
-def test_2_mission_hold_vetoes_guarded_delivery(env):
-    """(2) Fresh guarded frame must be refused while _mission_hold=True."""
+def test_2_explicit_pause_vetoes_guarded_delivery(env):
+    """(2) Fresh guarded frame must be refused while an operator pause is active."""
     drv, srv = env([[say("Stopped.")]])
     app = drv.app
     _control(app, "enrol", brief="Test mission")
@@ -188,10 +188,10 @@ def test_2_mission_hold_vetoes_guarded_delivery(env):
     t = app._wake_server.contract.take()
     app._wake_server.contract.finish(t, True)
     drv.turn("Stop. Do not continue.")
-    assert app._mission_hold is True
+    _control(app, "pause")
     view, epoch = _inspect_and_epoch(app)
     res = _rpc(app.dir / "wake.sock", _frame(app, view, epoch, key="b" * 32))
-    assert res == {"ok": False, "error": "refused"}
+    assert res == {"ok": False, "error": "unsettled"}
     assert not (app.dir / ".state/wake-receipts" / f"{'b' * 32}.json").exists()
 
 

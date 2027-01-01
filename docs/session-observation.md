@@ -53,8 +53,9 @@ carry the envelope and `ok`; refusals carry `error`. No operation sends editor k
   optional `artefacts` list. It creates a separate runtime transcript for that assignment
   under the same native session. Only the brief, references and typed input enter the first
   managed message. This separates model context, not OS access to the workspace or tools.
-  Bound actions require the current pair. `pause` holds pending inputs; `resume` rechecks
-  them. `advance_binding` takes a higher `new_revision` and fails obsolete queued requests.
+  Bound actions require the current pair. `pause` holds pending inputs and routine wakes; `resume`
+  rechecks them. These controls are for explicit operator requests only. Neither assistant prose nor
+  owner-message keywords change this state. `advance_binding` takes a higher `new_revision` and fails obsolete queued requests.
   `detach` leaves work intact. `interrupt` requests a cooperative stop, not job cancellation.
   `release` requires `settled: true` from the hub **and** no outstanding local effects.
   Late inputs fail with `not_enrolled`, `paused` or `stale_binding` as applicable.

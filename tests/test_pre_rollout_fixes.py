@@ -1,4 +1,4 @@
-"""Regression tests for pre-rollout fixes (a) rollback, (b) ACP gate, and (c) scope veto."""
+"""Regression tests for pre-rollout fixes (a) rollback, (b) ACP gate, and (c) explicit pauses."""
 from __future__ import annotations
 
 import json
@@ -7,8 +7,8 @@ import tempfile
 
 import pytest
 
-from fakes import FakeResponses, call, say
-from freehand import coordinator, session, ui, wake
+from fakes import FakeResponses, say
+from freehand import session, ui, wake
 from freehand.runtime import subscriptions
 from repl_driver import Driver, wait_until
 
@@ -144,51 +144,52 @@ def test_b_acp_route_gates_off_pre_yield_mission_check(terminal, model):
     assert app.agent.mission_check is None
 
 
-@pytest.mark.parametrize("text", [
-    "Never continue the project.",
-    "Continue for two steps.",
-    "Continue for three turns.",
-])
-def test_c_scope_veto_patterns_suppress_check(text):
-    """(c) Scope veto must catch 'never' and word-number step bounds."""
-    assert coordinator.limited(text)
-    assert not coordinator.continuing(text)
+@pytest.mark.parametrize('text', ['Never continue the project.', 'Continue for two steps.',
+                                  'Can you just report status?', 'Do not deploy this release.'])
+def test_plain_text_neither_pauses_nor_grants(terminal, text):
+    drv, srv = terminal([[say("I'll pause now.")]])
+    app = drv.app
+    _control(app, 'enrol', brief='Test mission')
+    _enable(app)
+    drv.turn(text)
+    assert len(srv.requests) == 1 and CHECK not in str(srv.requests)
+    assert text in str(srv.requests)
+    assert app._coordinator_binding() and not app.agent.meta.get('mission_hold')
 
 
-def test_c_scope_veto_persists_across_reopen_and_managed_owner_turn(terminal):
-    """(c) 'Stop. Do not continue.' persists across reopen and suppresses managed work_event."""
-    drv, srv = terminal([[say("Stopped.")]])
+def test_only_explicit_pause_persists_and_resume_drains_once(terminal):
+    drv, _ = terminal([[say('Done.')]])
     app = drv.app
     d = app.dir
-    _control(app, "enrol", brief="Test mission")
+    _control(app, 'enrol', brief='Test mission')
     _enable(app)
-    drv.turn("Stop. Do not continue.")
-    assert app._mission_hold is True
+    drv.turn('Stop. Do not continue.')
+    assert app._coordinator_binding()
+    _control(app, 'pause')
     drv.quit()
-
-    # Reopen the same session directory and confirm mission_hold persisted.
-    drv2, srv2 = terminal([
-        [call("bash", 1, command="true", description="Check", timeout_s=2)],
-        [say("Done.")],
-    ], resume=d)
-    app2 = drv2.app
-    _enable(app2)
-    assert app2._mission_hold is True
-    res = wake.send_wake(d, "worker-after-reopen", source="worker", wake_id="1" * 32)
-    assert res["ok"]
-    wait_until(lambda: _receipt(d, "1" * 32)["state"] == "completed", 6)
+    drv2, srv = terminal([[say('Understood.')], [say('Handled.')]], resume=d)
+    app = drv2.app
+    assert app._coordinator_binding() is None
+    drv2.turn('Continue the project')
+    assert app._coordinator_binding() is None
+    result = wake.send_wake(d, 'worker-after-reopen', source='worker', wake_id='1' * 32)
+    assert result['ok'] and len(srv.requests) == 1
+    assert not app._wake_ready()
+    _control(app, 'resume')
+    wait_until(lambda: _receipt(d, '1' * 32)['state'] == 'completed', 6)
     drv2.wait_idle()
-    assert CHECK not in str(srv2.requests)
+    assert len(srv.requests) == 2 and CHECK in srv.requests[-1]['instructions']
+    assert app._coordinator_binding()
 
-    # Managed owner_turn stop suppresses subsequent managed work_event check.
-    writer = app2._wake_server.contract
-    assert writer.receive(dict(session_id=d.name, version=2, op="session.submit",
-                               requestId="2" * 32, kind="owner_turn",
-                               text="Stop. Do not continue.", **BIND))["ok"]
-    wait_until(lambda: app2.turns_started >= 2 and not app2.busy, 6)
-    assert app2._mission_hold is True
-    assert writer.receive(dict(session_id=d.name, version=2, op="session.submit",
-                               requestId="3" * 32, kind="work_event",
-                               text="Worker returned.", **BIND))["ok"]
-    wait_until(lambda: app2.turns_started >= 3 and not app2.busy, 6)
-    assert CHECK not in str(srv2.requests)
+
+def test_legacy_inferred_flag_does_not_survive_as_a_control(terminal):
+    drv, _ = terminal([[say('Status.')]])
+    app = drv.app
+    _control(app, 'enrol', brief='Test mission')
+    _enable(app)
+    app.agent.meta['mission_hold'] = True
+    app.agent.save_meta()
+    drv.quit()
+    drv2, _ = terminal([], resume=app.dir)
+    assert drv2.app._batch_enabled()
+    assert drv2.app._wake_server.contract.allows_wake()

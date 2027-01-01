@@ -1822,14 +1822,12 @@ class Interactive:
         self._last_result: str | None = None
         self._coordinator_epoch: dict | None = None
         self._hinted_call: tuple[int, int] | None = None
-        self._mission_hold = False
         self.agent.coordinator_context = self._coordinator_context
         self.agent.take_acp_wake = self._take_acp_wake
         self.agent.take_acp_chat = self._take_acp_chat
         self.agent.steerable = True                # someone types here: a message can steer a running response
         hooks.attach(self.agent, session_dir, self.cwd)
         self.resumed = bool(self.agent.start())
-        self._mission_hold = bool(self.agent.meta.get("mission_hold", False))
         saved_result = self.agent.meta.get("last_turn_result") if isinstance(self.agent.meta, dict) else None
         self._last_result = saved_result if saved_result in ("completed", "failed") else None
         self.model_menu = connections.model_menu()
@@ -1903,7 +1901,6 @@ class Interactive:
                             delivered_idx = idx
                             break
                 self.agent.mission_check = None  # An owner steer supersedes the original scope.
-                self._set_mission_hold(coordinator.limited(data["text"]))
                 if delivered is not None:
                     self.queued.pop(delivered_idx)
                     if (not isinstance(delivered, _PhoneText)
@@ -2609,8 +2606,7 @@ class Interactive:
             server = self._wake_server = wake.WakeServer(
                 self.dir, receive, self._recover_wakes, on_chat=lambda text: self._on_chat(server, text),
                 inspect=inspect, queue_lock=self.queue_lock, notify=self._recover_wakes, interrupt=request_interrupt,
-                get_model=get_model, set_model=set_model, on_resume=self._resume_owner_chats,
-                admission_check=lambda req: not self._mission_hold)
+                get_model=get_model, set_model=set_model, on_resume=self._resume_owner_chats)
             if not server.start():
                 return  # Only the socket owner may recover pending receipts.
             if server.chat is not None:
@@ -2714,8 +2710,13 @@ class Interactive:
                 and not self.busy and not self.wren and not self._chat_paused
                 and not self.stopping and not self._managed and not self.setup_due and self.prompt is not None)
 
+    def _wake_allowed(self) -> bool:
+        contract = self._wake_server.contract if self._wake_server else None
+        return not contract or contract.allows_wake()
+
     def _wake_ready(self) -> bool:
-        return bool(self._wake_pending) and not self.busy and not self._wake_paused and not self.wren
+        return (bool(self._wake_pending) and not self.busy and not self._wake_paused
+                and not self.wren and self._wake_allowed())
 
     def _check_interrupts(self) -> None:
         # A wake or approval may arrive between the idle checks and Application.run() starting.
@@ -2757,19 +2758,8 @@ class Interactive:
         target = self.agent.cfg if cfg is None else cfg
         return subscriptions.route(target) == "neon" and target.get("agy_transport", "acp") == "acp"
 
-    def _set_mission_hold(self, held: bool) -> None:
-        held = bool(held)
-        changed = held != self._mission_hold
-        self._mission_hold = held
-        if changed and isinstance(self.agent.meta, dict):
-            self.agent.meta["mission_hold"] = held
-            try:
-                self.agent.save_meta()
-            except OSError:
-                pass
-
     def _batch_enabled(self) -> bool:
-        return (not self._is_acp() and not self._managed and not self._mission_hold
+        return (not self._is_acp() and not self._managed
                 and self._coordinator_binding() is not None)
 
     def _coordinator_context(self, items: list[dict[str, Any]]) -> tuple[str, str]:
@@ -2797,21 +2787,11 @@ class Interactive:
         agent.mission_check = None
         if self._is_acp(agent.cfg) or not self._coordinator_binding():
             return
+        # Use only the input envelope. Ordinary text never sets scope in the harness.
         event = project_wake
-        if self._managed:
-            # The contract wraps the input alongside a shared brief. The brief cannot set scope.
-            request = json.loads(text)
-            text = request["text"]
-            if request["kind"] == "work_event":
-                event = True
-            elif request["kind"] == "owner_turn":
-                self._set_mission_hold(coordinator.limited(text))
-        elif project_wake is None:
-            self._set_mission_hold(coordinator.limited(text))
-        if event is not None:
-            if not event or self._mission_hold:
-                return
-        elif not coordinator.continuing(text):
+        if self._managed and json.loads(text)["kind"] == "work_event":
+            event = True
+        if event is False:
             return
         start, tools = len(agent.items), agent.meta["tool_calls"]
         checked = None
@@ -3404,7 +3384,7 @@ class Interactive:
 
     def _take_acp_wake(self) -> tuple[str, Path] | None:
         with self.queue_lock:
-            if self.stopping or self._wake_paused:
+            if self.stopping or self._wake_paused or not self._wake_allowed():
                 return None
             claimed = wake.claim_for_acp(self._wake_pending)
             if claimed:
@@ -3417,7 +3397,11 @@ class Interactive:
         directory = self.dir / ".state/wakes"
         notices, receipts = [], []
         with self.queue_lock:
-            project = coordinator.project_notice(notice) and not self._mission_hold
+            # A pause may commit between dequeue and claim. Preserve FIFO until resume.
+            if not self._wake_allowed():
+                self._wake_pending.appendleft(notice)
+                return
+            project = coordinator.project_notice(notice)
             batch = project and self._batch_enabled()
             if project and not batch:
                 project = (not self._is_acp() and self._coordinator_binding() is not None
@@ -3704,7 +3688,6 @@ class Interactive:
                         self._active_drain_display = None
                         if self.queued and not self._chat_paused:
                             self.agent.mission_check = None
-                            self._set_mission_hold(any(coordinator.limited(str(t)) for t in self.queued))
                             if self._chat_pending:
                                 head = self._chat_pending[0]
                                 after = getattr(self, "_chat_after_queued", None) or {}
@@ -3792,15 +3775,13 @@ class Interactive:
                             self.renderer.notice(f"Wake unconfirmed; check {path} before retrying.", "warn")
                         except OSError:
                             pass
-                    if self.stopping and not contract_turn:
-                        self._set_mission_hold(True)
                     if self.stopping and self._wake_pending:
                         self._wake_paused = True
                         try:
                             self.renderer.notice("Pending wakes saved until your next turn or session resume.", "warn")
                         except OSError:
                             pass
-                    if self.stopping or self._wake_paused or self._mission_hold:
+                    if self.stopping or self._wake_paused:
                         self._revoke_admission()
                     if (self.stopping or not finished) and self._chat_pending:
                         self._pause_chats()
