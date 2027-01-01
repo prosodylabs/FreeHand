@@ -100,6 +100,8 @@ def run_event(event: str, payload: dict[str, Any], cwd: Path | None = None, *, b
 def attach(agent: Any, session_dir: Path, cwd: Path) -> None:
     """Wire user hooks onto *agent* without making runtime/ depend on hooks.py."""
     sid = session_dir.name
+    from freehand.quiet_status import QuietStatus
+    agent.quiet_status = QuietStatus(sid) if session.load_settings().get("quiet_status") is True else None
 
     def pre_bash(command: str) -> str | None:
         return run_event("pre_bash", {"session": sid, "cwd": str(cwd), "command": command}, cwd=cwd, blocking=True)

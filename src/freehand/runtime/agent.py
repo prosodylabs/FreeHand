@@ -785,6 +785,7 @@ class Agent:
         self._openrouter = False  # paid fallback for the remainder of one user turn
         self._or_addon: str | None = None
         self._fallback_effort: str | None = None
+        self.quiet_status: Any = None  # Installed by local hooks, not benchmark or repository config.
         self._compacting = False
         self._summary_request: Any = None
         self._kv_budget: dict[str, Any] | None = None
@@ -1782,6 +1783,10 @@ class Agent:
         # Off, compaction is still a last resort at the window's edge: a turn that overflows is lost anyway, and a
         # model that keeps its own context short never gets there. The person's start point is for opting in.
         limit = _compaction.threshold(self.cfg, opts if opts["enabled"] else {**opts, "threshold_tokens": None})
+        window = self.cfg.get("context_window")
+        if self.quiet_status is not None and type(window) is int and window > 0 and limit is not None:
+            # The native guard uses >, so include exactly 95%. Never delay a stricter reserve or explicit limit.
+            limit = min(limit, (95 * window - 1) // 100)
         if not force and (limit is None or before <= limit):
             return False
         prepared = _compaction.prepare(self.items, opts["keep_recent_tokens"])
@@ -2447,7 +2452,8 @@ class Agent:
                     self.journal("progress_reminder", count=progress.sent)
                     self.save_transcript()
             self.observe("model_call", turn=m["turn"])
-            checkpoint = _compaction.usage_checkpoint(self) if _compaction.settings(self.cfg)["enabled"] else None
+            track = self.quiet_status is not None or _compaction.settings(self.cfg)["enabled"]
+            checkpoint = _compaction.usage_checkpoint(self) if track else None
             try:
                 resp = self.call_model()
                 if hasattr(self, "_turn_inputs"):
@@ -2612,7 +2618,11 @@ class Agent:
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
             self.flush_notes()                                 # so transcript.json is exactly what the next call sends
             if self.cfg.get("status_line", True):
-                self.append_note(self.status_line())
+                line = self.status_line()
+                if self.quiet_status is not None:
+                    extra = self.quiet_status.render(time.time(), m["last_context_tokens"], self.cfg.get("context_window"))
+                    line += " | " + extra
+                self.append_note(line)
             kv_alert = self.kv_budget_alert()
             if kv_alert:
                 self.append_note(kv_alert)
