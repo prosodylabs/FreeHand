@@ -7,6 +7,7 @@ API key header, /v1 base URL, the templated transcript path and per-model pricin
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -284,6 +285,190 @@ def test_invalid_transcript_json_keeps_the_previous_context(tmp_path):
     assert sent[0] == srv.requests[0]["input"][0]
     assert any("could not be loaded" in t for t in developer_texts(sent))
     assert meta(h)["status"] == "done"
+
+
+# ---- transcript edit schema guard ---------------------------------------------------------------- #
+def _guard_agent(tmp_path, provider="openai-responses"):
+    h = make_session(tmp_path, "http://127.0.0.1:1")
+    mod = load_runtime(h)
+    agent = mod.Agent(h)
+    agent.load_config()
+    agent.provider = mod._providers.get(provider)
+    if provider == mod._providers.ANTHROPIC:
+        initial = {"role": "user", "content": [{"type": "text", "text": "original"}]}
+    elif provider == mod._providers.CHAT:
+        initial = {"role": "user", "content": "original"}
+    else:
+        initial = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "original"}]}
+    agent.items = [initial]
+    agent.save_transcript()
+    return agent, h, mod
+
+
+def _assert_guard_rejects(agent, h, raw):
+    previous_items = copy.deepcopy(agent.items)
+    previous_raw = (h / "transcript.json").read_bytes()
+    previous_good = (h / ".state" / "transcript.last_good.json").read_bytes()
+    if isinstance(raw, str):
+        raw = raw.encode()
+    (h / "transcript.json").write_bytes(raw)
+    agent.load_transcript_if_edited()
+    assert agent.items == previous_items
+    assert (h / "transcript.json").read_bytes() == previous_raw
+    assert (h / ".state" / "transcript.last_good.json").read_bytes() == previous_good
+    assert not agent.edited_pending
+    assert any("could not be loaded" in note for note in agent.notes)
+
+
+@pytest.mark.parametrize("items", [
+    [{"content": "missing role"}],
+    [{"role": "user"}],
+    [{"role": "user", "content": {}}],
+    [{"role": "invalid", "content": "bad"}],
+])
+def test_transcript_guard_rejects_bare_or_invalid_messages(tmp_path, items):
+    agent, h, _ = _guard_agent(tmp_path)
+    _assert_guard_rejects(agent, h, json.dumps({"items": items}))
+
+
+@pytest.mark.parametrize("items", [
+    [{"type": "function_call", "name": "bash", "arguments": "{}"}],
+    [{"type": "function_call", "call_id": "c1", "arguments": "{}"}],
+    [{"type": "function_call", "call_id": "c1", "name": "bash"}],
+    [{"type": "function_call_output", "output": "orphan"}],
+    [{"type": "function_call_output", "call_id": "c1", "output": "orphan"}],
+    [{"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{}"},
+     {"type": "function_call_output", "call_id": "other", "output": "mismatch"}],
+    [{"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{}"},
+     {"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{}"},
+     {"type": "function_call_output", "call_id": "c1", "output": "one"}],
+    [{"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{}"},
+     {"type": "function_call_output", "call_id": "c1", "output": "one"},
+     {"type": "function_call_output", "call_id": "c1", "output": "two"}],
+    [{"type": "function_call_output", "call_id": "c1", "output": "early"},
+     {"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{}"}],
+    [{"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{}"}],
+])
+def test_transcript_guard_rejects_responses_tool_pairing_errors(tmp_path, items):
+    agent, h, _ = _guard_agent(tmp_path)
+    _assert_guard_rejects(agent, h, json.dumps({"items": items}))
+
+
+@pytest.mark.parametrize("items", [
+    [{"role": "assistant", "content": None, "tool_calls": [{"function": {"name": "bash", "arguments": "{}"}}]}],
+    [{"role": "assistant", "content": None, "tool_calls": [{"id": "c1"}]}],
+    [{"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "function": {"arguments": "{}"}}]}],
+    [{"role": "tool", "content": "orphan"}],
+    [{"role": "assistant", "content": None, "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+     {"role": "tool", "content": "missing id"}],
+    [{"role": "assistant", "content": None, "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+     {"role": "tool", "tool_call_id": "other", "content": "mismatch"}],
+    [{"role": "assistant", "content": None, "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+     {"role": "tool", "tool_call_id": "c1", "content": "one"},
+     {"role": "tool", "tool_call_id": "c1", "content": "two"}],
+])
+def test_transcript_guard_rejects_chat_tool_errors(tmp_path, items):
+    test_agent, h, _ = _guard_agent(tmp_path, "openai-chat")
+    _assert_guard_rejects(test_agent, h, json.dumps({"items": items}))
+
+
+@pytest.mark.parametrize("items", [
+    [{"role": "assistant", "content": [{"type": "tool_use", "name": "bash", "input": {}}]}],
+    [{"role": "user", "content": [{"type": "tool_result", "content": "orphan"}]}],
+    [{"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "bash", "input": {}}]},
+     {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "other", "content": "bad"}]}],
+])
+def test_transcript_guard_rejects_anthropic_tool_errors(tmp_path, items):
+    agent, h, _ = _guard_agent(tmp_path, "anthropic")
+    _assert_guard_rejects(agent, h, json.dumps({"items": items}))
+
+
+@pytest.mark.parametrize("provider,items", [
+    ("openai-responses", [{"type": "message", "role": "user", "content": None}]),
+    ("openai-responses", [{"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{"}]),
+    ("openai-responses", [{"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "[]"}]),
+    ("openai-responses", [{"type": "function_call_output", "call_id": "c1", "output": None}]),
+    ("openai-chat", [{"role": "user", "content": None}]),
+    ("openai-chat", [{"role": "assistant", "content": None, "tool_calls": [
+        {"id": "c1", "function": {"name": "bash", "arguments": "{"}}]}]),
+    ("anthropic", [{"role": "user", "content": None}]),
+    ("anthropic", [{"role": "assistant", "content": [
+        {"type": "tool_use", "id": "c1", "name": "bash", "input": {}}]}]),
+])
+def test_transcript_guard_rejects_invalid_content_and_arguments(tmp_path, provider, items):
+    agent, h, _ = _guard_agent(tmp_path, provider)
+    _assert_guard_rejects(agent, h, json.dumps({"items": items}))
+
+
+def test_transcript_guard_accepts_null_chat_assistant_content(tmp_path):
+    agent, h, mod = _guard_agent(tmp_path, "openai-chat")
+    edited = [copy.deepcopy(agent.items[0]), {"role": "assistant", "content": None}]
+    (h / "transcript.json").write_text(json.dumps({"items": edited}))
+    agent.load_transcript_if_edited()
+    assert agent.items == edited
+
+
+@pytest.mark.parametrize("provider", ["openai-responses", "openai-chat", "anthropic"])
+def test_transcript_guard_accepts_valid_tool_sequences(tmp_path, provider):
+    agent, h, mod = _guard_agent(tmp_path, provider)
+    initial = copy.deepcopy(agent.items[0])
+    if provider == mod._providers.RESPONSES:
+        edited = [initial,
+                  {"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{}"},
+                  {"type": "function_call_output", "call_id": "c1", "output": "done"}]
+    elif provider == mod._providers.CHAT:
+        edited = [initial,
+                  {"role": "assistant", "content": None, "tool_calls": [
+                      {"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+                  {"role": "tool", "tool_call_id": "c1", "content": "done"}]
+    else:
+        edited = [initial,
+                  {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "bash", "input": {}}]},
+                  {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "done"}]}]
+    (h / "transcript.json").write_text(json.dumps({"items": edited}))
+    agent.load_transcript_if_edited()
+    assert agent.items == edited
+    assert agent.edited_pending
+
+
+def test_transcript_guard_accepts_other_native_responses_items(tmp_path):
+    agent, h, _ = _guard_agent(tmp_path)
+    native = {"type": "web_search_call", "id": "search-1", "action": {"type": "search"}}
+    edited = [copy.deepcopy(agent.items[0]), native]
+    (h / "transcript.json").write_text(json.dumps({"items": edited}))
+    agent.load_transcript_if_edited()
+    assert agent.items == edited
+
+
+@pytest.mark.parametrize("raw", [
+    "not json",
+    "null",
+    "42",
+    "{}",
+    '{"items": {}}',
+    '{"items": [1]}',
+    '{"items": ["bad"]}',
+])
+def test_transcript_guard_rejects_malformed_json_and_collections(tmp_path, raw):
+    agent, h, _ = _guard_agent(tmp_path)
+    _assert_guard_rejects(agent, h, raw)
+
+
+def test_transcript_guard_preserves_last_good_and_rejected_file(tmp_path):
+    agent, h, _ = _guard_agent(tmp_path)
+    previous_raw = (h / "transcript.json").read_bytes()
+    (h / "transcript.json").write_text('{"items": [{"role": "user"}]}')
+    good = h / ".state" / "transcript.last_good.json"
+    previous_good = good.read_bytes()
+    agent.load_transcript_if_edited()
+    assert agent.items == [{"type": "message", "role": "user",
+                            "content": [{"type": "input_text", "text": "original"}]}]
+    assert good.read_bytes() == previous_good
+    assert (h / "transcript.json").read_bytes() == previous_raw
+    assert any("could not be loaded" in note for note in agent.notes)
 
 
 @pytest.mark.parametrize("rejection", ["http-400", "response.failed", "error"])

@@ -427,6 +427,214 @@ TEXT_TYPES = (None, "text", "input_text", "output_text")
 VIEW_LABEL_CHARS = 400                 # text a model may add beside the images it views ("[screenshot of ...]")
 
 
+def _schema_error(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def _require_string(value: Any, where: str, *, allow_none: bool = False, nonempty: bool = False) -> None:
+    if allow_none and value is None:
+        return
+    _schema_error(isinstance(value, str), f"{where} must be a string")
+    if nonempty:
+        _schema_error(bool(value), f"{where} must be a non-empty string")
+
+
+def _validate_arguments(value: Any, where: str) -> None:
+    _require_string(value, where, allow_none=True)
+    if not value:
+        return
+    try:
+        arguments = json.loads(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{where} is not valid JSON: {exc}") from exc
+    _schema_error(isinstance(arguments, dict), f"{where} must contain a JSON object")
+
+
+def _validate_content_blocks(blocks: Any, where: str, *, tool_kind: str | None = None) -> tuple[list[str], list[str]]:
+    """Validate native content blocks and return tool IDs in their original order."""
+    _schema_error(isinstance(blocks, list), f"{where} must be a list of content blocks")
+    calls: list[str] = []
+    results: list[str] = []
+    for index, block in enumerate(blocks):
+        block_where = f"{where}[{index}]"
+        _schema_error(isinstance(block, dict), f"{block_where} must be an object")
+        if not isinstance(block, dict):
+            continue
+        kind = block.get("type")
+        _schema_error(isinstance(kind, str) and bool(kind), f"{block_where}.type must be a non-empty string")
+        if kind in ("text", "input_text", "output_text", "summary_text"):
+            _require_string(block.get("text"), f"{block_where}.text")
+        if kind == "tool_use":
+            _schema_error(tool_kind == "tool_use", f"{block_where} has tool_use in a non-tool message")
+            _require_string(block.get("id"), f"{block_where}.id", nonempty=True)
+            _require_string(block.get("name"), f"{block_where}.name", nonempty=True)
+            _schema_error(isinstance(block.get("input"), dict), f"{block_where}.input must be an object")
+            calls.append(block["id"])
+        elif kind == "tool_result":
+            _schema_error(tool_kind == "tool_result", f"{block_where} has tool_result in a non-tool message")
+            _require_string(block.get("tool_use_id"), f"{block_where}.tool_use_id", nonempty=True)
+            _schema_error("content" in block, f"{block_where} is missing content")
+            content = block["content"]
+            _schema_error(isinstance(content, (str, list)),
+                          f"{block_where}.content must be a string or a list of content blocks")
+            if isinstance(content, list):
+                _validate_content_blocks(content, f"{block_where}.content")
+            results.append(block["tool_use_id"])
+    return calls, results
+
+
+def _validate_tool_pairs(calls: list[tuple[int, str]], results: list[tuple[int, str]]) -> None:
+    call_ids: set[str] = set()
+    result_ids: set[str] = set()
+    for _, call_id in calls:
+        _schema_error(call_id not in call_ids, f"duplicate tool call ID {call_id!r}")
+        call_ids.add(call_id)
+    for _, call_id in results:
+        _schema_error(call_id not in result_ids, f"duplicate tool result ID {call_id!r}")
+        result_ids.add(call_id)
+    for _, call_id in calls:
+        _schema_error(call_id in result_ids, f"tool call {call_id!r} has no result")
+    for position, call_id in results:
+        _schema_error(call_id in call_ids, f"orphan tool result {call_id!r}")
+        call_position = next(position for position, candidate in calls if candidate == call_id)
+        _schema_error(position > call_position, f"tool result {call_id!r} appears before its call")
+
+
+def _validate_message(item: dict[str, Any], where: str, roles: tuple[str, ...], *, nullable: bool = False) -> Any:
+    _require_string(item.get("role"), f"{where}.role", nonempty=True)
+    _schema_error(item["role"] in roles, f"{where} has invalid role {item['role']!r}")
+    _schema_error("content" in item, f"{where} is missing content")
+    content = item["content"]
+    _schema_error(isinstance(content, (str, list)) or (nullable and content is None),
+                  f"{where}.content must be a string or a list of content blocks")
+    if isinstance(content, list):
+        _validate_content_blocks(content, f"{where}.content")
+    return content
+
+
+def _validate_responses_items(items: list[dict[str, Any]]) -> None:
+    calls: list[tuple[int, str]] = []
+    results: list[tuple[int, str]] = []
+    position = 0
+    for index, item in enumerate(items):
+        where = f"items[{index}]"
+        kind = item.get("type")
+        if kind is None:
+            kind = "message"
+        _schema_error(isinstance(kind, str) and bool(kind), f"{where}.type must be a non-empty string")
+        if kind == "message":
+            _schema_error("tool_calls" not in item, f"{where} has tool_calls in a Responses message")
+            content = _validate_message(item, where, ("user", "assistant", "developer", "system"))
+            if isinstance(content, list):
+                for block in content:
+                    _schema_error(block.get("type") not in ("tool_use", "tool_result"),
+                                  f"{where}.content contains a tool block")
+        elif kind in ("reasoning", "function_call", "function_call_output"):
+            if kind == "reasoning":
+                if "summary" in item:
+                    _validate_content_blocks(item["summary"], f"{where}.summary")
+                if "content" in item:
+                    _schema_error(isinstance(item["content"], list), f"{where}.content must be a list")
+                    _validate_content_blocks(item["content"], f"{where}.content")
+            elif kind == "function_call":
+                _require_string(item.get("call_id"), f"{where}.call_id", nonempty=True)
+                _require_string(item.get("name"), f"{where}.name", nonempty=True)
+                _validate_arguments(item.get("arguments"), f"{where}.arguments")
+                calls.append((position, item["call_id"]))
+                position += 1
+            else:
+                _require_string(item.get("call_id"), f"{where}.call_id", nonempty=True)
+                _schema_error("output" in item, f"{where} is missing output")
+                output = item["output"]
+                _schema_error(isinstance(output, (str, list)),
+                              f"{where}.output must be a string or a list of content blocks")
+                if isinstance(output, list):
+                    _validate_content_blocks(output, f"{where}.output")
+                results.append((position, item["call_id"]))
+                position += 1
+        # Other Responses output items are provider-native and retained by the existing digest path.
+    _validate_tool_pairs(calls, results)
+
+
+def _validate_chat_items(items: list[dict[str, Any]]) -> None:
+    calls: list[tuple[int, str]] = []
+    results: list[tuple[int, str]] = []
+    position = 0
+    for index, item in enumerate(items):
+        where = f"items[{index}]"
+        _schema_error(item.get("type") in (None, "message"), f"{where} has an invalid native item type")
+        _validate_message(item, where, ("system", "developer", "user", "assistant", "tool"),
+                          nullable=item.get("role") == "assistant")
+        tool_calls = item.get("tool_calls", [])
+        _schema_error(isinstance(tool_calls, list), f"{where}.tool_calls must be a list")
+        if item["role"] == "assistant":
+            for call_index, call in enumerate(tool_calls):
+                call_where = f"{where}.tool_calls[{call_index}]"
+                _schema_error(isinstance(call, dict), f"{call_where} must be an object")
+                if not isinstance(call, dict):
+                    continue
+                _require_string(call.get("id"), f"{call_where}.id", nonempty=True)
+                _schema_error(call.get("type", "function") == "function", f"{call_where}.type must be function")
+                function = call.get("function")
+                _schema_error(isinstance(function, dict), f"{call_where}.function must be an object")
+                if isinstance(function, dict):
+                    _require_string(function.get("name"), f"{call_where}.function.name", nonempty=True)
+                    _validate_arguments(function.get("arguments"), f"{call_where}.function.arguments")
+                calls.append((position, call["id"]))
+                position += 1
+        else:
+            _schema_error(not tool_calls, f"{where} has tool_calls on a non-assistant message")
+        if item["role"] == "tool":
+            _require_string(item.get("tool_call_id"), f"{where}.tool_call_id", nonempty=True)
+            results.append((position, item["tool_call_id"]))
+            position += 1
+    _validate_tool_pairs(calls, results)
+
+
+def _validate_anthropic_items(items: list[dict[str, Any]]) -> None:
+    calls: list[tuple[int, str]] = []
+    results: list[tuple[int, str]] = []
+    position = 0
+    for index, item in enumerate(items):
+        where = f"items[{index}]"
+        _schema_error(item.get("type") in (None, "message"), f"{where} has an invalid native item type")
+        role = item.get("role")
+        _require_string(role, f"{where}.role", nonempty=True)
+        _schema_error(role in ("system", "user", "assistant"), f"{where} has invalid role {role!r}")
+        _schema_error("content" in item, f"{where} is missing content")
+        content = item["content"]
+        _schema_error(isinstance(content, (str, list)),
+                      f"{where}.content must be a string or a list of content blocks")
+        block_calls: list[str] = []
+        block_results: list[str] = []
+        if isinstance(content, list):
+            tool_kind = "tool_use" if role == "assistant" else "tool_result" if role == "user" else None
+            block_calls, block_results = _validate_content_blocks(content, f"{where}.content", tool_kind=tool_kind)
+        for call_id in block_calls:
+            calls.append((position, call_id))
+            position += 1
+        for call_id in block_results:
+            results.append((position, call_id))
+            position += 1
+    _validate_tool_pairs(calls, results)
+
+
+def validate_transcript_items(items: list[Any], provider: str) -> None:
+    """Reject malformed provider-native messages instead of adopting or silently repairing an edit."""
+    _schema_error(isinstance(items, list), "expected a list of transcript items")
+    for index, item in enumerate(items):
+        _schema_error(isinstance(item, dict), f"items[{index}] must be an object")
+    if provider == _providers.ANTHROPIC:
+        _validate_anthropic_items(items)
+    elif provider in (_providers.CHAT, _providers.COPILOT):
+        _validate_chat_items(items)
+    elif provider == _providers.RESPONSES:
+        _validate_responses_items(items)
+    else:
+        raise ValueError(f"unknown transcript provider {provider!r}")
+
+
 def image_payload(part: dict[str, Any]) -> str:
     """An image part's data (a data: URL, base64, or a URL), whichever of the three formats it is in."""
     if part.get("type") == "image":
@@ -727,6 +935,7 @@ class Agent:
         self.prompt: str = ""
         self.items: list[dict[str, Any]] = []
         self.transcript_sha: str = ""
+        self._transcript_raw: bytes = b""   # exact bytes of the last saved/adopted transcript
         self.saved_len: int = 0             # number of items in the transcript.json we last wrote
         self.saved_bytes: int = 0           # its size
         self.edited_pending: bool = False   # an edited transcript has not yet been accepted by the API
@@ -1242,6 +1451,7 @@ class Agent:
     def save_transcript(self, good: bool = True) -> None:
         self.meta["transcript_edit_pending"] = self.edited_pending
         raw = write_json(self.h / "transcript.json", {"items": self.items})
+        self._transcript_raw = raw
         self.saved_bytes = len(raw)
         self.transcript_sha = sha(raw)
         self.saved_len = len(self.items)
@@ -1263,12 +1473,33 @@ class Agent:
         tail = self.items[self.saved_len:]
         try:
             data = json.loads(raw.decode("utf-8"))
-            items = data["items"] if isinstance(data, dict) else data
-            if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
-                raise ValueError("expected {\"items\": [ {...}, ... ]}")
+            _schema_error(isinstance(data, (dict, list)), "expected a transcript object or item list")
+            if isinstance(data, dict):
+                _schema_error("items" in data, "transcript object is missing items")
+                items = data["items"]
+            else:
+                items = data
+            validate_transcript_items(items, self.provider.name)
         except Exception as exc:  # noqa: BLE001
-            self.notes.append(f"[harness] transcript.json was edited but could not be loaded ({exc}); the previous transcript is used.")
-            self.transcript_sha = sha(raw)
+            self.notes.append(f"[harness] transcript.json was edited but could not be loaded ({exc}); "
+                              "the previous transcript is used.")
+            previous = self._transcript_raw
+            if not previous:
+                good = self.state_dir / "transcript.last_good.json"
+                if good.is_file():
+                    previous = good.read_bytes()
+            if previous:
+                try:
+                    if p.read_bytes() == raw:
+                        temporary = p.with_suffix(p.suffix + ".tmp")
+                        temporary.write_bytes(previous)
+                        os.replace(temporary, p)
+                    self.transcript_sha = sha(previous)
+                    self.saved_bytes = len(previous)
+                except OSError:
+                    self.transcript_sha = sha(raw)
+            else:
+                self.transcript_sha = sha(raw)
             return
         before = self.saved_len
         old = self.items[:before]
@@ -1279,6 +1510,7 @@ class Agent:
             if not any(existing == inp for existing in merged):
                 merged.append(inp)
         self.items = merged
+        self._transcript_raw = raw
         self.transcript_sha = sha(raw)
         self.edited_pending = True
         self.meta["transcript_edits"] += 1
@@ -1331,10 +1563,12 @@ class Agent:
             raw = p.read_bytes()
             try:
                 self.items = json.loads(raw.decode("utf-8"))["items"]
+                self._transcript_raw = raw
                 self.transcript_sha = sha(raw)
             except Exception:  # noqa: BLE001
                 good = self.state_dir / "transcript.last_good.json"
                 self.items = json.loads(good.read_text(encoding="utf-8"))["items"]
+                self._transcript_raw = good.read_bytes()
                 self.transcript_sha = ""
             self.saved_len = len(self.items)
         return True
